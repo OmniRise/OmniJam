@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Engine tests (cargo)
+        working-directory: engine
+        run: cargo test --all-targets
+
+      - name: Clippy (zero warnings)
+        working-directory: engine
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+
+      - name: Build audio engine to WebAssembly
+        working-directory: engine
+        run: wasm-pack build --target web --out-dir ../src/wasm
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint (zero warnings)
+        run: npm run lint
+
+      - name: Build (tsc strict + vite)
+        run: npm run build
+
+      - name: App tests (vitest)
+        run: npm test
