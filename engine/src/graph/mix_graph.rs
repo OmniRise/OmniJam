@@ -18,7 +18,7 @@ pub const EQ_LOW_HZ: f64 = 200.0;
 pub const EQ_HIGH_HZ: f64 = 2000.0;
 /// EQ3 mid band centre (geometric midpoint of the two corners).
 pub const EQ_MID_HZ: f64 = 632.4555320336759;
-const EQ_Q: f64 = 0.707_106_781_186_547_6;
+const EQ_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 /// Per-track FX parameters (plain values; state lives in the graph).
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +200,7 @@ impl TrackChain {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)] // per-track render carries graph state explicitly
     fn render(&mut self, n: usize, ti: &TrackInput, sample_rate: f32, pos_s: f64, auto_gain: Option<f32>, master_l: &mut [f32], master_r: &mut [f32]) {
         let fx = &ti.fx;
         for k in 0..n {

@@ -44,6 +44,18 @@ impl Clock {
         self.position_samples
     }
 
+    pub fn loop_region(&self) -> Option<(u64, u64)> {
+        self.loop_region
+    }
+
+    pub fn click_enabled(&self) -> bool {
+        self.click_enabled
+    }
+
+    pub fn click_gain(&self) -> f32 {
+        self.click_gain
+    }
+
     pub fn set_tempo(&mut self, bpm: f64) {
         self.tempo_bpm = bpm.clamp(20.0, 300.0);
     }
@@ -110,7 +122,7 @@ impl Clock {
             if t0 >= end {
                 break;
             }
-            let freq = if b % self.beats_per_bar.max(1) as u64 == 0 { 1200.0 } else { 800.0 };
+            let freq = if b.is_multiple_of(self.beats_per_bar.max(1) as u64) { 1200.0 } else { 800.0 };
             let decay = 1.0 / (0.008 * self.sample_rate);
             for i in 0..click_len {
                 let abs = t0 as usize + i;

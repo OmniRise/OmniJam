@@ -1,14 +1,25 @@
 //! wasm-bindgen API surface for the OmniJam engine (target: wasm32-unknown-unknown).
-//! Minimal P1 surface: construct a graph, set per-track parameters, render
-//! blocks deterministically.
+//!
+//! P1 surface: construct a graph, set per-track parameters, render blocks.
+//! P2/P3 surface: timeline playback (per-track timeline PCM + loop region +
+//! metronome clicks, sample-accurate via `Clock`) and a deterministic offline
+//! mixdown exported straight to WAV bytes — the engine renders offline itself.
 
+use crate::clock::Clock;
 use crate::graph::mix_graph::{FxParams, MixGraph, TrackInput, TrackInputs};
+use crate::io::wav::{write_wav, WavBits};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct Engine {
     graph: MixGraph,
     params: Vec<TrackParams>,
+    /// Per-track mono PCM laid out on the project timeline (index = sample).
+    pcm: Vec<Vec<f32>>,
+    clock: Clock,
+    /// Project length in samples (max over tracks; set from the UI).
+    project_len: u64,
 }
 
 #[derive(Clone)]
@@ -36,10 +47,13 @@ impl Default for TrackParams {
 impl Engine {
     #[wasm_bindgen(constructor)]
     pub fn new(sample_rate: f32, num_tracks: usize, block_size: usize) -> Engine {
-        let params = (0..num_tracks.max(1)).map(|_| TrackParams::default()).collect();
+        let n = num_tracks.max(1);
         Engine {
-            graph: MixGraph::new(sample_rate, num_tracks.max(1), block_size.max(1)),
-            params,
+            graph: MixGraph::new(sample_rate, n, block_size.max(1)),
+            params: (0..n).map(|_| TrackParams::default()).collect(),
+            pcm: (0..n).map(|_| Vec::new()).collect(),
+            clock: Clock::new(sample_rate.max(1.0) as f64, 120.0),
+            project_len: 0,
         }
     }
 
@@ -54,6 +68,8 @@ impl Engine {
     pub fn sample_rate(&self) -> f32 {
         self.graph.sample_rate()
     }
+
+    // ----- track parameters -----
 
     pub fn set_track_params(&mut self, index: usize, gain: f32, pan: f32, mute: bool, solo: bool) {
         if let Some(p) = self.params.get_mut(index) {
@@ -100,6 +116,68 @@ impl Engine {
             p.fx.reverb_dry = dry;
         }
     }
+
+    // ----- timeline content -----
+
+    /// Replace a track's timeline-resident mono PCM (clips mixed in by the UI).
+    pub fn set_track_pcm(&mut self, index: usize, samples: &[f32]) {
+        if let Some(slot) = self.pcm.get_mut(index) {
+            slot.clear();
+            slot.extend_from_slice(samples);
+            let len = samples.len() as u64;
+            if len > self.project_len {
+                self.project_len = len;
+            }
+        }
+    }
+
+    pub fn set_project_len(&mut self, len: u64) {
+        self.project_len = len;
+    }
+
+    pub fn project_len(&self) -> u64 {
+        self.project_len
+    }
+
+    // ----- transport -----
+
+    pub fn set_tempo(&mut self, bpm: f64) {
+        self.clock.set_tempo(bpm);
+    }
+
+    pub fn tempo(&self) -> f64 {
+        self.clock.tempo()
+    }
+
+    pub fn set_loop(&mut self, start: u64, end: u64) {
+        self.clock.set_loop(start, end);
+    }
+
+    pub fn clear_loop(&mut self) {
+        self.clock.clear_loop();
+    }
+
+    pub fn set_click(&mut self, enabled: bool, gain: f32) {
+        self.clock.set_click(enabled, gain);
+    }
+
+    pub fn play_from(&mut self, start_sample: u64) {
+        self.clock.play(start_sample);
+    }
+
+    pub fn pause(&mut self) {
+        self.clock.stop();
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.clock.is_playing()
+    }
+
+    pub fn position(&self) -> u64 {
+        self.clock.position()
+    }
+
+    // ----- rendering -----
 
     fn views(&self) -> Vec<TrackInput<'static>> {
         self.params
@@ -148,6 +226,114 @@ impl Engine {
             })
             .collect();
         self.graph.render_block(out, &TrackInputs { tracks: &views });
+    }
+
+    /// Render one transport block at the current clock position: slices each
+    /// track's timeline PCM (honouring a loop wrap mid-block), mixes through
+    /// the graph, adds metronome clicks, then advances the clock. When the
+    /// transport is stopped, track inputs are silence but the graph still
+    /// renders (deterministically) so FX tails decay as in realtime.
+    pub fn render_play_block(&mut self, out: &mut [f32]) {
+        let n = self.graph.block_size();
+        let playing = self.clock.is_playing();
+        let pos = self.clock.position();
+        let region = self.clock.loop_region();
+
+        // Per-track block inputs. A block may straddle the loop point, so each
+        // track's slice is filled in up to two segments (tail before the loop
+        // end, head after wrapping to the loop start).
+        let mut track_bufs: Vec<Vec<f32>> = (0..self.params.len()).map(|_| vec![0.0f32; n]).collect();
+        if playing {
+            let mut remaining = n as u64;
+            let mut read = pos;
+            let mut write = 0usize;
+            while remaining > 0 {
+                let mut source = read;
+                let mut take = remaining;
+                if let Some((ls, le)) = region {
+                    if source >= le {
+                        source = ls + ((source - le) % (le - ls).max(1));
+                    }
+                    take = take.min(le - source);
+                }
+                let start = source as usize;
+                for (i, buf) in track_bufs.iter_mut().enumerate() {
+                    let pcm = &self.pcm[i];
+                    for k in 0..take as usize {
+                        buf[write + k] = pcm.get(start + k).copied().unwrap_or(0.0);
+                    }
+                }
+                write += take as usize;
+                read += take;
+                remaining -= take;
+            }
+        }
+
+        // Mono PCM feeds both channels; gain/pan/FX are applied by the graph.
+        let params = self.params.clone();
+        let views: Vec<TrackInput> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| TrackInput {
+                l: &track_bufs[i],
+                r: &track_bufs[i],
+                gain: p.gain,
+                pan: p.pan,
+                mute: p.mute,
+                solo: p.solo,
+                fx: p.fx.clone(),
+            })
+            .collect();
+        self.graph.render_block(out, &TrackInputs { tracks: &views });
+
+        if playing {
+            let mut clicks = vec![0.0f32; n];
+            self.clock.generate_clicks(pos, n, &mut clicks);
+            for k in 0..n {
+                out[2 * k] += clicks[k];
+                out[2 * k + 1] += clicks[k];
+            }
+            self.clock.advance(n as u64);
+        }
+    }
+
+    /// Deterministic offline mixdown of the whole project: a fresh graph clone
+    /// renders from sample 0 with the same code path as realtime playback
+    /// (`render_play_block`), so the export is bit-identical to what a render
+    /// of the same state produces. Returns interleaved stereo f32.
+    pub fn mixdown_timeline(&self) -> Vec<f32> {
+        let n = self.graph.block_size();
+        let sr = self.graph.sample_rate();
+        let len = self.project_len.max(1) as usize;
+        let num_blocks = len.div_ceil(n);
+        let mut clone = self.clone();
+        clone.graph.reset();
+        clone.clock = Clock::new(sr as f64, self.clock.tempo());
+        clone.clock.play(0);
+        clone
+            .clock
+            .set_click(self.clock.click_enabled(), self.clock.click_gain());
+        if let Some((ls, le)) = self.clock.loop_region() {
+            clone.clock.set_loop(ls, le);
+        }
+        let cs = n * 2;
+        let mut out = vec![0.0f32; num_blocks * cs];
+        for slot in out.chunks_mut(cs) {
+            clone.render_play_block(slot);
+        }
+        out
+    }
+
+    /// Render the offline mixdown and encode WAV bytes (bits: 16, 24 or 32f).
+    pub fn export_wav(&self, bits: u32) -> Vec<u8> {
+        let sr = self.graph.sample_rate() as u32;
+        let mix = self.mixdown_timeline();
+        let wav_bits = match bits {
+            24 => WavBits::I24,
+            32 => WavBits::F32,
+            _ => WavBits::I16,
+        };
+        write_wav(&mix, sr, 2, wav_bits)
     }
 
     pub fn reset(&mut self) {

@@ -28,5 +28,6 @@ pub mod io {
     pub mod wav;
 }
 
-#[cfg(target_arch = "wasm32")]
-mod wasm_api;
+// The wasm-bindgen API also compiles natively (the attribute degrades to a
+// plain impl), so the playback/export surface is testable without a browser.
+pub mod wasm_api;

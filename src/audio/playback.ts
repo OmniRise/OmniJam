@@ -1,0 +1,192 @@
+/**
+ * Realtime playback host: owns the WASM engine on the main thread and keeps
+ * the worklet's transport (ring buffer or chunk queue) fed ahead of the audio
+ * callback by rendering engine blocks on a timer.
+ *
+ * The engine is the single source of transport truth: `render_play_block`
+ * advances the sample-accurate clock, applies the loop region, mixes track
+ * timeline PCM through the FX graph and adds metronome clicks.
+ */
+
+import { loadEngine, type Engine } from '../engine-bridge/loader.js';
+import type { EngineAudio } from './context.js';
+import { sendChunk } from './context.js';
+import { BLOCK_SIZE, MAX_TRACKS, SAMPLE_RATE } from '../state/project.js';
+import type { FxParams } from '../engine-bridge/types.js';
+
+const TARGET_FILL_FRAMES = 6144; // ~128 ms of queued audio
+const TIMER_MS = 20;
+
+export class EngineHost {
+  private engine: Engine | null = null;
+  private audio: EngineAudio | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private stoppedPosition = 0;
+  private outBlock = new Float32Array(BLOCK_SIZE * 2);
+  private pendingLeft = new Float32Array(4096);
+  private pendingRight = new Float32Array(4096);
+  private pendingFill = 0;
+
+  /** After start(), the host is usable. */
+  async start(): Promise<void> {
+    if (this.engine) return;
+    const { startEngineAudio } = await import('./context.js');
+    this.audio = await startEngineAudio();
+    this.engine = await loadEngine({
+      sampleRate: SAMPLE_RATE,
+      numTracks: MAX_TRACKS,
+      blockSize: BLOCK_SIZE,
+    });
+    if (this.audio.context.state === 'suspended') {
+      await this.audio.context.resume();
+    }
+    this.timer = setInterval(() => this.pump(), TIMER_MS);
+  }
+
+  get ready(): boolean {
+    return this.engine !== null;
+  }
+
+  private pump(): void {
+    const engine = this.engine;
+    const audio = this.audio;
+    if (!engine || !audio || !engine.is_playing()) return;
+
+    if (audio.writer) {
+      while (audio.ringHeader !== null) {
+        const write = Atomics.load(audio.ringHeader, 0) >>> 0;
+        const read = Atomics.load(audio.ringHeader, 1) >>> 0;
+        const fill = (write - read) / 2;
+        if (fill >= TARGET_FILL_FRAMES) break;
+        engine.render_play_block(this.outBlock);
+        const frames = BLOCK_SIZE;
+        const l = new Float32Array(frames);
+        const r = new Float32Array(frames);
+        for (let k = 0; k < frames; k++) {
+          l[k] = this.outBlock[2 * k];
+          r[k] = this.outBlock[2 * k + 1];
+        }
+        if (audio.writer.write([l, r], frames) < frames) break; // ring full
+      }
+    } else {
+      // Chunk mode: accumulate into 4096-frame chunks and post transferred.
+      while (this.pendingFill < TARGET_FILL_FRAMES) {
+        engine.render_play_block(this.outBlock);
+        for (let k = 0; k < BLOCK_SIZE; k++) {
+          this.pendingLeft[this.pendingFill + k] = this.outBlock[2 * k];
+          this.pendingRight[this.pendingFill + k] = this.outBlock[2 * k + 1];
+        }
+        this.pendingFill += BLOCK_SIZE;
+        if (this.pendingFill >= this.pendingLeft.length) {
+          const l = this.pendingLeft.slice();
+          const r = this.pendingRight.slice();
+          this.pendingFill = 0;
+          sendChunk(audio, l, r);
+        }
+      }
+    }
+  }
+
+  play(from: number): void {
+    const engine = this.engine;
+    if (!engine) return;
+    this.stoppedPosition = Math.max(0, Math.floor(from));
+    engine.play_from(BigInt(this.stoppedPosition));
+    this.flushTransport();
+    this.pump();
+  }
+
+  stop(): void {
+    const engine = this.engine;
+    if (!engine) return;
+    this.stoppedPosition = Number(engine.position());
+    engine.pause();
+    this.flushTransport();
+  }
+
+  /** Position in samples (live while playing, parked value when stopped). */
+  position(): number {
+    const engine = this.engine;
+    if (!engine) return this.stoppedPosition;
+    return engine.is_playing() ? Number(engine.position()) : this.stoppedPosition;
+  }
+
+  /** True while the engine clock runs. */
+  isPlaying(): boolean {
+    return this.engine?.is_playing() ?? false;
+  }
+
+  /** Park the playhead without playing. */
+  seek(sample: number): void {
+    const pos = Math.max(0, Math.floor(sample));
+    this.stoppedPosition = pos;
+    if (this.engine && this.engine.is_playing()) {
+      this.engine.play_from(BigInt(pos));
+    }
+  }
+
+  // ----- project state push -----
+
+  setTempo(bpm: number): void {
+    this.engine?.set_tempo(bpm);
+  }
+
+  setClick(enabled: boolean, gain = 0.6): void {
+    this.engine?.set_click(enabled, gain);
+  }
+
+  setLoop(enabled: boolean, start: number, end: number): void {
+    if (!this.engine) return;
+    if (enabled && end > start) {
+      this.engine.set_loop(BigInt(Math.floor(start)), BigInt(Math.floor(end)));
+    } else {
+      this.engine.clear_loop();
+    }
+  }
+
+  setTrackParams(index: number, gain: number, pan: number, mute: boolean, solo: boolean): void {
+    this.engine?.set_track_params(index, gain, pan, mute, solo);
+  }
+
+  setTrackFx(index: number, fx: FxParams): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.set_track_eq(index, fx.eqLowDb, fx.eqMidDb, fx.eqHighDb, fx.eqEnabled);
+    engine.set_track_comp(
+      index,
+      fx.compThresholdDb,
+      fx.compRatio,
+      fx.compMakeupDb,
+      fx.compEnabled,
+    );
+    engine.set_track_delay(index, fx.delayTimeS, fx.delayFeedback, fx.delayWet, fx.delayDry, fx.delayEnabled);
+    engine.set_track_reverb(index, fx.reverbRt60S, fx.reverbWet, fx.reverbDry, fx.reverbEnabled);
+  }
+
+  setMasterGain(gain: number): void {
+    // v0.1: master gain rides the per-track gains (graph default 1) — kept
+    // for future exposure of graph.set_master_gain via WASM.
+    void gain;
+  }
+
+  /** Replace one track's timeline PCM in the engine. */
+  setTrackPcm(index: number, pcm: Float32Array): void {
+    this.engine?.set_track_pcm(index, pcm);
+  }
+
+  setProjectLen(len: number): void {
+    this.engine?.set_project_len(BigInt(Math.floor(len)));
+  }
+
+  /** Drop queued audio so stops/seeks don't replay stale frames. */
+  flushTransport(): void {
+    this.audio?.node.port.postMessage({ type: 'clear' });
+    this.pendingFill = 0;
+  }
+
+  dispose(): void {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+    this.engine = null;
+  }
+}

@@ -39,11 +39,13 @@ fn silence_in_is_silence_out_through_every_fx_stage() {
         };
         g.mixdown(&owned, 3)
     };
-    let mut fx = FxParams::default();
-    fx.eq_enabled = true;
-    fx.comp_enabled = true;
-    fx.delay_enabled = true;
-    fx.reverb_enabled = true;
+    let fx = FxParams {
+        eq_enabled: true,
+        comp_enabled: true,
+        delay_enabled: true,
+        reverb_enabled: true,
+        ..FxParams::default()
+    };
     let out = stages(&fx);
     assert_eq!(out.len(), 3 * BLOCK * 2);
     assert!(
@@ -85,13 +87,15 @@ fn delay_impulse_lands_at_the_set_time_and_decays() {
 #[test]
 fn sine_sweep_through_fx_chain_stays_finite_and_bounded() {
     let g = MixGraph::new(SR, 1, BLOCK);
-    let mut fx = FxParams::default();
-    fx.eq_enabled = true;
-    fx.eq_low_db = 6.0;
-    fx.comp_enabled = true;
-    fx.comp_threshold_db = -18.0;
-    fx.delay_enabled = true;
-    fx.reverb_enabled = true;
+    let fx = FxParams {
+        eq_enabled: true,
+        eq_low_db: 6.0,
+        comp_enabled: true,
+        comp_threshold_db: -18.0,
+        delay_enabled: true,
+        reverb_enabled: true,
+        ..FxParams::default()
+    };
     // Log-swept sine 40 Hz -> 12 kHz over 2 seconds.
     let n = 2 * SR as usize;
     let mut input = Vec::with_capacity(n);

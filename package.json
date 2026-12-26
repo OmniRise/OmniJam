@@ -13,6 +13,8 @@
   "devDependencies": {
     "@eslint/js": "^9.20.0",
     "@types/node": "^24.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "eslint": "^9.20.0",
     "typescript": "^5.7.0",
     "typescript-eslint": "^8.24.0",
@@ -21,5 +23,10 @@
   },
   "allowScripts": {
     "esbuild@0.28.2": true
+  },
+  "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }
