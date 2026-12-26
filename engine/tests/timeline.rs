@@ -63,7 +63,7 @@ fn loop_region_wraps_playback_and_mixdown_identically() {
     // Render 5.6 s worth and confirm the wrapped region is audible (after the
     // 5 s loop end wraps back to 4 s, the 0.5 s tone restarts).
     let mut audible_wrapped = false;
-    for i in 0..((5.6 * SR as f32) as usize / BLOCK) {
+    for i in 0..((5.6 * SR) as usize / BLOCK) {
         e.render_play_block(&mut out);
         if i * BLOCK > (le as usize) + BLOCK {
             audible_wrapped |= out.iter().any(|v| v.abs() > 0.05);

@@ -117,7 +117,6 @@ export default function Studio() {
       view.dispose();
       timelineRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Keep the timeline in sync with project state.
@@ -257,7 +256,6 @@ export default function Studio() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedClipId, project.tempo, project.snap]);
 
   const projectLen = projectLength(project.tracks, project.tempo);
