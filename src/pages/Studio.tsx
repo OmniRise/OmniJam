@@ -8,6 +8,7 @@ import {
   MAX_TRACKS,
   projectLength,
   SAMPLE_RATE,
+  samplesPerBar,
   snapToGrid,
   splitClipAt,
   type Project,
@@ -28,6 +29,7 @@ export default function Studio() {
   const [selTrack, setSelTrack] = useState(0);
   const [fxOpen, setFxOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [recording, setRecording] = useState(false);
   const [status, setStatus] = useState('Loading engine…');
 
   const hostRef = useRef<EngineHost | null>(null);
@@ -37,6 +39,7 @@ export default function Studio() {
   const posLabelRef = useRef<HTMLSpanElement | null>(null);
   const playingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const recInfoRef = useRef<{ idx: number; startPos: number; trim: number } | null>(null);
 
   // Boot the audio host once.
   useEffect(() => {
@@ -117,6 +120,7 @@ export default function Studio() {
       view.dispose();
       timelineRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Keep the timeline in sync with project state.
@@ -229,10 +233,69 @@ export default function Studio() {
   };
 
   const togglePlay = (): void => {
+    if (recording) return;
     const host = hostRef.current;
     if (!host?.ready) return;
     if (host.isPlaying()) host.stop();
     else host.play(posRef.current);
+  };
+
+  const toggleRecord = (): void => {
+    const host = hostRef.current;
+    if (!host?.ready) return;
+    if (recording) {
+      void stopRec();
+      return;
+    }
+    let idx = project.tracks.findIndex((t) => t.armed);
+    if (idx < 0) {
+      idx = Math.min(selTrack, project.tracks.length - 1);
+      mutateTrack(idx, (t) => ({ ...t, armed: true }));
+    }
+    const startPos = Math.max(0, Math.floor(posRef.current));
+    const trim = project.countIn ? samplesPerBar(project.tempo) : 0;
+    recInfoRef.current = { idx, startPos, trim };
+    setRecording(true);
+    setStatus(trim > 0 ? 'Recording (count-in click)…' : 'Recording…');
+    host.setClick(true, 0.7);
+    host.play(startPos);
+    host
+      .startRecording()
+      .catch((e: unknown) => {
+        host.stop();
+        setRecording(false);
+        setStatus(`Mic failed: ${String(e)}`);
+      });
+  };
+
+  const stopRec = async (): Promise<void> => {
+    const host = hostRef.current;
+    const info = recInfoRef.current;
+    if (!host || !info) return;
+    host.stop();
+    const pcm = await host.stopRecording();
+    host.setClick(project.click);
+    setRecording(false);
+    const start = info.startPos + info.trim;
+    const cut = Math.min(info.trim, pcm.length);
+    const take = pcm.slice(cut);
+    if (take.length < SAMPLE_RATE / 4) {
+      setStatus('Take too short, discarded');
+      return;
+    }
+    mutateTrack(info.idx, (t) => ({
+      ...t,
+      clips: [
+        ...t.clips,
+        {
+          id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: `Take ${t.clips.length + 1}`,
+          start,
+          pcm: take,
+        },
+      ],
+    }));
+    setStatus(`Take on ${project.tracks[info.idx]?.name ?? 'track'}: ${(take.length / SAMPLE_RATE).toFixed(1)}s`);
   };
 
   const seekTo = (sample: number): void => {
@@ -256,6 +319,7 @@ export default function Studio() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedClipId, project.tempo, project.snap]);
 
   const projectLen = projectLength(project.tracks, project.tempo);
@@ -387,7 +451,15 @@ export default function Studio() {
       )}
 
       <footer className="oj-transport">
-        <button className="oj-btn oj-play" onClick={togglePlay} disabled={!ready}>
+        <button
+          className={`oj-btn oj-record${recording ? ' is-recording' : ''}`}
+          onClick={() => void toggleRecord()}
+          disabled={!ready}
+          title="Record on the armed track (R button). Count-in adds one bar of click before the take."
+        >
+          {recording ? '■ Stop rec' : '● Record'}
+        </button>
+        <button className="oj-btn oj-play" onClick={togglePlay} disabled={!ready || recording}>
           {playing ? '■ Stop' : '▶ Play'}
         </button>
         <button className="oj-btn" onClick={() => seekTo(0)} title="Return to start">⏮</button>
@@ -405,6 +477,14 @@ export default function Studio() {
             onChange={(e) => setProject((p) => ({ ...p, click: e.target.checked }))}
           />
           click
+        </label>
+        <label className="oj-check">
+          <input
+            type="checkbox"
+            checked={project.countIn}
+            onChange={(e) => setProject((p) => ({ ...p, countIn: e.target.checked }))}
+          />
+          count-in
         </label>
         <label className="oj-check">
           <input

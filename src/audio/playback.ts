@@ -10,7 +10,7 @@
 
 import { loadEngine, type Engine } from '../engine-bridge/loader.js';
 import type { EngineAudio } from './context.js';
-import { sendChunk } from './context.js';
+import { sendChunk, startMicInput } from './context.js';
 import { BLOCK_SIZE, MAX_TRACKS, SAMPLE_RATE } from '../state/project.js';
 import type { FxParams } from '../engine-bridge/types.js';
 
@@ -182,6 +182,55 @@ export class EngineHost {
   flushTransport(): void {
     this.audio?.node.port.postMessage({ type: 'clear' });
     this.pendingFill = 0;
+  }
+
+  // ----- mic recording -----
+
+  private recChunks: Array<{ left: Float32Array; right: Float32Array }> = [];
+  private recHandler: ((event: MessageEvent) => void) | null = null;
+
+  /** Open the mic and arm the recorder worklet. Start transport right after. */
+  async startRecording(): Promise<void> {
+    const audio = this.audio;
+    if (!audio) throw new Error('audio host not started');
+    await startMicInput(audio);
+    this.recChunks = [];
+    this.recHandler = (event: MessageEvent): void => {
+      const msg = event.data as { type?: string; left?: Float32Array; right?: Float32Array };
+      if (msg?.type === 'audio' && msg.left && msg.right) {
+        this.recChunks.push({ left: msg.left, right: msg.right });
+      }
+    };
+    audio.recorder.port.addEventListener('message', this.recHandler as EventListener);
+    audio.recorder.port.postMessage({ type: 'arm' });
+  }
+
+  /** Disarm the recorder and return the captured take as mono PCM. */
+  async stopRecording(): Promise<Float32Array> {
+    const audio = this.audio;
+    if (!audio) return new Float32Array(0);
+    audio.recorder.port.postMessage({ type: 'disarm' });
+    // Give the worklet a beat to flush its tail chunk before detaching.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    if (this.recHandler) {
+      audio.recorder.port.removeEventListener('message', this.recHandler as EventListener);
+      this.recHandler = null;
+    }
+    const parts = this.recChunks;
+    this.recChunks = [];
+    let total = 0;
+    for (const p of parts) total += p.left.length;
+    const mono = new Float32Array(total);
+    let offset = 0;
+    for (const p of parts) {
+      const l = p.left;
+      const r = p.right;
+      for (let i = 0; i < l.length; i++) {
+        mono[offset + i] = (l[i] + (r[i] ?? l[i])) * 0.5;
+      }
+      offset += l.length;
+    }
+    return mono;
   }
 
   dispose(): void {
