@@ -31,16 +31,32 @@ export class EngineHost {
   async start(): Promise<void> {
     if (this.engine) return;
     const { startEngineAudio } = await import('./context.js');
-    this.audio = await startEngineAudio();
+    // Engine first: loading it never needs a user gesture.
     this.engine = await loadEngine({
       sampleRate: SAMPLE_RATE,
       numTracks: MAX_TRACKS,
       blockSize: BLOCK_SIZE,
     });
-    if (this.audio.context.state === 'suspended') {
-      await this.audio.context.resume();
-    }
+    this.audio = await startEngineAudio();
     this.timer = setInterval(() => this.pump(), TIMER_MS);
+    // Autoplay policy: on a hosted page the AudioContext starts suspended
+    // and resume() only settles after a gesture. Never await it here, or
+    // the studio hangs on "Loading engine…" forever. Resume on the first
+    // pointer/key press instead.
+    void this.resumeWhenAllowed();
+  }
+
+  private async resumeWhenAllowed(): Promise<void> {
+    const audio = this.audio;
+    if (!audio || audio.context.state !== 'suspended') return;
+    const ctx = audio.context;
+    const resume = (): void => {
+      void ctx.resume().catch(() => undefined);
+      window.removeEventListener('pointerdown', resume);
+      window.removeEventListener('keydown', resume);
+    };
+    window.addEventListener('pointerdown', resume);
+    window.addEventListener('keydown', resume);
   }
 
   get ready(): boolean {
