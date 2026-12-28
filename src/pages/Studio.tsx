@@ -193,9 +193,27 @@ export default function Studio() {
 
   const setTrackFx = (idx: number, fx: FxParams): void => mutateTrack(idx, (t) => ({ ...t, fx }));
 
+  /**
+   * Read a picked/dropped file with a fallback: some engines (WebKitGTK in
+   * the desktop shell, locked or cloud-placeholder files) reject
+   * Blob.arrayBuffer() but accept FileReader, and vice versa.
+   */
+  const readBytes = async (file: File): Promise<ArrayBuffer> => {
+    try {
+      return await file.arrayBuffer();
+    } catch {
+      return await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as ArrayBuffer);
+        reader.onerror = () => reject(reader.error ?? new Error('FileReader failed'));
+        reader.readAsArrayBuffer(file);
+      });
+    }
+  };
+
   /** Decode one audio file to mono PCM, ready for a timeline clip. */
   const decodeFile = async (file: File): Promise<{ name: string; pcm: Float32Array; duration: number }> => {
-    const bytes = await file.arrayBuffer();
+    const bytes = await readBytes(file);
     // Decode via a throwaway offline context; the engine host context stays untouched.
     const ctx = new OfflineAudioContext(1, 128, SAMPLE_RATE);
     const buffer = await ctx.decodeAudioData(bytes);
@@ -216,7 +234,8 @@ export default function Studio() {
       setStatus(`Imported ${name} (${duration.toFixed(1)}s) → ${projectRef.current.tracks[idx]?.name ?? 'track'}`);
       return startSample + pcm.length;
     } catch (e: unknown) {
-      setStatus(`Import failed: ${String(e)}`);
+      const why = `${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB): ${String(e)}`;
+      setStatus(`Import failed — ${why}`);
       return null;
     }
   };
@@ -227,9 +246,13 @@ export default function Studio() {
 
   /** Drop zone: import every dropped audio file back-to-back from the playhead. */
   const onDropFiles = async (files: FileList): Promise<void> => {
+    if (files.length === 0) {
+      setStatus('Drop registered but no file reached the app — use the Import button');
+      return;
+    }
     const audio = Array.from(files).filter(isAudioFile);
     if (audio.length === 0) {
-      setStatus('Drop audio files (WAV/MP3/OGG/FLAC)');
+      setStatus(`Not an audio file: ${Array.from(files).map((f) => f.name).join(', ')}`);
       return;
     }
     let cursor: number | null = posRef.current;
