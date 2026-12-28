@@ -80,6 +80,11 @@ impl Engine {
         }
     }
 
+    /// Master bus gain (pre-limiter, clamped 0..4 in the graph).
+    pub fn set_master_gain(&mut self, gain: f32) {
+        self.graph.set_master_gain(gain);
+    }
+
     pub fn set_track_eq(&mut self, index: usize, low_db: f32, mid_db: f32, high_db: f32, enabled: bool) {
         if let Some(p) = self.params.get_mut(index) {
             p.fx.eq_enabled = enabled;

@@ -6,15 +6,22 @@
  * The engine is the single source of transport truth: `render_play_block`
  * advances the sample-accurate clock, applies the loop region, mixes track
  * timeline PCM through the FX graph and adds metronome clicks.
+ *
+ * Pacing: ring-buffer mode (cross-origin isolated pages) is paced by the
+ * ring's finite capacity. Chunk mode has no natural backpressure, so it is
+ * paced against the wall clock — the transport clock must never outrun the
+ * audio the user actually hears, or the playhead, pause, seek and split all
+ * read garbage positions.
  */
 
 import { loadEngine, type Engine } from '../engine-bridge/loader.js';
 import type { EngineAudio } from './context.js';
 import { sendChunk, startMicInput } from './context.js';
+import { pacedTargetSamples } from './pacing.js';
 import { BLOCK_SIZE, MAX_TRACKS, SAMPLE_RATE } from '../state/project.js';
 import type { FxParams } from '../engine-bridge/types.js';
 
-const TARGET_FILL_FRAMES = 6144; // ~128 ms of queued audio
+const TARGET_FILL_FRAMES = 6144; // ~128 ms of queued audio (ring mode)
 const TIMER_MS = 20;
 
 export class EngineHost {
@@ -26,6 +33,15 @@ export class EngineHost {
   private pendingLeft = new Float32Array(4096);
   private pendingRight = new Float32Array(4096);
   private pendingFill = 0;
+  /** Wall-clock pacing anchor: performance.now() taken at resetAnchor(). */
+  private anchorWallMs = 0;
+  /** Cumulative samples rendered since the anchor — wrap-safe pacing basis. */
+  private cumRendered = 0;
+  private lastContextState = '';
+  /** Project length in samples; reaching it auto-stops (unless looping/recording). */
+  private autoStopLen = 0;
+  private loopActive = false;
+  private suppressAutoStop = false;
 
   /** After start(), the host is usable. */
   async start(): Promise<void> {
@@ -38,6 +54,7 @@ export class EngineHost {
       blockSize: BLOCK_SIZE,
     });
     this.audio = await startEngineAudio();
+    this.resetAnchor();
     this.timer = setInterval(() => this.pump(), TIMER_MS);
     // Autoplay policy: on a hosted page the AudioContext starts suspended
     // and resume() only settles after a gesture. Never await it here, or
@@ -63,10 +80,39 @@ export class EngineHost {
     return this.engine !== null;
   }
 
+  /** How engine output reaches the speakers (diagnostics for bug reports). */
+  get audioMode(): 'sab' | 'chunk' | 'none' {
+    if (!this.audio) return 'none';
+    return this.audio.writer ? 'sab' : 'chunk';
+  }
+
+  /** Recording flows keep transport rolling past the project end. */
+  setSuppressAutoStop(suppress: boolean): void {
+    this.suppressAutoStop = suppress;
+  }
+
+  private resetAnchor(): void {
+    this.anchorWallMs = performance.now();
+    this.cumRendered = 0;
+  }
+
   private pump(): void {
     const engine = this.engine;
     const audio = this.audio;
     if (!engine || !audio || !engine.is_playing()) return;
+
+    // A suspended context cannot consume audio; rendering ahead would queue
+    // silence and desync the clock from what the user hears. Re-anchor when
+    // it starts running so no stale backlog is rendered at once.
+    const state = audio.context.state;
+    if (state !== 'running') {
+      this.lastContextState = state;
+      return;
+    }
+    if (this.lastContextState !== 'running') {
+      this.lastContextState = 'running';
+      this.resetAnchor();
+    }
 
     if (audio.writer) {
       while (audio.ringHeader !== null) {
@@ -85,9 +131,16 @@ export class EngineHost {
         if (audio.writer.write([l, r], frames) < frames) break; // ring full
       }
     } else {
-      // Chunk mode: accumulate into 4096-frame chunks and post transferred.
-      while (this.pendingFill < TARGET_FILL_FRAMES) {
+      // Chunk mode: pace the cumulative rendered amount against the wall
+      // clock so audio renders at 1x realtime (the old loop rendered ~6x and
+      // the playhead raced off the timeline). The basis is cumulative
+      // samples, NOT the engine clock: inside a loop region the clock wraps
+      // backwards and a clock-vs-target comparison would never terminate.
+      const elapsedSamples = pacedTargetSamples(this.anchorWallMs, 0, performance.now(), SAMPLE_RATE);
+      const targetCumulative = elapsedSamples + TARGET_FILL_FRAMES;
+      while (this.cumRendered < targetCumulative) {
         engine.render_play_block(this.outBlock);
+        this.cumRendered += BLOCK_SIZE;
         for (let k = 0; k < BLOCK_SIZE; k++) {
           this.pendingLeft[this.pendingFill + k] = this.outBlock[2 * k];
           this.pendingRight[this.pendingFill + k] = this.outBlock[2 * k + 1];
@@ -101,6 +154,16 @@ export class EngineHost {
         }
       }
     }
+    this.autoStopIfAtEnd();
+  }
+
+  /** Stop transport when playback runs past the end of the project content. */
+  private autoStopIfAtEnd(): void {
+    const engine = this.engine;
+    if (!engine || !engine.is_playing() || this.suppressAutoStop || this.loopActive) return;
+    if (this.autoStopLen > 0 && Number(engine.position()) >= this.autoStopLen) {
+      this.stop();
+    }
   }
 
   play(from: number): void {
@@ -112,6 +175,7 @@ export class EngineHost {
     this.pump();
   }
 
+  /** Pause: park the playhead at the live position, keep it for resume. */
   stop(): void {
     const engine = this.engine;
     if (!engine) return;
@@ -120,11 +184,26 @@ export class EngineHost {
     this.flushTransport();
   }
 
-  /** Position in samples (live while playing, parked value when stopped). */
+  /** Position in samples — the audible position, not the render-ahead clock. */
   position(): number {
     const engine = this.engine;
     if (!engine) return this.stoppedPosition;
-    return engine.is_playing() ? Number(engine.position()) : this.stoppedPosition;
+    if (!engine.is_playing()) return this.stoppedPosition;
+    let pos = Number(engine.position());
+    const audio = this.audio;
+    if (audio?.ringHeader) {
+      // Ring mode: the engine clock leads the audible audio by whatever sits
+      // in the ring; subtract it so the playhead tracks the sound.
+      const write = Atomics.load(audio.ringHeader, 0) >>> 0;
+      const read = Atomics.load(audio.ringHeader, 1) >>> 0;
+      pos = Math.max(this.stoppedPosition, pos - (write - read) / 2);
+    } else if (audio) {
+      // Chunk mode: subtract the render-ahead estimate the same way.
+      const elapsedSamples = pacedTargetSamples(this.anchorWallMs, 0, performance.now(), SAMPLE_RATE);
+      const inflight = Math.max(0, this.cumRendered - elapsedSamples);
+      pos = Math.max(this.stoppedPosition, pos - inflight);
+    }
+    return pos;
   }
 
   /** True while the engine clock runs. */
@@ -132,12 +211,14 @@ export class EngineHost {
     return this.engine?.is_playing() ?? false;
   }
 
-  /** Park the playhead without playing. */
+  /** Park the playhead; when playing, flush queued audio so seeks are instant. */
   seek(sample: number): void {
     const pos = Math.max(0, Math.floor(sample));
     this.stoppedPosition = pos;
     if (this.engine && this.engine.is_playing()) {
       this.engine.play_from(BigInt(pos));
+      this.flushTransport();
+      this.pump();
     }
   }
 
@@ -155,8 +236,10 @@ export class EngineHost {
     if (!this.engine) return;
     if (enabled && end > start) {
       this.engine.set_loop(BigInt(Math.floor(start)), BigInt(Math.floor(end)));
+      this.loopActive = true;
     } else {
       this.engine.clear_loop();
+      this.loopActive = false;
     }
   }
 
@@ -180,9 +263,7 @@ export class EngineHost {
   }
 
   setMasterGain(gain: number): void {
-    // v0.1: master gain rides the per-track gains (graph default 1) — kept
-    // for future exposure of graph.set_master_gain via WASM.
-    void gain;
+    this.engine?.set_master_gain(gain);
   }
 
   /** Replace one track's timeline PCM in the engine. */
@@ -191,13 +272,15 @@ export class EngineHost {
   }
 
   setProjectLen(len: number): void {
-    this.engine?.set_project_len(BigInt(Math.floor(len)));
+    this.autoStopLen = Math.floor(len);
+    this.engine?.set_project_len(BigInt(this.autoStopLen));
   }
 
   /** Drop queued audio so stops/seeks don't replay stale frames. */
   flushTransport(): void {
     this.audio?.node.port.postMessage({ type: 'clear' });
     this.pendingFill = 0;
+    this.resetAnchor();
   }
 
   // ----- mic recording -----
@@ -218,6 +301,10 @@ export class EngineHost {
       }
     };
     audio.recorder.port.addEventListener('message', this.recHandler as EventListener);
+    // MessagePort only delivers with addEventListener after an explicit
+    // start(): onmessage auto-starts, addEventListener does not. Without
+    // this the capture runs but the main thread receives zero chunks.
+    audio.recorder.port.start();
     audio.recorder.port.postMessage({ type: 'arm' });
   }
 
@@ -247,6 +334,15 @@ export class EngineHost {
       offset += l.length;
     }
     return mono;
+  }
+
+  /** Diagnostics for bug reports: is the mic wired and capturing? */
+  recorderState(): { chunks: number; ctxState: string; mic: boolean } {
+    return {
+      chunks: this.recChunks.length,
+      ctxState: this.audio?.context.state ?? 'none',
+      mic: !!this.audio?.micStream,
+    };
   }
 
   dispose(): void {

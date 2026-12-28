@@ -17,6 +17,12 @@ export interface EngineAudio {
   /** True when the engine node is fed via posted chunks (no SAB). */
   chunkMode: boolean;
   micStream: MediaStream | null;
+  /**
+   * Keep the source node referenced: Chromium garbage-collects unreferenced
+   * MediaStreamAudioSourceNodes even when connected, which silently starves
+   * the recorder (v0.1.0 record bug).
+   */
+  micSource: MediaStreamAudioSourceNode | null;
 }
 
 const WORKLET_URL = new URL('./worklet-processor.js', import.meta.url);
@@ -53,7 +59,7 @@ export async function startEngineAudio(): Promise<EngineAudio> {
   });
 
   node.connect(context.destination);
-  return { context, node, recorder, writer, ringHeader, chunkMode, micStream: null };
+  return { context, node, recorder, writer, ringHeader, chunkMode, micStream: null, micSource: null };
 }
 
 /** Request the microphone and route it into the recorder node. */
@@ -65,6 +71,7 @@ export async function startMicInput(audio: EngineAudio): Promise<MediaStream> {
   const source = audio.context.createMediaStreamSource(stream);
   source.connect(audio.recorder);
   audio.micStream = stream;
+  audio.micSource = source; // referenced, or Chromium GCs it mid-recording
   return stream;
 }
 

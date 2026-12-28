@@ -16,8 +16,8 @@ import {
 } from '../state/project.js';
 import { TimelineView, TRACK_HEIGHT } from '../canvas/timeline.js';
 import { EngineHost } from '../audio/playback.js';
-import { downmix } from '../io/import.js';
-import { downloadBytes, renderMixdown } from '../io/export.js';
+import { downmix, isAudioFile } from '../io/import.js';
+import { downloadBytes, exportProject, type ExportFormat } from '../io/export.js';
 import type { FxParams } from '../engine-bridge/types.js';
 
 /** OmniJam Studio — the DAW screen. Phase P2: playback, timeline, import, export, mixer, FX. */
@@ -29,7 +29,9 @@ export default function Studio() {
   const [selTrack, setSelTrack] = useState(0);
   const [fxOpen, setFxOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('wav16');
   const [recording, setRecording] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [status, setStatus] = useState('Loading engine…');
 
   const hostRef = useRef<EngineHost | null>(null);
@@ -40,6 +42,13 @@ export default function Studio() {
   const playingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const recInfoRef = useRef<{ idx: number; startPos: number; trim: number } | null>(null);
+  /** Latest project/recording/selection for handlers that must not be stale. */
+  const projectRef = useRef(project);
+  const recRef = useRef(false);
+  const selectedClipRef = useRef<string | null>(null);
+  projectRef.current = project;
+  recRef.current = recording;
+  selectedClipRef.current = selectedClipId;
 
   // Boot the audio host once.
   useEffect(() => {
@@ -51,7 +60,7 @@ export default function Studio() {
       .then(() => {
         if (!disposed) {
           setReady(true);
-          setStatus('Ready');
+          setStatus(host.audioMode === 'chunk' ? 'Ready (compat audio)' : 'Ready');
         }
       })
       .catch((e: unknown) => setStatus(`Engine failed: ${String(e)}`));
@@ -86,10 +95,13 @@ export default function Studio() {
     return () => cancelAnimationFrame(raf);
   }, [project.tempo]);
 
-  // Push the whole project into the engine whenever it changes.
+  // Push the whole project into the engine whenever it changes. While a take
+  // is being recorded the transport state (count-in click) is owned by the
+  // record flow — a mid-take push would override it.
   useEffect(() => {
     const host = hostRef.current;
     if (!host?.ready) return;
+    if (recRef.current) return;
     const len = projectLength(project.tracks, project.tempo);
     host.setProjectLen(len);
     host.setTempo(project.tempo);
@@ -126,6 +138,18 @@ export default function Studio() {
   useEffect(() => {
     timelineRef.current?.update(project.tracks, project.tempo, project.snap, project.loop);
   }, [project]);
+
+  // Read-only debug handle for headless feature probes (and pasting into the
+  // console when reporting bugs). Not a public API.
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__oj = {
+      project: () => projectRef.current,
+      host: () => hostRef.current,
+      posText: () => posLabelRef.current?.textContent ?? null,
+      selected: () => selectedClipRef.current,
+      recState: () => hostRef.current?.recorderState() ?? null,
+    };
+  }, []);
 
   const mutateTrack = (idx: number, fn: (t: Track) => Track): void => {
     setProject((p) => ({
@@ -169,23 +193,49 @@ export default function Studio() {
 
   const setTrackFx = (idx: number, fx: FxParams): void => mutateTrack(idx, (t) => ({ ...t, fx }));
 
-  const onImportFile = async (file: File): Promise<void> => {
+  /** Decode one audio file to mono PCM, ready for a timeline clip. */
+  const decodeFile = async (file: File): Promise<{ name: string; pcm: Float32Array; duration: number }> => {
+    const bytes = await file.arrayBuffer();
+    // Decode via a throwaway offline context; the engine host context stays untouched.
+    const ctx = new OfflineAudioContext(1, 128, SAMPLE_RATE);
+    const buffer = await ctx.decodeAudioData(bytes);
+    return { name: file.name, pcm: downmix(buffer), duration: buffer.duration };
+  };
+
+  /** Import one file onto the selected track at `start` (snapped). Returns null on failure. */
+  const importAudioFile = async (file: File, start: number): Promise<number | null> => {
     try {
       setStatus(`Decoding ${file.name}…`);
-      const bytes = await file.arrayBuffer();
-      // Decode via a throwaway offline context; the engine host context stays untouched.
-      const ctx = new OfflineAudioContext(1, 128, SAMPLE_RATE);
-      const buffer = await ctx.decodeAudioData(bytes);
-      const pcm = downmix(buffer);
-      const start = snapToGrid(posRef.current, project.tempo, project.snap);
-      const idx = Math.min(selTrack, project.tracks.length - 1);
+      const { name, pcm, duration } = await decodeFile(file);
+      const startSample = snapToGrid(start, projectRef.current.tempo, projectRef.current.snap);
+      const idx = Math.min(selTrack, projectRef.current.tracks.length - 1);
       mutateTrack(idx, (t) => ({
         ...t,
-        clips: [...t.clips, { id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name: file.name, start, pcm }],
+        clips: [...t.clips, { id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name, start: startSample, pcm }],
       }));
-      setStatus(`Imported ${file.name} (${(buffer.duration).toFixed(1)}s) → ${project.tracks[idx]?.name ?? 'track'}`);
+      setStatus(`Imported ${name} (${duration.toFixed(1)}s) → ${projectRef.current.tracks[idx]?.name ?? 'track'}`);
+      return startSample + pcm.length;
     } catch (e: unknown) {
       setStatus(`Import failed: ${String(e)}`);
+      return null;
+    }
+  };
+
+  const onImportFile = async (file: File): Promise<void> => {
+    await importAudioFile(file, posRef.current);
+  };
+
+  /** Drop zone: import every dropped audio file back-to-back from the playhead. */
+  const onDropFiles = async (files: FileList): Promise<void> => {
+    const audio = Array.from(files).filter(isAudioFile);
+    if (audio.length === 0) {
+      setStatus('Drop audio files (WAV/MP3/OGG/FLAC)');
+      return;
+    }
+    let cursor: number | null = posRef.current;
+    for (const f of audio) {
+      if (cursor === null) break;
+      cursor = await importAudioFile(f, cursor);
     }
   };
 
@@ -196,9 +246,9 @@ export default function Studio() {
     setExporting(true);
     setStatus('Rendering mixdown…');
     try {
-      const bytes = await renderMixdown(project);
-      downloadBytes(bytes, 'omnijam-mixdown.wav');
-      setStatus(`Exported omnijam-mixdown.wav (${(bytes.length / 1024 / 1024).toFixed(1)} MB)`);
+      const { bytes, ext } = await exportProject(projectRef.current, exportFormat, setStatus);
+      downloadBytes(bytes, `omnijam-mixdown.${ext}`);
+      setStatus(`Exported omnijam-mixdown.${ext} (${(bytes.length / 1024 / 1024).toFixed(1)} MB)`);
     } catch (e: unknown) {
       setStatus(`Export failed: ${String(e)}`);
     } finally {
@@ -207,64 +257,83 @@ export default function Studio() {
   };
 
   const deleteSelectedClip = (): void => {
-    if (!selectedClipId) return;
+    const clipId = selectedClipRef.current;
+    if (!clipId) return;
     setProject((p) => ({
       ...p,
-      tracks: p.tracks.map((t) => ({ ...t, clips: t.clips.filter((c) => c.id !== selectedClipId) })),
+      tracks: p.tracks.map((t) => ({ ...t, clips: t.clips.filter((c) => c.id !== clipId) })),
     }));
     timelineRef.current?.selectClip(null);
     setSelectedClipId(null);
   };
 
   const splitSelectedClip = (): void => {
-    if (!selectedClipId) return;
+    const clipId = selectedClipRef.current;
+    if (!clipId) {
+      setStatus('Select a clip first, then split at the playhead');
+      return;
+    }
     const at = posRef.current;
+    const hostTrack = projectRef.current.tracks.find((t) => t.clips.some((c) => c.id === clipId));
+    const clip = hostTrack?.clips.find((c) => c.id === clipId);
+    const parts = clip ? splitClipAt(clip, at) : null;
+    if (!hostTrack || !clip || !parts) {
+      setStatus('Split needs the playhead inside the selected clip');
+      return;
+    }
+    const trackId = hostTrack.id;
     setProject((p) => ({
       ...p,
-      tracks: p.tracks.map((t) => {
-        const clip = t.clips.find((c) => c.id === selectedClipId);
-        if (!clip) return t;
-        const parts = splitClipAt(clip, at);
-        if (!parts) return t;
-        return { ...t, clips: [...t.clips.filter((c) => c.id !== clip.id), ...parts] };
-      }),
+      tracks: p.tracks.map((t) =>
+        t.id === trackId
+          ? { ...t, clips: [...t.clips.filter((c) => c.id !== clip.id), ...parts] }
+          : t,
+      ),
     }));
+    // The old clip id no longer exists — drop the stale selection.
+    timelineRef.current?.selectClip(null);
+    setSelectedClipId(null);
+    setStatus(`Split ${clip.name} at playhead`);
   };
 
   const togglePlay = (): void => {
-    if (recording) return;
+    if (recRef.current) return;
     const host = hostRef.current;
     if (!host?.ready) return;
-    if (host.isPlaying()) host.stop();
+    if (host.isPlaying()) host.stop(); // pause: playhead parks for resume
     else host.play(posRef.current);
   };
 
-  const toggleRecord = (): void => {
+  const toggleRecord = async (): Promise<void> => {
     const host = hostRef.current;
     if (!host?.ready) return;
-    if (recording) {
-      void stopRec();
+    if (recRef.current) {
+      await stopRec();
       return;
     }
-    let idx = project.tracks.findIndex((t) => t.armed);
+    let idx = projectRef.current.tracks.findIndex((t) => t.armed);
     if (idx < 0) {
-      idx = Math.min(selTrack, project.tracks.length - 1);
+      idx = Math.min(selTrack, projectRef.current.tracks.length - 1);
       mutateTrack(idx, (t) => ({ ...t, armed: true }));
     }
     const startPos = Math.max(0, Math.floor(posRef.current));
-    const trim = project.countIn ? samplesPerBar(project.tempo) : 0;
+    const trim = projectRef.current.countIn ? samplesPerBar(projectRef.current.tempo) : 0;
     recInfoRef.current = { idx, startPos, trim };
     setRecording(true);
     setStatus(trim > 0 ? 'Recording (count-in click)…' : 'Recording…');
+    host.setSuppressAutoStop(true);
+    try {
+      // Arm the mic BEFORE the transport starts, so the permission prompt
+      // (first take only) can never eat into the count-in.
+      await host.startRecording();
+    } catch (e: unknown) {
+      host.setSuppressAutoStop(false);
+      setRecording(false);
+      setStatus(`Mic failed: ${String(e)}`);
+      return;
+    }
     host.setClick(true, 0.7);
     host.play(startPos);
-    host
-      .startRecording()
-      .catch((e: unknown) => {
-        host.stop();
-        setRecording(false);
-        setStatus(`Mic failed: ${String(e)}`);
-      });
   };
 
   const stopRec = async (): Promise<void> => {
@@ -273,13 +342,15 @@ export default function Studio() {
     if (!host || !info) return;
     host.stop();
     const pcm = await host.stopRecording();
-    host.setClick(project.click);
+    host.setClick(projectRef.current.click);
+    host.setSuppressAutoStop(false);
+    recInfoRef.current = null;
     setRecording(false);
     const start = info.startPos + info.trim;
     const cut = Math.min(info.trim, pcm.length);
     const take = pcm.slice(cut);
     if (take.length < SAMPLE_RATE / 4) {
-      setStatus('Take too short, discarded');
+      setStatus(`Take too short (${(pcm.length / SAMPLE_RATE).toFixed(2)}s captured, ${(take.length / SAMPLE_RATE).toFixed(2)}s after count-in), discarded`);
       return;
     }
     mutateTrack(info.idx, (t) => ({
@@ -294,7 +365,7 @@ export default function Studio() {
         },
       ],
     }));
-    setStatus(`Take on ${project.tracks[info.idx]?.name ?? 'track'}: ${(take.length / SAMPLE_RATE).toFixed(1)}s`);
+    setStatus(`Take on ${projectRef.current.tracks[info.idx]?.name ?? 'track'}: ${(take.length / SAMPLE_RATE).toFixed(1)}s`);
   };
 
   const seekTo = (sample: number): void => {
@@ -302,7 +373,8 @@ export default function Studio() {
     posRef.current = Math.max(0, sample);
   };
 
-  // Keyboard: space = play/stop, s = split at playhead, Delete = remove clip.
+  // Keyboard: space = play/pause, s = split at playhead, Delete = remove clip.
+  // Handlers read refs, so an empty dep list stays correct.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const el = e.target as HTMLElement | null;
@@ -318,7 +390,19 @@ export default function Studio() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [selectedClipId, project.tempo, project.snap]);
+  }, []);
+
+  // Keep the browser from navigating away when a file is dropped outside the
+  // timeline drop zone.
+  useEffect(() => {
+    const prevent = (e: DragEvent): void => e.preventDefault();
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
 
   const projectLen = projectLength(project.tracks, project.tempo);
   const selTrackData = project.tracks[Math.min(selTrack, project.tracks.length - 1)];
@@ -356,9 +440,19 @@ export default function Studio() {
               e.target.value = '';
             }}
           />
-          <button className="oj-btn oj-btn-accent" onClick={() => void onExport()} disabled={exporting || !ready}>
-            {exporting ? 'Exporting…' : 'Export WAV'}
+          <button className="oj-btn oj-btn-accent" onClick={() => void onExport()} disabled={exporting || recording || !ready}>
+            {exporting ? 'Exporting…' : 'Export'}
           </button>
+          <select
+            className="oj-select"
+            value={exportFormat}
+            onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
+            title="Export format"
+          >
+            <option value="wav16">WAV 16-bit</option>
+            <option value="wav24">WAV 24-bit</option>
+            <option value="mp3">MP3 320k</option>
+          </select>
         </div>
       </header>
 
@@ -433,7 +527,20 @@ export default function Studio() {
           </button>
         </aside>
 
-        <div className="oj-timeline-wrap">
+        <div
+          className={`oj-timeline-wrap${dragOver ? ' is-dragover' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragOver) setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            if (e.dataTransfer.files.length > 0) void onDropFiles(e.dataTransfer.files);
+          }}
+          title="Drop audio files here to import them"
+        >
           <canvas ref={canvasRef} className="oj-timeline" />
         </div>
       </div>
@@ -457,10 +564,12 @@ export default function Studio() {
         >
           {recording ? '■ Stop rec' : '● Record'}
         </button>
-        <button className="oj-btn oj-play" onClick={togglePlay} disabled={!ready || recording}>
-          {playing ? '■ Stop' : '▶ Play'}
+        <button className="oj-btn oj-play" onClick={togglePlay} disabled={!ready || recording} title="Play / pause (space)">
+          {playing ? '⏸ Pause' : '▶ Play'}
         </button>
-        <button className="oj-btn" onClick={() => seekTo(0)} title="Return to start">⏮</button>
+        <button className="oj-btn" onClick={() => seekTo(0)} disabled={recording} title="Return to start">
+          ⏮
+        </button>
         <button className="oj-btn" onClick={splitSelectedClip} disabled={!selectedClipId} title="Split clip at playhead (s)">
           Split
         </button>

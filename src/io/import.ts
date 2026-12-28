@@ -22,6 +22,12 @@ export async function decodeToClip(file: File, name?: string): Promise<Clip> {
   };
 }
 
+/** True when a dropped/selected file looks like audio the browser can decode. */
+export function isAudioFile(file: { name: string; type: string }): boolean {
+  if (file.type.startsWith('audio/')) return true;
+  return /\.(wav|mp3|ogg|oga|flac|m4a|aac|opus|webm)$/i.test(file.name);
+}
+
 /** Average all channels of an AudioBuffer into one mono Float32Array. */
 export function downmix(buffer: AudioBuffer): Float32Array {
   const channels = buffer.numberOfChannels;

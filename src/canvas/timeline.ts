@@ -34,6 +34,11 @@ interface DragState {
   startY: number;
 }
 
+/** Live shift-drag loop-region state (preview only; committed on pointerup). */
+interface LoopDrag {
+  anchor: number;
+}
+
 export class TimelineView {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -46,6 +51,9 @@ export class TimelineView {
   private playing = false;
   private selectedClipId: string | null = null;
   private drag: DragState | null = null;
+  private loopDrag: LoopDrag | null = null;
+  /** Shift-drag region preview; drawn instead of the committed loop while set. */
+  private loopPreview: { start: number; end: number } | null = null;
   private pxPerSec = 100;
   private raf = 0;
   /** Extra tail so the last clip never abuts the right edge. */
@@ -144,10 +152,13 @@ export class TimelineView {
     ctx.fillStyle = '#121212';
     ctx.fillRect(0, 0, w, h);
 
-    // Loop region band.
-    if (this.loop.enabled && this.loop.end > this.loop.start) {
-      const x0 = this.sampleToX(this.loop.start);
-      const x1 = this.sampleToX(this.loop.end);
+    // Loop region: a shift drag previews live and commits on release.
+    const region =
+      this.loopPreview ??
+      (this.loop.enabled && this.loop.end > this.loop.start ? this.loop : null);
+    if (region) {
+      const x0 = this.sampleToX(region.start);
+      const x1 = this.sampleToX(region.end);
       ctx.fillStyle = 'rgba(20, 184, 166, 0.10)';
       ctx.fillRect(x0, 0, x1 - x0, h);
       ctx.strokeStyle = 'rgba(20, 184, 166, 0.45)';
@@ -254,9 +265,11 @@ export class TimelineView {
 
   private onPointerDown = (event: PointerEvent): void => {
     if (event.shiftKey) {
-      // Shift-drag sets the loop region.
-      const sample = this.xToSample(this.localXY(event).x);
-      this.cb.onLoopRegion(snapToGrid(sample, this.tempo, this.snap), 0);
+      // Shift-drag sets the loop region: anchor here, preview until release.
+      const sample = snapToGrid(this.xToSample(this.localXY(event).x), this.tempo, this.snap);
+      this.loopDrag = { anchor: sample };
+      this.loopPreview = { start: sample, end: sample };
+      this.canvas.setPointerCapture(event.pointerId);
       return;
     }
     const { x, y } = this.localXY(event);
@@ -280,6 +293,15 @@ export class TimelineView {
   };
 
   private onPointerMove = (event: PointerEvent): void => {
+    if (this.loopDrag) {
+      // Live loop-region preview; committed in onPointerUp.
+      const sample = snapToGrid(this.xToSample(this.localXY(event).x), this.tempo, this.snap);
+      this.loopPreview = {
+        start: Math.min(this.loopDrag.anchor, sample),
+        end: Math.max(this.loopDrag.anchor, sample),
+      };
+      return;
+    }
     if (!this.drag) return;
     // Dragging happens via pointerup commit using the final position; we
     // preview by moving the clip live for feedback.
@@ -291,6 +313,15 @@ export class TimelineView {
   };
 
   private onPointerUp = (): void => {
+    if (this.loopDrag) {
+      const preview = this.loopPreview;
+      this.loopDrag = null;
+      this.loopPreview = null;
+      if (preview && preview.end > preview.start) {
+        this.cb.onLoopRegion(preview.start, preview.end);
+      }
+      return;
+    }
     this.drag = null;
   };
 }
