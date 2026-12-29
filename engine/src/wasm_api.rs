@@ -136,6 +136,44 @@ impl Engine {
         }
     }
 
+    /// Clear a track's timeline PCM before a clip-accumulation push (see
+    /// `add_track_clip`). Project length is not shrunk here — the UI pushes
+    /// it explicitly after composing.
+    pub fn clear_track_pcm(&mut self, index: usize) {
+        if let Some(slot) = self.pcm.get_mut(index) {
+            slot.clear();
+        }
+    }
+
+    /// Mix one clip into the track's timeline PCM with its own per-clip gain
+    /// (linear, clamped 0..=2). Call `clear_track_pcm` first, then once per
+    /// clip in timeline order (order irrelevant: overlapping clips sum).
+    /// This is where the ENGINE applies clip gain — realtime playback and
+    /// the offline export both read the timeline built here, so a clip gain
+    /// edit is audible everywhere through one code path. Track gain is a
+    /// separate factor applied later by the graph, so the two multiply.
+    pub fn add_track_clip(&mut self, index: usize, start: u64, gain: f32, samples: &[f32]) {
+        let Some(slot) = self.pcm.get_mut(index) else {
+            return;
+        };
+        let g = gain.clamp(0.0, 2.0);
+        // A clip always extends the timeline to its end — even at gain 0 —
+        // so a muted-to-silence clip that holds the project end keeps the
+        // transport running there, exactly like the TS trackEnd() length.
+        let end = start.saturating_add(samples.len() as u64);
+        if end > slot.len() as u64 {
+            slot.resize(end as usize, 0.0);
+        }
+        if g > 0.0 {
+            for (k, v) in samples.iter().enumerate() {
+                slot[start as usize + k] += v * g;
+            }
+        }
+        if end > self.project_len {
+            self.project_len = end;
+        }
+    }
+
     pub fn set_project_len(&mut self, len: u64) {
         self.project_len = len;
     }

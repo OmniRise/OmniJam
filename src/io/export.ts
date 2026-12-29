@@ -3,7 +3,7 @@
  * the lamejs encoder running on the interleaved mixdown.
  */
 
-import { BLOCK_SIZE, SAMPLE_RATE, composeTimeline, projectLength, type Project, type Track } from '../state/project.js';
+import { BLOCK_SIZE, SAMPLE_RATE, engineClipsOf, projectLength, type Project, type Track } from '../state/project.js';
 import { parseWav, trimWav, wavToMono } from './wav.js';
 import { encodeFlac } from './flac.js';
 import type { ExportRequest, ExportResponse } from './export-worker.js';
@@ -139,7 +139,13 @@ async function renderWav(
       sampleRate: SAMPLE_RATE,
       tracks: project.tracks.length,
       block: BLOCK_SIZE,
-      pcm: project.tracks.map((t) => composeTimeline(t, len)),
+      // Clips, not composed PCM: fades/trim/crossfades are baked per clip by
+      // engineClipsOf (the same helper the realtime push uses) and the
+      // worker's engine applies per-clip gain itself (add_track_clip), so
+      // exports share the realtime audio truth. No transfer list —
+      // structured clone copies the buffers, keeping the live project's PCM
+      // (and every history snapshot sharing it) intact.
+      clips: project.tracks.map((t) => engineClipsOf(t)),
       params: project.tracks.map((t, i) => ({
         gain: t.gain,
         pan: t.pan,
@@ -155,7 +161,7 @@ async function renderWav(
         if (event.data?.type === 'export') resolve(event.data.bytes);
       };
       worker.onerror = (e) => reject(new Error(e.message ?? 'export worker failed'));
-      worker.postMessage(request, request.pcm.map((p) => p.buffer));
+      worker.postMessage(request);
     });
   } finally {
     worker.terminate();

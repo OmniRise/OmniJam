@@ -10,7 +10,7 @@
  */
 
 import type { FxParams } from '../engine-bridge/types.js';
-import type { LoopRegion, Project } from '../state/project.js';
+import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, type LoopRegion, type Project } from '../state/project.js';
 
 export const DB_NAME = 'omnijam';
 export const STORE_NAME = 'projects';
@@ -23,13 +23,21 @@ export const MANUAL_SLOTS = ['slot-1', 'slot-2', 'slot-3'] as const;
 /** Debounce delay for the rolling autosave. */
 export const AUTOSAVE_DEBOUNCE_MS = 5000;
 
-/** Serialized clip: same shape as the app Clip (typed array kept native). */
+/** Serialized clip: same shape as the app Clip (typed array kept native).
+ * `gain` is optional so records written before clip gain still load. */
 export interface SerializedClip {
   id: string;
   name: string;
   /** Timeline start position in samples. */
   start: number;
   pcm: Float32Array;
+  gain?: number;
+  /** Trim window (samples off head/tail); absent on legacy records — untrimmed. */
+  trimStart?: number;
+  trimEnd?: number;
+  /** Per-clip fades in ms (0–5000); absent on legacy records — none. */
+  fadeInMs?: number;
+  fadeOutMs?: number;
 }
 
 /** Serialized track: mix parameters + FX + clips. */
@@ -152,7 +160,17 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
       solo: t.solo,
       armed: t.armed,
       fx: { ...t.fx },
-      clips: t.clips.map((c) => ({ id: c.id, name: c.name, start: c.start, pcm: c.pcm })),
+      clips: t.clips.map((c) => ({
+        id: c.id,
+        name: c.name,
+        start: c.start,
+        pcm: c.pcm,
+        gain: c.gain,
+        trimStart: c.trimStart,
+        trimEnd: c.trimEnd,
+        fadeInMs: c.fadeInMs,
+        fadeOutMs: c.fadeOutMs,
+      })),
     })),
     createdAt: now,
     updatedAt: now,
@@ -263,6 +281,9 @@ export async function restoreProject(slot: string): Promise<Project | null> {
             name: typeof c.name === 'string' ? c.name : 'Clip',
             start: clampNum(c.start, 0, 0, Number.MAX_SAFE_INTEGER),
             pcm: c.pcm,
+            gain: clampNum(c.gain, 1, CLIP_GAIN_MIN, CLIP_GAIN_MAX),
+            // Trim clamps into the stored PCM (min window); fades clamp to 0–5000 ms.
+            ...sanitizeClipTiming(c, c.pcm.length),
           })),
       })),
   };

@@ -1,6 +1,17 @@
 /**
  * OmniJam project model: tracks, clips, timeline composition, grid/peaks and
  * time formatting. Pure data + pure functions — fully unit-testable.
+ *
+ * CLIP WINDOW MODEL (v0.2): trim is a VIEW over the clip's PCM, never a cut.
+ * `trimStart` / `trimEnd` are sample offsets carved off the head/tail; the
+ * full audio always stays in memory, so undo/redo of a trim restores the
+ * complete waveform with zero data loss. Every span consumer reads the
+ * window through `clipLength` / `clipEnd` — never `clip.pcm.length`.
+ * Fades (`fadeInMs` / `fadeOutMs`, 0–5000 ms) are measured over the WINDOW
+ * (what you hear): fade-in ramps from the first window sample, fade-out down
+ * to the last. Composition applies both as linear gains; two clips that
+ * overlap on one track auto-crossfade (pairwise linear ramps in the overlap
+ * zone — see composeTimeline).
  */
 
 import type { FxParams, TrackParams } from '../engine-bridge/types.js';
@@ -21,14 +32,75 @@ export const MAX_TRACKS = 8;
 /** Beats per bar (v0.1: fixed 4/4). */
 export const BEATS_PER_BAR = 4;
 
+/** Per-clip gain bounds (linear). 1 = unity; 2 = +6 dB equivalent. */
+export const CLIP_GAIN_MIN = 0;
+export const CLIP_GAIN_MAX = 2;
+
+/** Fade length cap per clip, in milliseconds (UI drag + persistence clamp). */
+export const FADE_MAX_MS = 5000;
+/** Trim never collapses a clip below this many samples (~2.7 ms at 48 kHz),
+ * so a dragged edge always leaves a visible, playable sliver. */
+export const MIN_CLIP_SAMPLES = 128;
+
 export interface Clip {
   id: string;
   name: string;
   /** Timeline start position in samples. */
   start: number;
-  /** Mono PCM of the clip itself. */
+  /** Mono PCM of the clip itself (always FULL audio — trim never cuts it). */
   pcm: Float32Array;
+  /**
+   * Per-clip gain (linear 0–2, default 1). Applied during composition
+   * (realtime + export). Edits are immutable: a gain change replaces the
+   * clip object, which breaks the sameClipList identity and repaints the
+   * timeline bitmap (keyed on gain).
+   */
+  gain: number;
+  /** Samples trimmed off the head of `pcm` (0 = untrimmed). */
+  trimStart: number;
+  /** Samples trimmed off the tail of `pcm` (0 = untrimmed). */
+  trimEnd: number;
+  /** Fade-in length in ms (0–5000), measured from the window start. */
+  fadeInMs: number;
+  /** Fade-out length in ms (0–5000), measured down to the window end. */
+  fadeOutMs: number;
 }
+
+/** The effective gain of a clip — legacy/missing values read as unity. */
+export const clipGain = (c: Pick<Clip, 'gain'>): number =>
+  Number.isFinite(c.gain) ? Math.min(CLIP_GAIN_MAX, Math.max(CLIP_GAIN_MIN, c.gain)) : 1;
+
+/** ms <-> samples at the live project rate. */
+export const msToSamples = (ms: number): number => Math.round((ms / 1000) * SAMPLE_RATE);
+export const samplesToMs = (s: number): number => Math.round((s / SAMPLE_RATE) * 1000);
+
+/** Clamp a fade length to the 0–FADE_MAX_MS domain (non-finite reads as 0). */
+export const clampFadeMs = (ms: number): number =>
+  Number.isFinite(ms) ? Math.min(FADE_MAX_MS, Math.max(0, Math.round(ms))) : 0;
+
+/**
+ * Clamp trim offsets so the window stays inside the PCM with at least
+ * MIN_CLIP_SAMPLES playable samples. Pure; used by the trim drag, the split
+ * path and both persistence loaders. Non-finite offsets read as 0.
+ */
+export const clampTrim = (
+  pcmLen: number,
+  trimStart: number,
+  trimEnd: number,
+): { trimStart: number; trimEnd: number } => {
+  let ts = Number.isFinite(trimStart) ? Math.round(trimStart) : 0;
+  let te = Number.isFinite(trimEnd) ? Math.round(trimEnd) : 0;
+  ts = Math.min(Math.max(0, ts), Math.max(0, pcmLen - MIN_CLIP_SAMPLES));
+  te = Math.min(Math.max(0, te), Math.max(0, pcmLen - MIN_CLIP_SAMPLES - ts));
+  return { trimStart: ts, trimEnd: te };
+};
+
+/** Playable window length of a clip (pcm minus both trim offsets). */
+export const clipLength = (c: Pick<Clip, 'pcm' | 'trimStart' | 'trimEnd'>): number =>
+  Math.max(0, c.pcm.length - Math.max(0, Math.floor(c.trimStart)) - Math.max(0, Math.floor(c.trimEnd)));
+
+/** Timeline end sample of a clip (start + window length). */
+export const clipEnd = (c: Clip): number => c.start + clipLength(c);
 
 export interface Track {
   id: string;
@@ -102,7 +174,7 @@ export const snapToGrid = (pos: number, tempo: number, enabled: boolean): number
 
 /** End sample of a track's content (0 for an empty track). */
 export const trackEnd = (track: Track): number =>
-  track.clips.reduce((end, c) => Math.max(end, c.start + c.pcm.length), 0);
+  track.clips.reduce((end, c) => Math.max(end, clipEnd(c)), 0);
 
 /** Project length in samples (max over tracks; at least one bar). */
 export const projectLength = (tracks: Track[], tempo: number): number => {
@@ -113,9 +185,9 @@ export const projectLength = (tracks: Track[], tempo: number): number => {
 
 /**
  * True when both lists hold the SAME clip objects (identity). Every clip
- * edit in this app is immutable — move/split/import/undo all replace the
- * clip object — so identity is a sound signal for "timeline content
- * unchanged". Used by the engine-push memoization to skip recompose.
+ * edit in this app is immutable — move/trim/fade/split/import/undo all
+ * replace the clip object — so identity is a sound signal for "timeline
+ * content unchanged". Used by the engine-push memoization to skip recompose.
  */
 export const sameClipList = (a: Clip[], b: Clip[]): boolean => {
   if (a.length !== b.length) return false;
@@ -126,16 +198,117 @@ export const sameClipList = (a: Clip[], b: Clip[]): boolean => {
 };
 
 /**
- * Compose a track's clips into a single timeline-resident mono buffer of
- * `len` samples (overlaps sum). This is what gets pushed into the engine.
+ * Per-clip crossfade ramps, computed pairwise for a whole track: clips
+ * sorted by start; each ADJACENT pair whose windows overlap shares one
+ * linear ramp zone spanning the overlap (timeline-sample coordinates). The
+ * earlier clip ramps 1 -> 0 across it, the later ramps 0 -> 1. Three-way
+ * overlaps chain pairwise ramps; same-start ties resolve by insertion order
+ * (stable sort). Clips that do not overlap get no zone — their render is
+ * bit-identical to the raw window.
+ */
+export interface ClipXf {
+  xfIn: { zs: number; ze: number } | null;
+  xfOut: { zs: number; ze: number } | null;
+}
+
+export const clipXfZones = (track: Track): Map<string, ClipXf> => {
+  const zones = new Map<string, ClipXf>();
+  const order = [...track.clips].sort((a, b) => Math.floor(a.start) - Math.floor(b.start));
+  for (const c of order) zones.set(c.id, { xfIn: null, xfOut: null });
+  for (let i = 0; i + 1 < order.length; i++) {
+    const cur = order[i];
+    const next = order[i + 1];
+    const zs = Math.max(0, Math.floor(next.start));
+    const ze = Math.min(clipEnd(cur), clipEnd(next));
+    if (ze > zs) {
+      const curXf = zones.get(cur.id);
+      const nextXf = zones.get(next.id);
+      if (curXf) curXf.xfOut = { zs, ze };
+      if (nextXf) nextXf.xfIn = { zs, ze };
+    }
+  }
+  return zones;
+};
+
+/**
+ * Render ONE clip's audible contribution: the trim window with its own
+ * linear fades and any crossfade ramps applied. NOT the per-clip gain —
+ * that is applied by the engine (add_track_clip), the single accumulator
+ * for realtime playback AND offline export. Zone coordinates arrive in
+ * timeline samples and are converted to window-local indices here.
+ *
+ *   out[local] = pcm[trimStart + local] * ownFade(local) * xfRamp(local)
+ *
+ * ownFade: fadeInMs ramps 0 -> 1 over the first window samples, fadeOutMs
+ * ramps 1 -> 0 over the last; both clamp to the window. Linear curves only
+ * — simple, deterministic, documented. No cursor-dependent behaviour.
+ */
+export const renderClipAudio = (clip: Clip, xf?: ClipXf): Float32Array => {
+  const pcmLen = clip.pcm.length;
+  const trim = clampTrim(pcmLen, clip.trimStart, clip.trimEnd);
+  const winLen = Math.max(0, pcmLen - trim.trimStart - trim.trimEnd);
+  const out = new Float32Array(winLen);
+  if (winLen === 0) return out;
+  const tlStart = Math.max(0, Math.floor(clip.start));
+  const fadeIn = Math.min(msToSamples(clip.fadeInMs), winLen);
+  const fadeOut = Math.min(msToSamples(clip.fadeOutMs), winLen);
+  // Ramp zone bounds in window-local samples (sentinel when absent).
+  const ziS = xf?.xfOut ? Math.max(0, xf.xfOut.zs - tlStart) : winLen;
+  const ziE = xf?.xfOut ? Math.min(winLen, xf.xfOut.ze - tlStart) : winLen;
+  const zoS = xf?.xfIn ? Math.max(0, xf.xfIn.zs - tlStart) : 0;
+  const zoE = xf?.xfIn ? Math.min(winLen, xf.xfIn.ze - tlStart) : 0;
+  const ziLen = Math.max(1, ziE - ziS);
+  const zoLen = Math.max(1, zoE - zoS);
+  const hasXfOut = xf?.xfOut != null;
+  const hasXfIn = xf?.xfIn != null;
+  for (let local = 0; local < winLen; local++) {
+    let env = 1;
+    if (fadeIn > 0 && local < fadeIn) env *= local / fadeIn;
+    if (fadeOut > 0 && local >= winLen - fadeOut) env *= (winLen - local) / fadeOut;
+    if (hasXfOut && local >= ziS) env *= (ziE - local) / ziLen;
+    if (hasXfIn && local < zoE) env *= (local - zoS) / zoLen;
+    out[local] = clip.pcm[trim.trimStart + local] * env;
+  }
+  return out;
+};
+
+/**
+ * The per-clip audio+params pushed into the engine — THE audio-truth handoff
+ * for BOTH realtime playback (setTrackClips -> add_track_clip) and offline
+ * export (export worker -> the same add_track_clip). Fades/trim/crossfade
+ * are baked into each clip's samples HERE, once, so every consumer hears
+ * identical audio. Every push site MUST go through this helper.
+ */
+export const engineClipsOf = (
+  t: Track,
+): Array<{ start: number; gain: number; pcm: Float32Array }> => {
+  const zones = clipXfZones(t);
+  return t.clips.map((c) => ({
+    start: Math.max(0, Math.floor(c.start)),
+    gain: clipGain(c),
+    pcm: renderClipAudio(c, zones.get(c.id)),
+  }));
+};
+
+/**
+ * Reference TS composition of a track into a timeline-resident mono buffer
+ * of `len` samples (overlaps sum, per-clip gain multiplied, fades/trim/
+ * crossfades applied exactly as renderClipAudio does). The LIVE audio path
+ * is engineClipsOf -> the engine's add_track_clip (f32 accumulation); this
+ * f64 helper exists for unit tests and offline analysis of the same math.
  */
 export const composeTimeline = (track: Track, len: number): Float32Array => {
   const out = new Float32Array(Math.max(0, Math.ceil(len)));
+  if (out.length === 0) return out;
+  const zones = clipXfZones(track);
   for (const clip of track.clips) {
+    const rendered = renderClipAudio(clip, zones.get(clip.id));
     const start = Math.max(0, Math.floor(clip.start));
-    const end = Math.min(out.length, start + clip.pcm.length);
+    const end = Math.min(out.length, start + rendered.length);
+    // Per-clip gain (parallel card): linear multiplier, unity-safe default.
+    const gain = clipGain(clip);
     for (let i = start; i < end; i++) {
-      out[i] += clip.pcm[i - start];
+      out[i] += rendered[i - start] * gain;
     }
   }
   return out;
@@ -165,19 +338,51 @@ export const computePeaks = (pcm: Float32Array, buckets: number): Float32Array =
   return peaks;
 };
 
-/** Split a clip at an absolute timeline sample; returns the two new clips. */
+/**
+ * Split a clip at an absolute timeline sample; returns the two new clips.
+ * Splitting is a pure view change: both halves keep the SAME pcm array
+ * (never copied, never cut) and their windows carve the halves — undo of a
+ * split therefore cannot lose audio. Fades split by convention: the left
+ * half keeps the fade-in, the right keeps the fade-out, and the split edge
+ * itself gets no fade on either side.
+ */
 export const splitClipAt = (clip: Clip, at: number): [Clip, Clip] | null => {
   const rel = Math.round(at - clip.start);
-  if (rel <= 0 || rel >= clip.pcm.length) return null;
-  const a: Clip = { ...clip, id: newClipId(), pcm: clip.pcm.slice(0, rel) };
+  if (rel <= 0 || rel >= clipLength(clip)) return null;
+  const a: Clip = {
+    ...clip,
+    id: newClipId(),
+    name: clip.name,
+    trimEnd: clip.pcm.length - clip.trimStart - rel,
+    fadeOutMs: 0,
+  };
   const b: Clip = {
     ...clip,
     id: newClipId(),
     start: clip.start + rel,
     name: `${clip.name} (2)`,
-    pcm: clip.pcm.slice(rel),
+    trimStart: clip.trimStart + rel,
+    fadeInMs: 0,
   };
   return [a, b];
+};
+
+/**
+ * Sanitize fade/trim fields read from persistence (hostile files, legacy
+ * records): non-finite reads as 0, fades clamp to 0–FADE_MAX_MS, trims clamp
+ * into the PCM with a minimum window. Returns exactly the four fields.
+ */
+export const sanitizeClipTiming = (
+  src: { trimStart?: unknown; trimEnd?: unknown; fadeInMs?: unknown; fadeOutMs?: unknown },
+  pcmLen: number,
+): Pick<Clip, 'trimStart' | 'trimEnd' | 'fadeInMs' | 'fadeOutMs'> => {
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const trim = clampTrim(pcmLen, num(src.trimStart), num(src.trimEnd));
+  return {
+    ...trim,
+    fadeInMs: clampFadeMs(num(src.fadeInMs)),
+    fadeOutMs: clampFadeMs(num(src.fadeOutMs)),
+  };
 };
 
 /** Track params mirrored into the engine (gain/pan/mute/solo only). */

@@ -316,6 +316,21 @@ export class EngineHost {
     this.engine?.set_track_pcm(index, pcm);
   }
 
+  /**
+   * Replace one track's timeline content clip by clip. The ENGINE applies
+   * each clip's gain while mixing it into the timeline (clear first, then
+   * one add per clip) — the same engine path serves realtime playback and
+   * the offline export, so clip gain is audible everywhere from one truth.
+   */
+  setTrackClips(index: number, clips: ReadonlyArray<{ start: number; gain: number; pcm: Float32Array }>): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.clear_track_pcm(index);
+    for (const c of clips) {
+      engine.add_track_clip(index, BigInt(Math.max(0, Math.floor(c.start))), c.gain, c.pcm);
+    }
+  }
+
   setProjectLen(len: number): void {
     this.autoStopLen = Math.floor(len);
     this.engine?.set_project_len(BigInt(this.autoStopLen));

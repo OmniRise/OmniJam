@@ -134,7 +134,7 @@ function projectWithClips(): Project {
   const track: typeof base.tracks[0] = {
     ...makeTrack('Guitar'),
     armed: true,
-    clips: [{ id: 'clip-x', name: 'take-1.wav', start: 4800, pcm }],
+    clips: [{ id: 'clip-x', name: 'take-1.wav', start: 4800, pcm, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 }],
   };
   return { ...base, tempo: 96, masterGain: 0.8, tracks: [track, { ...base.tracks[1]! }] };
 }
@@ -244,6 +244,20 @@ describe('restoreProject', () => {
     expect(project!.tracks).toHaveLength(2);
     expect(project!.tracks[0]!.clips[0]!.pcm).toBeInstanceOf(Float32Array);
     expect(project!.tracks[0]!.clips[0]!.pcm.length).toBe(6);
+    expect(project!.tracks[0]!.clips[0]!.gain).toBe(1);
+  });
+
+  it('preserves and clamps per-clip gain through save → restore', async () => {
+    const withGain = projectWithClips();
+    withGain.tracks[0].clips[0].gain = 1.75;
+    await saveProject(AUTOSAVE_SLOT, withGain);
+    const restored = await restoreProject(AUTOSAVE_SLOT);
+    expect(restored!.tracks[0]!.clips[0]!.gain).toBe(1.75);
+    // A legacy record written before clip gain reads as unity.
+    const rec = currentRows!.get(AUTOSAVE_SLOT) as unknown as { tracks: Array<{ clips: Array<{ gain?: number }> }> };
+    delete rec.tracks[0]!.clips[0]!.gain;
+    const legacy = await restoreProject(AUTOSAVE_SLOT);
+    expect(legacy!.tracks[0]!.clips[0]!.gain).toBe(1);
   });
 
   it('fills defaults for malformed records and drops bad clips', async () => {

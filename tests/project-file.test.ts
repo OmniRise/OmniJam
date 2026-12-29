@@ -37,11 +37,13 @@ function sampleProject(): Project {
   const pcmB = new Float32Array(1000);
   for (let i = 0; i < pcmB.length; i++) pcmB[i] = Math.sin(i / 10);
   t1.clips = [
-    { id: 'clip-1', name: 'Take 1', start: 0, pcm: pcmA },
-    { id: 'clip-2', name: 'Take 2', start: 48_000, pcm: pcmB },
+    { id: 'clip-1', name: 'Take 1', start: 0, pcm: pcmA, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 },
+    { id: 'clip-2', name: 'Take 2', start: 48_000, pcm: pcmB, gain: 0.5, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 },
   ];
   const t2 = makeTrack('Guitar');
-  t2.clips = [{ id: 'clip-3', name: 'riff', start: 9600, pcm: new Float32Array([0.125, -0.125]) }];
+  t2.clips = [
+    { id: 'clip-3', name: 'riff', start: 9600, pcm: new Float32Array([0.125, -0.125]), gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 },
+  ];
   return {
     tempo: 96,
     snap: false,
@@ -106,7 +108,7 @@ describe('project-file round trip', () => {
     const before = sampleProject();
     const big = new Float32Array(700_000);
     for (let i = 0; i < big.length; i++) big[i] = (i % 2000) / 1000 - 1;
-    before.tracks[0].clips.push({ id: 'clip-big', name: 'long', start: 0, pcm: big });
+    before.tracks[0].clips.push({ id: 'clip-big', name: 'long', start: 0, pcm: big, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 });
     const after = roundTrip(before);
     const restored = after.tracks[0].clips.find((c) => c.id === 'clip-big');
     expect(restored).toBeDefined();
@@ -129,6 +131,51 @@ describe('project-file round trip', () => {
       expect(a.sampleRate).toBe(48_000);
       expect(typeof a.pcm).toBe('string');
     }
+  });
+
+  it('round-trips per-clip gain', () => {
+    const before = sampleProject();
+    const after = roundTrip(before);
+    const a = after.tracks[0].clips.find((c) => c.id === 'clip-2');
+    expect(a?.gain).toBe(0.5);
+    const b = after.tracks[1].clips[0];
+    expect(b?.gain).toBe(1);
+  });
+
+  it('defaults clip gain to 1 on legacy files that lack the field', () => {
+    const file = serializeProject(sampleProject());
+    for (const t of file.project.tracks) {
+      for (const c of t.clips) {
+        delete (c as { gain?: number }).gain;
+      }
+    }
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      for (const t of res.project.tracks) {
+        for (const c of t.clips) expect(c.gain).toBe(1);
+      }
+    }
+  });
+
+  it('clips out-of-range gains into the 0–2 domain', () => {
+    const file = serializeProject(sampleProject());
+    (file.project.tracks[0].clips[0] as { gain: number }).gain = 99;
+    (file.project.tracks[0].clips[1] as { gain: number }).gain = -3;
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.project.tracks[0].clips[0].gain).toBe(2);
+      expect(res.project.tracks[0].clips[1].gain).toBe(0);
+    }
+  });
+
+  it('rejects a non-numeric clip gain as a corrupt entry', () => {
+    const file = serializeProject(sampleProject());
+    (file.project.tracks[0].clips[0] as unknown as { gain: string }).gain = 'loud';
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe('shape');
   });
 });
 

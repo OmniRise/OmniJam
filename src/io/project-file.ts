@@ -12,7 +12,16 @@
  * }
  */
 
-import { SAMPLE_RATE, type Clip, type LoopRegion, type Project, type Track } from '../state/project.js';
+import {
+  CLIP_GAIN_MAX,
+  CLIP_GAIN_MIN,
+  SAMPLE_RATE,
+  sanitizeClipTiming,
+  type Clip,
+  type LoopRegion,
+  type Project,
+  type Track,
+} from '../state/project.js';
 import { defaultFxParams, type FxParams } from '../engine-bridge/types.js';
 
 /** Current on-disk format version. Bump on breaking changes. */
@@ -27,6 +36,14 @@ export interface SerializedClip {
   id: string;
   name: string;
   start: number;
+  /** Per-clip gain (linear 0–2). Absent on v1 files written before clip gain — reads as unity. */
+  gain?: number;
+  /** Trim window (samples off head/tail). Absent on older v1 files — reads as untrimmed. */
+  trimStart?: number;
+  trimEnd?: number;
+  /** Per-clip fades in ms (0–5000). Absent on older v1 files — reads as none. */
+  fadeInMs?: number;
+  fadeOutMs?: number;
 }
 
 export interface SerializedTrack {
@@ -149,7 +166,16 @@ export function serializeProject(project: Project): OmnijamFile {
         sampleRate: SAMPLE_RATE,
         pcm: encodePcmBase64(c.pcm),
       });
-      return { id: c.id, name: c.name, start: c.start };
+      return {
+        id: c.id,
+        name: c.name,
+        start: c.start,
+        gain: c.gain,
+        trimStart: c.trimStart,
+        trimEnd: c.trimEnd,
+        fadeInMs: c.fadeInMs,
+        fadeOutMs: c.fadeOutMs,
+      };
     }),
   }));
   return {
@@ -349,6 +375,21 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       if (!isStr(c.id) || !isStr(c.name) || !isNum(c.start)) {
         return fail('shape', `Corrupt .omnijam file${label}: a clip entry is invalid.`);
       }
+      // Clip gain is additive (v1 files predate it): absent = unity. Present
+      // but non-numeric is a corrupt entry, consistent with the other fields.
+      if (c.gain !== undefined && !isNum(c.gain)) {
+        return fail('shape', `Corrupt .omnijam file${label}: a clip entry is invalid.`);
+      }
+      // Trim/fade fields are additive the same way (v1 files predate them):
+      // absent = untrimmed / no fade; present but non-numeric = corrupt.
+      if (
+        (c.trimStart !== undefined && !isNum(c.trimStart)) ||
+        (c.trimEnd !== undefined && !isNum(c.trimEnd)) ||
+        (c.fadeInMs !== undefined && !isNum(c.fadeInMs)) ||
+        (c.fadeOutMs !== undefined && !isNum(c.fadeOutMs))
+      ) {
+        return fail('shape', `Corrupt .omnijam file${label}: a clip entry is invalid.`);
+      }
       const pcm = pcmById.get(c.id);
       if (pcm === undefined) {
         return fail(
@@ -356,7 +397,15 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
           `Corrupt .omnijam file${label}: clip "${c.name}" (${c.id}) has no audio data.`,
         );
       }
-      clips.push({ id: c.id, name: c.name, start: c.start, pcm });
+      clips.push({
+        id: c.id,
+        name: c.name,
+        start: c.start,
+        pcm,
+        gain: c.gain ?? 1,
+        // Trim clamps into the decoded PCM (min window); fades clamp to 0–5000 ms.
+        ...sanitizeClipTiming(c, pcm.length),
+      });
     }
     tracks.push({
       id: t.id,
@@ -391,6 +440,7 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
         clips: t.clips.map((c) => ({
           ...c,
           start: clampNum(c.start, 0, 0, Number.MAX_SAFE_INTEGER),
+          gain: clampNum(c.gain, 1, CLIP_GAIN_MIN, CLIP_GAIN_MAX),
         })),
       })),
     },

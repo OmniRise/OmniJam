@@ -27,9 +27,10 @@
  *  - Grep for in-place writes against clip pcm (`pcm[i] =`, `.fill(`,
  *    `copyWithin`, `.set(`) across src/**: ZERO hits.
  *  - Read-only consumers (safe): timeline drawing via computePeaks,
- *    export via composeTimeline (writes only into its own fresh output),
- *    engine upload via setTrackPcm (the wasm boundary copies; engine only
- *    reads, and the JS-side array stays owned by the clip).
+ *    export via the worker's clip list (structured clone copies every
+ *    buffer), engine upload via setTrackClips/add_track_clip (the wasm
+ *    boundary copies; engine only reads, and the JS-side array stays
+ *    owned by the clip).
  *
  * EXCEPTIONS / CAVEATS found (none break sharing, but keep them in mind):
  *  - In-place pcm writes ARE allowed going forward ONLY by creating a new

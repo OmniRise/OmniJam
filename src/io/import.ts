@@ -19,6 +19,11 @@ export async function decodeToClip(file: File, name?: string): Promise<Clip> {
     name: base.slice(0, 40) || 'Imported',
     start: 0,
     pcm: mono,
+    gain: 1,
+    trimStart: 0,
+    trimEnd: 0,
+    fadeInMs: 0,
+    fadeOutMs: 0,
   };
 }
 

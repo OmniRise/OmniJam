@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { pacedTargetSamples } from '../src/audio/pacing.js';
 import { isAudioFile } from '../src/io/import.js';
 import {
+  clipLength,
   composeTimeline,
   formatPosition,
   makeTrack,
@@ -23,6 +24,11 @@ const makeClip = (start: number, len: number, value = 0.5): Clip => ({
   name: 'clip',
   start,
   pcm: new Float32Array(len).fill(value),
+  gain: 1,
+  trimStart: 0,
+  trimEnd: 0,
+  fadeInMs: 0,
+  fadeOutMs: 0,
 });
 
 describe('chunk-mode wall-clock pacing', () => {
@@ -56,20 +62,35 @@ describe('splitClipAt', () => {
     expect(splitClipAt(clip, 5_000)).toBeNull();
   });
 
-  it('splits into two parts whose PCM joins back to the original', () => {
+  it('splits into two windows over the SAME pcm (never cuts audio)', () => {
     const clip = makeClip(1_000, 1_000);
     const parts = splitClipAt(clip, 1_400);
     expect(parts).not.toBeNull();
     const [a, b] = parts as [Clip, Clip];
-    expect(a.pcm.length).toBe(400);
-    expect(b.pcm.length).toBe(600);
+    // Both halves are windows over the untouched full PCM.
+    expect(a.pcm).toBe(clip.pcm);
+    expect(b.pcm).toBe(clip.pcm);
+    expect(clipLength(a)).toBe(400);
+    expect(clipLength(b)).toBe(600);
     expect(b.start).toBe(1_400);
     expect(a.id).not.toBe(b.id);
     expect(a.id).not.toBe(clip.id);
-    const joined = new Float32Array(a.pcm.length + b.pcm.length);
-    joined.set(a.pcm, 0);
-    joined.set(b.pcm, a.pcm.length);
+    // The windows join back to the original audio.
+    const joined = new Float32Array(clipLength(a) + clipLength(b));
+    joined.set(a.pcm.subarray(a.trimStart, a.pcm.length - a.trimEnd), 0);
+    joined.set(b.pcm.subarray(b.trimStart, b.pcm.length - b.trimEnd), clipLength(a));
     expect([...joined]).toEqual([...clip.pcm]);
+  });
+
+  it('keeps the fade-in on the left half and the fade-out on the right half', () => {
+    const clip = { ...makeClip(0, 1_000), fadeInMs: 250, fadeOutMs: 300 };
+    const parts = splitClipAt(clip, 400);
+    expect(parts).not.toBeNull();
+    const [a, b] = parts as [Clip, Clip];
+    expect(a.fadeInMs).toBe(250);
+    expect(a.fadeOutMs).toBe(0);
+    expect(b.fadeInMs).toBe(0);
+    expect(b.fadeOutMs).toBe(300);
   });
 });
 
@@ -87,14 +108,17 @@ describe('snapToGrid', () => {
 });
 
 describe('composeTimeline', () => {
-  it('sums overlapping clips', () => {
+  it('sums non-overlapping clips and auto-crossfades overlaps', () => {
     const track = makeTrack('t');
     track.clips = [makeClip(0, 4, 0.5), makeClip(2, 4, 0.25)];
     const out = composeTimeline(track, 8);
     expect(out.length).toBe(8);
-    expect(out[0]).toBeCloseTo(0.5);
-    expect(out[2]).toBeCloseTo(0.75);
-    expect(out[5]).toBeCloseTo(0.25);
+    // Zone [2,4): the earlier clip ramps out, the later ramps in.
+    expect(out[0]).toBeCloseTo(0.5); // A alone
+    expect(out[2]).toBeCloseTo(0.5); // zone start: A full, B silent
+    expect(out[3]).toBeCloseTo(0.375); // mid-zone: 0.25 + 0.125 ramped
+    expect(out[4]).toBeCloseTo(0.25); // zone end: B full
+    expect(out[5]).toBeCloseTo(0.25); // B alone
   });
 });
 

@@ -118,6 +118,9 @@ export default function Studio() {
   });
 
   const hostRef = useRef<EngineHost | null>(null);
+  /** Mirror for the Escape handler: the export dialog owns Escape while it
+   * is open — the clip inspector must not also close on the same key. */
+  const exportOpenRef = useRef(false);
   /** Result of the boot-time storage probe, so the Ready status can keep the
    * "IDB unavailable" message visible if the probe settles first. */
   const storageOkRef = useRef<boolean | null>(null);
@@ -135,6 +138,7 @@ export default function Studio() {
   projectRef.current = project;
   recRef.current = recording;
   selectedClipRef.current = selectedClipId;
+  exportOpenRef.current = exportOpen;
   sinkValueRef.current = sinkValue;
   sinkStateRef.current = sinkState;
 
@@ -920,7 +924,7 @@ export default function Studio() {
   // focus usually sits on the inspector's slider when the user hits Escape.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && selectedClipRef.current) {
+      if (e.key === 'Escape' && selectedClipRef.current && !exportOpenRef.current) {
         e.preventDefault();
         closeInspector();
         return;

@@ -79,7 +79,7 @@ describe('history engine', () => {
     const versioned = (name: string): Project => {
       const p = makeInitialProject();
       p.tracks = [makeTrack('t')];
-      p.tracks[0].clips = [{ id: 'c1', name, start: 0, pcm }];
+      p.tracks[0].clips = [{ id: 'c1', name, start: 0, pcm, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 }];
       return p;
     };
     const v1 = versioned('one');
