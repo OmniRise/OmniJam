@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
 import {
-  composeTimeline,
+  clampFadeMs,
+  clampTrim,
+  engineClipsOf,
   formatPosition,
   makeTrack,
   makeInitialProject,
@@ -53,6 +55,7 @@ import {
 } from '../io/storage.js';
 import { readProjectFile, writeProjectFile } from '../io/project-file.js';
 import { SlotMenu, slotDisplayName, type MenuMode } from './SlotMenu.js';
+import { ClipInspector } from './ClipInspector.js';
 import type { ChangeEvent } from 'react';
 import type { FxParams } from '../engine-bridge/types.js';
 
@@ -314,7 +317,12 @@ export default function Studio() {
         skipped += 1;
         return;
       }
-      host.setTrackPcm(i, composeTimeline(t, len));
+      // Clip-wise push: fades/trim/crossfades are baked per clip by
+      // engineClipsOf and the engine mixes each clip in with its own gain
+      // (add_track_clip) — the one audio-truth path for playback AND export.
+      // A trim/fade/gain edit replaces the clip object, so sameClipList
+      // breaks and the track re-pushes (identity memo stays sound).
+      host.setTrackClips(i, engineClipsOf(t));
       entries.set(t.id, { clips: t.clips, len });
       recomposed += 1;
     });
@@ -336,6 +344,8 @@ export default function Studio() {
       onSeek: (sample) => hostRef.current?.seek(sample),
       onMoveClip: (fromIdx, clipId, newStart, toIdx) =>
         moveClip(clipId, fromIdx, toIdx, newStart),
+      onTrimClip: (idx, clipId, trimStart, trimEnd) => trimClip(idx, clipId, trimStart, trimEnd),
+      onFadeClip: (idx, clipId, fadeInMs, fadeOutMs) => fadeClip(idx, clipId, fadeInMs, fadeOutMs),
       onSelect: (clipId) => setSelectedClipId(clipId),
       onLoopRegion: (start, end) =>
         mutateProject((p) => ({ ...p, loop: { ...p.loop, enabled: true, start, end } }), 'loop'),
@@ -490,6 +500,56 @@ export default function Studio() {
     }, 'clip-move');
   };
 
+  /**
+   * Trim drag commit: move the clip's window edges over the SAME pcm —
+   * offsets only, audio never cut, so undo/redo restores the full take.
+   * Values arrive snapped from the timeline and are re-clamped here
+   * (authoritative bound: window >= MIN_CLIP_SAMPLES inside the pcm).
+   */
+  const trimClip = (idx: number, clipId: string, trimStart: number, trimEnd: number): void => {
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((t, i) =>
+          i !== idx
+            ? t
+            : {
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.id === clipId ? { ...c, ...clampTrim(c.pcm.length, trimStart, trimEnd) } : c,
+                ),
+              },
+        ),
+      }),
+      'clip-trim',
+    );
+  };
+
+  /**
+   * Fade drag commit: per-clip fade-in/out in ms (0–5000, window-clamped at
+   * composition). Rapid same-key drags coalesce into one undo step.
+   */
+  const fadeClip = (idx: number, clipId: string, fadeInMs: number, fadeOutMs: number): void => {
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((t, i) =>
+          i !== idx
+            ? t
+            : {
+                ...t,
+                clips: t.clips.map((c) =>
+                  c.id === clipId
+                    ? { ...c, fadeInMs: clampFadeMs(fadeInMs), fadeOutMs: clampFadeMs(fadeOutMs) }
+                    : c,
+                ),
+              },
+        ),
+      }),
+      'clip-fade',
+    );
+  };
+
   const addTrack = (): void => {
     mutateProject((p) => {
       if (p.tracks.length >= MAX_TRACKS) return p;
@@ -617,7 +677,20 @@ export default function Studio() {
         idx,
         (t) => ({
           ...t,
-          clips: [...t.clips, { id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name, start: startSample, pcm }],
+          clips: [
+            ...t.clips,
+            {
+              id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              name,
+              start: startSample,
+              pcm,
+              gain: 1,
+              trimStart: 0,
+              trimEnd: 0,
+              fadeInMs: 0,
+              fadeOutMs: 0,
+            },
+          ],
         }),
         'import',
       );
@@ -823,6 +896,11 @@ export default function Studio() {
             name: `Take ${t.clips.length + 1}`,
             start,
             pcm: take,
+            gain: 1,
+            trimStart: 0,
+            trimEnd: 0,
+            fadeInMs: 0,
+            fadeOutMs: 0,
           },
         ],
       }),
@@ -837,9 +915,16 @@ export default function Studio() {
   };
 
   // Keyboard: space = play/pause, s = split at playhead, Delete = remove clip.
-  // Handlers read refs, so an empty dep list stays correct.
+  // Handlers read refs, so an empty dep list stays correct. Escape closes the
+  // clip inspector FIRST and deliberately ignores the input-target filter —
+  // focus usually sits on the inspector's slider when the user hits Escape.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && selectedClipRef.current) {
+        e.preventDefault();
+        closeInspector();
+        return;
+      }
       const el = e.target as HTMLElement | null;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) return;
       if (e.code === 'Space') {
@@ -890,6 +975,43 @@ export default function Studio() {
 
   const projectLen = projectLength(project.tracks, project.tempo);
   const selTrackData = project.tracks[Math.min(selTrack, project.tracks.length - 1)];
+
+  // ----- clip inspector (per-clip gain) -----
+  // The selected clip resolved against the LIVE project (it may sit on any
+  // track; undo/move can relocate it). Mutation rides mutateProject with the
+  // 'clip-gain' actionKey, so a slider drag burst coalesces into ONE undo
+  // step (600 ms window in pushHistory). The engine push memo breaks on the
+  // new clip identity, so the audio retruths on every change.
+  let inspectedClip: Clip | null = null;
+  if (selectedClipId) {
+    for (const t of project.tracks) {
+      const c = t.clips.find((c) => c.id === selectedClipId);
+      if (c) {
+        inspectedClip = c;
+        break;
+      }
+    }
+  }
+  const closeInspector = (): void => {
+    setSelectedClipId(null);
+    timelineRef.current?.selectClip(null);
+  };
+  const changeClipGain = (gain: number): void => {
+    const clipId = selectedClipRef.current;
+    if (!clipId) return;
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((t) => ({
+          ...t,
+          clips: t.clips.map((c) =>
+            c.id === clipId ? { ...c, gain: Math.max(0, Math.min(2, gain)) } : c,
+          ),
+        })),
+      }),
+      'clip-gain',
+    );
+  };
 
   return (
     <div className="oj-root">
@@ -1147,6 +1269,10 @@ export default function Studio() {
         </div>
       </div>
 
+      {inspectedClip && (
+        <ClipInspector clip={inspectedClip} onGain={changeClipGain} onClose={closeInspector} />
+      )}
+
       {fxOpen && selTrackData && (
         <aside className="oj-fx-panel">
           <div className="oj-fx-head">
@@ -1255,23 +1381,33 @@ export default function Studio() {
             onChange={(e) => mutateProject((p) => ({ ...p, masterGain: Number(e.target.value) }), 'master-gain')}
           />
         </label>
-        {sinkState !== 'hidden' && (
-          <label className="oj-slider oj-out">
-            <span>Out</span>
-            <select
-              value={sinkValue}
-              disabled={sinkState === 'unsupported'}
-              title={sinkState === 'unsupported' ? 'not supported in this browser' : undefined}
-              onChange={changeOutput}
-            >
-              {outputs.map((d) => (
+        <label
+          className="oj-slider oj-out"
+          title={
+            sinkState === 'unsupported'
+              ? 'not supported in this browser'
+              : sinkState === 'hidden'
+                ? 'no audio device — output picker unavailable'
+                : undefined
+          }
+        >
+          <span>Out</span>
+          <select
+            value={sinkValue}
+            disabled={sinkState !== 'supported'}
+            onChange={changeOutput}
+          >
+            {outputs.length > 0 ? (
+              outputs.map((d) => (
                 <option key={d.deviceId === '' ? 'system-default' : d.deviceId} value={d.deviceId}>
                   {d.label}
                 </option>
-              ))}
-            </select>
-          </label>
-        )}
+              ))
+            ) : (
+              <option value="">—</option>
+            )}
+          </select>
+        </label>
         <div className="oj-zoom">
           <button
             className="oj-mini"
