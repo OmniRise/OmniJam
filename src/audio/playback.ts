@@ -348,6 +348,19 @@ export class EngineHost {
   private recChunks: Array<{ left: Float32Array; right: Float32Array }> = [];
   private recHandler: ((event: MessageEvent) => void) | null = null;
   /**
+   * Live take visibility (recording-aware UI): total captured samples and
+   * an incremental min/max peak envelope over the LEFT channel, one bucket
+   * per LIVE_PEAK_BUCKET samples (~21 ms — ≈2 px at the default zoom). The
+   * recorder chunks already flow here for the take landing, so the peaks
+   * cost one min/max pass per chunk on the main thread — cheap enough to
+   * draw a real in-flight waveform outline instead of a bare region. The
+   * landed take still mixes (L+R)/2; for the mono mic inputs the outline
+   * is the same signal.
+   */
+  private recSamples = 0;
+  private recPeakBuckets = 0;
+  private recPeaks = new Float32Array(512);
+  /**
    * Input-monitor chain: a dedicated MediaStreamAudioSourceNode (separate
    * from the recorder's source — disconnecting that would kill capture) fed
    * through a gain into the speakers. Connected only while a recording is
@@ -365,6 +378,47 @@ export class EngineHost {
   private meterAnalyser: AnalyserNode | null = null;
   /** Output latency compensation applied to the take currently being placed. */
   private recOffsetSamples = 0;
+
+  /** Peak bucket size of the live take envelope, in samples (~21 ms @48k). */
+  static readonly LIVE_PEAK_BUCKET = 1024;
+
+  /**
+   * Merge one recorder chunk into the live envelope. Recorder chunks are
+   * 4096 frames — a multiple of the 1024-sample bucket — so every chunk
+   * starts on a bucket boundary; only the disarm flush tail can end a
+   * bucket early (min/max over the samples that exist).
+   */
+  private mergeChunkPeaks(chunk: Float32Array): void {
+    const bucket = EngineHost.LIVE_PEAK_BUCKET;
+    for (let start = 0; start < chunk.length; start += bucket) {
+      const end = Math.min(chunk.length, start + bucket);
+      let min = Infinity;
+      let max = -Infinity;
+      for (let i = start; i < end; i++) {
+        const v = chunk[i];
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+      if (this.recPeakBuckets * 2 + 2 > this.recPeaks.length) {
+        const grown = new Float32Array(this.recPeaks.length * 2);
+        grown.set(this.recPeaks);
+        this.recPeaks = grown;
+      }
+      this.recPeaks[this.recPeakBuckets * 2] = min;
+      this.recPeaks[this.recPeakBuckets * 2 + 1] = max;
+      this.recPeakBuckets += 1;
+    }
+  }
+
+  /** Live capture snapshot for the timeline's growing take region. */
+  captureInfo(): { samples: number; peaks: Float32Array; peakBuckets: number; bucketSamples: number } {
+    return {
+      samples: this.recSamples,
+      peaks: this.recPeaks,
+      peakBuckets: this.recPeakBuckets,
+      bucketSamples: EngineHost.LIVE_PEAK_BUCKET,
+    };
+  }
 
   /**
    * Round-trip output latency in samples: what the engine plays now reaches
@@ -452,10 +506,16 @@ export class EngineHost {
       this.meterAnalyser = null; // meter is a diagnostic — never block the take
     }
     this.recChunks = [];
+    this.recSamples = 0;
+    this.recPeakBuckets = 0;
     this.recHandler = (event: MessageEvent): void => {
       const msg = event.data as { type?: string; left?: Float32Array; right?: Float32Array };
       if (msg?.type === 'audio' && msg.left && msg.right) {
         this.recChunks.push({ left: msg.left, right: msg.right });
+        // Live take envelope: totals grow with the same chunks the take
+        // lands from, so the drawn region matches the landed clip exactly.
+        this.recSamples += msg.left.length;
+        this.mergeChunkPeaks(msg.left);
       }
     };
     audio.recorder.port.addEventListener('message', this.recHandler as EventListener);
@@ -516,6 +576,7 @@ export class EngineHost {
     offsetSamples: number;
     meter: boolean;
     inputDeviceId: string;
+    captureSamples: number;
   } {
     return {
       chunks: this.recChunks.length,
@@ -525,6 +586,7 @@ export class EngineHost {
       offsetSamples: this.recOffsetSamples,
       meter: this.meterAnalyser !== null,
       inputDeviceId: this.audio?.micDeviceId ?? '',
+      captureSamples: this.recSamples,
     };
   }
 

@@ -54,6 +54,7 @@ cd engine && cargo test
 ## 🔊 Audio notes
 
 - **Output device switching is a live swap.** `setSinkId` (Chromium 110+) reroutes playback on a running `AudioContext` — no transport restart, no context recreation. See `src/audio/sink.ts`.
+- **Export encoders load lazily, never at boot.** MP3 via `@breezystack/lamejs` (bundled chunk), FLAC via libflacjs (chunk + `public/flac/` wasm, MIT) on first use, OGG/Vorbis via `wasm-media-encoders` 0.7 (dedicated `ogg-*.js` chunk, 607 kB / 208 kB gzip — the package embeds its wasm, so no separate `public/` fetch; MIT; libogg/libvorbis BSD) on first use. Export sample-rate conversion is REAL resampling — Kaiser-windowed sinc, alias-safe — in the Rust engine (`engine/src/dsp/resampler.rs`), applied to every format.
 
 ## 📄 License
 

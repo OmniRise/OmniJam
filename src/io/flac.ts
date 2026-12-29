@@ -10,8 +10,6 @@
  * API. Everything else calls encodeFlac/decodeFlac.
  */
 
-import { SAMPLE_RATE } from '../state/project.js';
-
 type CoderPtr = number;
 
 interface FlacFrameInfo {
@@ -125,6 +123,8 @@ function pickFlac(ns: Record<string, unknown>): FlacApi {
 export interface FlacEncodeOptions {
   bitsPerSample: 16 | 24;
   level: 5;
+  /** Stream sample rate — the export dialog may pick 44.1 kHz. */
+  sampleRate: number;
   onProgress?: (p: number) => void;
 }
 
@@ -149,7 +149,7 @@ export async function encodeFlac(
 
   const parts: Uint8Array[] = [];
   const encoder = flac.create_libflac_encoder(
-    SAMPLE_RATE, 2, opts.bitsPerSample, opts.level, frames, 1, 0,
+    opts.sampleRate, 2, opts.bitsPerSample, opts.level, frames, 1, 0,
   );
   if (!encoder) throw new Error('FLAC encode: encoder allocation failed');
   try {

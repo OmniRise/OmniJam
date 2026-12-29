@@ -18,6 +18,8 @@ export interface ExportClip {
 export interface ExportRequest {
   type: 'export';
   sampleRate: number;
+  /** Target export rate (REAL SRC in the engine); 0/absent = project rate. */
+  targetRate?: number;
   tracks: number;
   block: number;
   /** Per-track clip lists (structured-cloned copies — the live project's
@@ -61,7 +63,10 @@ self.onmessage = (event: MessageEvent<ExportRequest>) => {
         });
       });
       engine.set_project_len(BigInt(Math.floor(req.projectLen)));
-      const bytes = engine.export_wav(req.bits);
+      // Real sample-rate conversion happens IN the engine (windowed-sinc,
+      // engine/src/dsp/resampler.rs) when the target differs from the
+      // project rate — the WAV header carries the target rate.
+      const bytes = engine.export_wav_resampled(req.bits, req.targetRate ?? 0);
       const response: ExportResponse = { type: 'export', bytes, samples: req.projectLen };
       (self as unknown as Worker).postMessage(response, [bytes.buffer]);
     } finally {

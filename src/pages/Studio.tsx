@@ -9,6 +9,7 @@ import {
   deleteTake,
   engineClipsOf,
   evictTakeByClipId,
+  formatElapsed,
   formatPosition,
   landRecording,
   makeTrack,
@@ -24,6 +25,8 @@ import {
   snapToGrid,
   splitClipAt,
   takeLaneLabel,
+  takeLandedLength,
+  takeStartSample,
   type Clip,
   type Project,
   type Track,
@@ -229,6 +232,8 @@ export default function Studio() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const posRef = useRef(0);
   const posLabelRef = useRef<HTMLSpanElement | null>(null);
+  /** Record readout (`● 0:07.4`) — textContent-driven, no per-frame render. */
+  const recReadoutRef = useRef<HTMLSpanElement | null>(null);
   const playingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const recInfoRef = useRef<{ idx: number; startPos: number; trim: number } | null>(null);
@@ -399,6 +404,9 @@ export default function Studio() {
   }, []);
 
   // Playhead/playing-state sampler (no per-frame React re-render: direct DOM).
+  // While a take captures, the same tick feeds the timeline's live region
+  // and the record readout — recording visibility rides this existing loop,
+  // never its own rAF.
   useEffect(() => {
     let raf = 0;
     const tick = (): void => {
@@ -414,6 +422,29 @@ export default function Studio() {
         timelineRef.current?.setPosition(pos, isPlaying);
         if (posLabelRef.current) {
           posLabelRef.current.textContent = formatPosition(pos, project.tempo);
+        }
+        // Live take visibility: the region anchor is takeStartSample — the
+        // SAME computation the landing uses — so the drawn region hands off
+        // pixel-exact to the landed clip (latency offset included).
+        const info = recInfoRef.current;
+        if (recRef.current && info) {
+          const cap = host.captureInfo();
+          const landed = takeLandedLength(cap.samples, info.trim);
+          timelineRef.current?.setLiveTake({
+            track: info.idx,
+            start: takeStartSample(info.startPos, info.trim, host.latencyOffsetSamples),
+            length: landed,
+            countIn: landed <= 0,
+            peaks: cap.peakBuckets > 0 ? cap.peaks : null,
+            bucketSamples: cap.bucketSamples,
+            peakOffset: Math.floor(info.trim / cap.bucketSamples),
+          });
+          if (recReadoutRef.current) {
+            recReadoutRef.current.textContent =
+              landed > 0 ? `● ${formatElapsed(landed)}` : '● count-in';
+          }
+        } else {
+          timelineRef.current?.setLiveTake(null);
         }
       }
       raf = requestAnimationFrame(tick);
@@ -561,6 +592,7 @@ export default function Studio() {
       posText: () => posLabelRef.current?.textContent ?? null,
       selected: () => selectedClipRef.current,
       recState: () => hostRef.current?.recorderState() ?? null,
+      liveTake: () => timelineRef.current?.liveTakeInfo() ?? null,
       history: () => ({ pastLength: pastLength(), futureLength: futureLength() }),
       sink: () => ({ state: sinkStateRef.current, value: sinkValueRef.current, pending: sinkPendingRef.current }),
       input: () => ({ state: inputStateRef.current, value: inputValueRef.current }),
@@ -1111,16 +1143,19 @@ export default function Studio() {
     const pcm = await host.stopRecording();
     host.setClick(projectRef.current.click);
     host.setSuppressAutoStop(false);
-    recInfoRef.current = null;
-    setRecording(false);
     // Output latency compensation: the take was captured while playback ran
     // behind the speakers, so shift it earlier by the resolved offset — but
     // never before the count-in start. With offset 0 this is bit-identical
-    // to the old placement (startPos + trim).
-    const start = Math.max(info.startPos, info.startPos + info.trim - host.latencyOffsetSamples);
+    // to the old placement (startPos + trim). takeStartSample is THE one
+    // start computation — the live region drew its anchor at this exact
+    // sample, so the drawn region hands off pixel-exact to the landed clip.
+    const start = takeStartSample(info.startPos, info.trim, host.latencyOffsetSamples);
     const cut = Math.min(info.trim, pcm.length);
     const take = pcm.slice(cut);
     if (take.length < SAMPLE_RATE / 4) {
+      recInfoRef.current = null;
+      setRecording(false);
+      timelineRef.current?.setLiveTake(null);
       setStatus(`Take too short (${(pcm.length / SAMPLE_RATE).toFixed(2)}s captured, ${(take.length / SAMPLE_RATE).toFixed(2)}s after count-in), discarded`);
       return;
     }
@@ -1142,6 +1177,12 @@ export default function Studio() {
       fadeOutMs: 0,
     };
     mutateTrack(info.idx, (t) => landRecording(t, takeClip), 'record-take');
+    // Handoff: capture totals froze when the recorder disarmed, so the drawn
+    // region already matches this clip's geometry. Clear it HERE — the real
+    // take replaces it in the same React flush instead of one tick later.
+    recInfoRef.current = null;
+    setRecording(false);
+    timelineRef.current?.setLiveTake(null);
     setStatus(
       `Take on ${projectRef.current.tracks[info.idx]?.name ?? 'track'}: ${(take.length / SAMPLE_RATE).toFixed(1)}s` +
         (willStack ? ` — take ${prevTakes.length + 1} stacked (pick it in the lane)` : ''),
@@ -1358,11 +1399,13 @@ export default function Studio() {
       </header>
 
       <div className="oj-body">
-        <aside className="oj-track-col">
+        <aside className={`oj-track-col${recording ? ' is-recording' : ''}`}>
           {project.tracks.map((t, i) => (
             <div key={t.id} className="oj-track-head-wrap">
               <div
-                className={`oj-track-head${i === selTrack ? ' is-selected' : ''}`}
+                className={`oj-track-head${i === selTrack ? ' is-selected' : ''}${
+                  recording && recInfoRef.current?.idx === i ? ' is-recording' : ''
+                }`}
                 style={{ height: TRACK_HEIGHT }}
                 onClick={() => setSelTrack(i)}
               >
@@ -1580,6 +1623,14 @@ export default function Studio() {
         >
           {recording ? '■ Stop rec' : '● Record'}
         </button>
+        {/* Elapsed capture readout: ticks via recReadoutRef (direct DOM, the
+            same mechanic as the position label) — `● count-in` during the
+            count-in bar, `● m:ss.d` of LANDED capture while recording. */}
+        {recording && (
+          <span ref={recReadoutRef} className="oj-rec-readout" aria-live="off">
+            ● count-in
+          </span>
+        )}
         <button className="oj-btn oj-play" onClick={togglePlay} disabled={!ready || recording} title="Play / pause (space)">
           {playing ? '⏸ Pause' : '▶ Play'}
         </button>

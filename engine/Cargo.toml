@@ -14,5 +14,10 @@ wasm-bindgen = "0.2"
 opt-level = 3
 lto = true
 
+# Native cargo tests exercise multi-second resampler buffers — debug builds
+# make those run minutes; opt-level 2 keeps the suite fast (test-only).
+[profile.test]
+opt-level = 2
+
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

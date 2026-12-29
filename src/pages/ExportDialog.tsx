@@ -8,14 +8,16 @@ import {
   downloadBytes,
   estimateExportBytes,
   exportProjectEx,
+  resolveExportRate,
   type DialogFormat,
   type ExportChannels,
   type ExportOptions,
   type ExportProgress,
   type ExportRange,
+  type ExportRate,
   type ExportSource,
 } from '../io/export.js';
-import { projectLength, type Project } from '../state/project.js';
+import { projectLength, SAMPLE_RATE, type Project } from '../state/project.js';
 import { Segmented } from '../ui/Segmented.js';
 
 const LS_KEY = 'omnijam-export-settings';
@@ -25,6 +27,7 @@ const DEFAULTS: ExportOptions = {
   range: 'all',
   format: 'wav16',
   channels: 'stereo',
+  rate: 'project',
   baseName: 'omnijam-mixdown',
 };
 
@@ -58,8 +61,9 @@ export function ExportDialog(props: {
   const durationSec =
     (opts.range === 'loop' && loopUsable
       ? props.project.loop.end - props.project.loop.start
-      : projectLength(props.project.tracks, props.project.tempo)) / 48_000;
+      : projectLength(props.project.tracks, props.project.tempo)) / SAMPLE_RATE;
   const estimate = estimateExportBytes(opts, durationSec);
+  const rateKhz = (resolveExportRate(opts.rate, SAMPLE_RATE) / 1000).toFixed(1).replace(/\.0$/, '');
   const fileCount = opts.source === 'stems'
     ? Math.max(1, props.project.tracks.filter((t) => t.clips.length > 0).length)
     : 1;
@@ -153,6 +157,7 @@ export function ExportDialog(props: {
 
         <div className="oj-sec">Format</div>
         <Segmented<DialogFormat>
+          className="oj-fmt-seg"
           ariaLabel="Export format"
           value={opts.format}
           onChange={(v) => set({ format: v })}
@@ -164,6 +169,7 @@ export function ExportDialog(props: {
             { value: 'mp3-320', label: 'MP3 320' },
             { value: 'flac16', label: 'FLAC 16' },
             { value: 'flac24', label: 'FLAC 24' },
+            { value: 'ogg-q5', label: 'OGG q5', hint: 'Vorbis q5 VBR ≈ 160 kbps stereo — lossy, much smaller than FLAC' },
           ]}
         />
 
@@ -178,6 +184,18 @@ export function ExportDialog(props: {
           ]}
         />
 
+        <div className="oj-sec">Sample rate</div>
+        <Segmented<ExportRate>
+          ariaLabel="Export sample rate"
+          value={opts.rate}
+          onChange={(v) => set({ rate: v })}
+          options={[
+            { value: 'project', label: `Project (${rateKhz} kHz)`, hint: 'No conversion — files come out at the project rate' },
+            { value: '44100', label: '44.1 kHz', hint: 'Real resampling (windowed-sinc) to CD rate' },
+            { value: '48000', label: '48 kHz', hint: 'Real resampling (windowed-sinc) to video rate' },
+          ]}
+        />
+
         <div className="oj-sec">File name</div>
         <div className="oj-name-row">
           <input
@@ -186,7 +204,9 @@ export function ExportDialog(props: {
             spellCheck={false}
             aria-label="File name"
           />
-          <span className="oj-ext-chip">{opts.format.startsWith('wav') ? '.wav' : opts.format.startsWith('flac') ? '.flac' : '.mp3'}</span>
+          <span className="oj-ext-chip">
+            {opts.format.startsWith('wav') ? '.wav' : opts.format.startsWith('flac') ? '.flac' : opts.format.startsWith('ogg') ? '.ogg' : '.mp3'}
+          </span>
         </div>
 
         {progress && (
@@ -205,7 +225,8 @@ export function ExportDialog(props: {
 
         <div className="oj-modal-foot">
           <span className="oj-est">
-            ≈ {fmtBytes(estimate)} · {fileCount} file{fileCount === 1 ? '' : 's'} · 48 kHz
+            ≈ {fmtBytes(estimate)} · {fileCount} file{fileCount === 1 ? '' : 's'} ·{' '}
+            {opts.rate === 'project' ? `${rateKhz} kHz (project)` : `${rateKhz} kHz`}
           </span>
           <div className="oj-foot-btns">
             {running ? (

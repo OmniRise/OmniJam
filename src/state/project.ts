@@ -187,6 +187,39 @@ export const samplesPerBeat = (tempo: number): number =>
 /** Samples per bar at the given tempo (4/4). */
 export const samplesPerBar = (tempo: number): number => samplesPerBeat(tempo) * BEATS_PER_BAR;
 
+/**
+ * Recording-aware UI math — THE single source for where a running take
+ * sits on the timeline. The live region (timeline.ts) draws with these
+ * helpers and the landing path (Studio stopRec) places the clip with the
+ * SAME helpers, so what you see while recording is exactly what lands.
+ */
+
+/**
+ * Timeline anchor of a take: the record start plus the count-in trim,
+ * shifted EARLIER by the resolved output-latency offset — but never
+ * before the record start itself (offset 0 is bit-identical to the
+ * pre-compensation placement: startPos + trim).
+ */
+export const takeStartSample = (startPos: number, trim: number, latencyOffset: number): number =>
+  Math.max(Math.floor(startPos), Math.floor(startPos) + Math.floor(trim) - Math.floor(latencyOffset));
+
+/**
+ * Landed length of an in-flight take: captured samples minus the count-in
+ * cut (cut clamps to what actually arrived). Equals the pcm length the
+ * landed clip will carry: pcm.slice(min(trim, pcm.length)).
+ */
+export const takeLandedLength = (capturedSamples: number, trim: number): number =>
+  Math.max(0, Math.floor(capturedSamples) - Math.floor(trim));
+
+/** Recording readout: m:ss.d elapsed format (`0:07.4`). Rounds in tenths,
+ * so 59.96 s reads `1:00.0`, never a bogus `0:60.0`. */
+export const formatElapsed = (samples: number): string => {
+  const totalTenths = Math.round((Math.max(0, samples) / SAMPLE_RATE) * 10);
+  const mm = Math.floor(totalTenths / 600);
+  const ss = (totalTenths % 600) / 10;
+  return `${mm}:${ss < 10 ? '0' : ''}${ss.toFixed(1)}`;
+};
+
 /** Where edits land: free placement, or the tempo grid (beats / bars, 4/4). */
 export type SnapMode = 'off' | 'beat' | 'bar';
 

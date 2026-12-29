@@ -379,6 +379,26 @@ impl Engine {
         write_wav(&mix, sr, 2, wav_bits)
     }
 
+    /// Like `export_wav`, but with a REAL sample-rate conversion to
+    /// `target_rate` (windowed-sinc, alias-safe) when it differs from the
+    /// graph rate. The WAV header carries the target rate and the frame
+    /// count is exactly `round(project_frames * target / graph)`.
+    /// `target_rate == 0` means "keep the graph rate".
+    pub fn export_wav_resampled(&self, bits: u32, target_rate: u32) -> Vec<u8> {
+        let sr = self.graph.sample_rate() as u32;
+        let mix = self.mixdown_timeline();
+        let wav_bits = match bits {
+            24 => WavBits::I24,
+            32 => WavBits::F32,
+            _ => WavBits::I16,
+        };
+        if target_rate == 0 || target_rate == sr {
+            return write_wav(&mix, sr, 2, wav_bits);
+        }
+        let converted = crate::dsp::resampler::resample_interleaved(&mix, 2, sr, target_rate);
+        write_wav(&converted, target_rate, 2, wav_bits)
+    }
+
     pub fn reset(&mut self) {
         self.graph.reset();
     }

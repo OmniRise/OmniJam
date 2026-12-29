@@ -16,6 +16,7 @@ pub mod dsp {
     pub mod delay;
     pub mod gain_pan;
     pub mod limiter;
+    pub mod resampler;
     pub mod reverb;
 }
 

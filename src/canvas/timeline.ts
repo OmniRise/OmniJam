@@ -1,20 +1,27 @@
 /**
  * Timeline renderer: a single <canvas> drawing the grid, loop region, clips
- * with waveform envelopes and the playhead. Owns pointer interactions
+ * with waveform envelopes, the live recording take (growing record-red
+ * region + in-flight waveform outline, recording-aware UI) and the playhead.
+ * Owns pointer interactions
  * (click = seek — always free, drag clip = move with grid snap, drag edges = trim,
  * drag top-corner handles = fades) and hit-testing.
  * Pure rendering + interaction — no React state inside.
  *
  * TRIM + FADE GEOMETRY (v0.2): a clip draws only its playable WINDOW
  * (pcm minus trimStart/trimEnd — trim is a view, the audio never moves).
- * Trim edges: 7 px strips just inside the body borders (selected clip).
- * Fades: translucent teal triangles over the waveform plus small square
- * handles on the top edge at each fade boundary (selected clip); dragging a
- * handle horizontally sets the fade length in ms (0–5000, clamped to the
- * window). Trim edges snap to the selected grid (off/beat/bar) like clip
- * moves and drops; fades stay in ms (no snap — fades are a length, not a
- * position). The playhead is NOT part of snap: click-to-seek is always a
- * direct X placement (the founder relies on precise seeks).
+ * Trim edges: teal grip strips just inside the body borders (selected clip)
+ * that INFLATE on hover/drag — the hit strip is wider than the visual, so
+ * the edge grabs easily. While dragging, a floating readout shows the
+ * window length and the hidden amount, plus a shaded ghost of the
+ * trimmed-away audio (non-destructive — show what is hidden). Fades:
+ * translucent teal triangles over the waveform with solid ▶ (fade-in) and
+ * hollow ◀ (fade-out) handles on the top edge at each fade boundary
+ * (selected clip, hover halo); dragging a handle horizontally sets the
+ * fade length in ms (0–5000, clamped to the window). Trim edges snap to
+ * the selected grid (off/beat/bar) like clip moves and drops; fades stay
+ * in ms (no snap — fades are a length, not a position). The playhead is
+ * NOT part of snap: click-to-seek is always a direct X placement (the
+ * founder relies on precise seeks).
  */
 
 import {
@@ -52,9 +59,18 @@ const BITMAP_MAX_W = 16384;
 const BITMAP_KEYS_MAX = 8;
 const HEADER_WIDTH = 0; // headers are a separate DOM column
 const CLIP_TITLE_H = 18;
-/** Trim edge strip width (px) and fade-handle hit radius (px). */
-const EDGE_W = 7;
-const HANDLE_HIT = 8;
+// ----- trim/hidpi (founder) -----
+/** Trim edge affordances: the rest strip inflates on hover/drag; the HIT
+ * strip is always generous so the edge grabs first (7 px was too fine a
+ * target — founder: "hard to work with, not intuitive"). */
+const EDGE_REST_W = 9;
+const EDGE_HOVER_W = 16;
+const EDGE_HIT_W = 14;
+/** Fade handle: drawn half-size, hit radius, hover halo radius (px). */
+const HANDLE_R = 5;
+const HANDLE_HIT = 10;
+const HANDLE_HALO_R = 9;
+// ----- end trim/hidpi (founder) -----
 
 export interface TimelineCallbacks {
   onSeek(sample: number): void;
@@ -80,6 +96,47 @@ interface LoopDrag {
   anchor: number;
 }
 
+// ----- recording-aware UI -----
+/**
+ * The in-flight recording take (recording-aware UI). Studio pushes one
+ * each animation frame via the EXISTING position-sampler loop (no second
+ * rAF); draw() paints it after the clips so it sits above any takes it
+ * will stack over, and the playhead stays on top.
+ *
+ * `start` comes from takeStartSample() — the exact position where
+ * landRecording will place the clip — and `length` is takeLandedLength()
+ * of the live capture totals, so the drawn region hands off pixel-exact
+ * to the landed take. `peaks` is the incremental min/max envelope over
+ * ALL captured audio; `peakOffset` buckets skip the count-in audio that
+ * the landing will cut (`floor(trim / bucketSamples)`).
+ */
+export interface LiveTake {
+  /** Lane index of the armed (recording) track. */
+  track: number;
+  /** Anchor sample — identical to the landed clip's start. */
+  start: number;
+  /** Landed (post-count-in) samples captured so far; 0 during count-in. */
+  length: number;
+  /** True while the take is still inside its count-in bar. */
+  countIn: boolean;
+  /** Min/max envelope over all captured samples, or null when none yet. */
+  peaks: Float32Array | null;
+  /** Samples per peak bucket. */
+  bucketSamples: number;
+  /** Buckets to skip at the head (the count-in audio the landing cuts). */
+  peakOffset: number;
+}
+
+/** Record-red family for the live take (the ONLY record signal). */
+const REC_RED = '#e5484d';
+const REC_RED_FILL = 'rgba(229, 72, 77, 0.30)';
+const REC_RED_TINT = 'rgba(229, 72, 77, 0.06)';
+const REC_RED_LINE = 'rgba(229, 72, 77, 0.55)';
+const REC_RED_WAVE = 'rgba(255, 158, 155, 0.85)';
+/** Lane dim over non-armed tracks while recording (≈0.75 opacity look). */
+const REC_DIM = 'rgba(0, 0, 0, 0.25)';
+// ----- end recording-aware UI (constants) -----
+
 export class TimelineView {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -95,6 +152,19 @@ export class TimelineView {
   private loopDrag: LoopDrag | null = null;
   /** Shift-drag region preview; drawn instead of the committed loop while set. */
   private loopPreview: { start: number; end: number } | null = null;
+  // ----- recording-aware UI (state fields; sibling cards: do not merge here) -----
+  /** The in-flight recording take (null when no take is capturing). */
+  private live: LiveTake | null = null;
+  /** Lane under the pointer (hover keeps a non-armed lane at full opacity). */
+  private hoverLane: number | null = null;
+  // ----- trim/hidpi (founder) -----
+  /** Hovered trim/fade zone of the selected clip (affordance inflation +
+   * per-zone cursor). Null over plain body/canvas. */
+  private hoverKind: DragState['kind'] | null = null;
+  // ----- end trim/hidpi (founder) -----
+  /** Scratch min/max aggregates for the live waveform outline (per column). */
+  private liveColMin = new Float32Array(0);
+  private liveColMax = new Float32Array(0);
   private pxPerSec = 100;
   private raf = 0;
   /** Extra tail so the last clip never abuts the right edge. */
@@ -102,6 +172,16 @@ export class TimelineView {
   /** Cached lanes+grid background layer (repainted on size/tempo/track change). */
   private bg: HTMLCanvasElement | null = null;
   private bgKey = '';
+  // ----- hidpi (founder) -----
+  /** CSS size the buffer maps to EXACTLY (device-exact element box — the
+   * compositor never rescales the whole canvas, the pre-fix source of
+   * uniform softness at 1.25/1.5 display scaling). */
+  private cssW = 0;
+  private cssH = 0;
+  /** dpr the buffer + every cache layer were built for; the per-frame draw
+   * check re-rasterizes everything when it changes (monitor move / zoom). */
+  private lastDpr = 0;
+  // ----- end hidpi (founder) -----
   /** Draw-cost counters (read via __oj.perf()); rolling last-60 window. */
   private frameTimes: number[] = [];
   private frameTotal = 0;
@@ -115,9 +195,10 @@ export class TimelineView {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d') as CanvasRenderingContext2D;
     this.cb = cb;
-    canvas.addEventListener('pointerdown', this.onPointerDown);
-    canvas.addEventListener('pointermove', this.onPointerMove);
-    canvas.addEventListener('pointerup', this.onPointerUp);
+    this.canvas.addEventListener('pointerdown', this.onPointerDown);
+    this.canvas.addEventListener('pointermove', this.onPointerMove);
+    this.canvas.addEventListener('pointerup', this.onPointerUp);
+    this.canvas.addEventListener('pointerleave', this.onPointerLeave);
     this.scheduleFrame();
   }
 
@@ -125,7 +206,29 @@ export class TimelineView {
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerup', this.onPointerUp);
+    this.canvas.removeEventListener('pointerleave', this.onPointerLeave);
     cancelAnimationFrame(this.raf);
+  }
+
+  // ----- recording-aware UI (methods; sibling cards: do not merge here) -----
+
+  /**
+   * Feed the in-flight take (called once per frame from Studio's EXISTING
+   * position sampler — no new loop). Pass null when no take is capturing.
+   */
+  setLiveTake(live: LiveTake | null): void {
+    this.live = live;
+  }
+
+  /** Plain-number snapshot for the headless probe handle (__oj.liveTake). */
+  liveTakeInfo(): { track: number; start: number; length: number; countIn: boolean } | null {
+    if (!this.live) return null;
+    return {
+      track: this.live.track,
+      start: this.live.start,
+      length: this.live.length,
+      countIn: this.live.countIn,
+    };
   }
 
   /** Pixel x for a sample position (drop-hint overlay alignment). */
@@ -175,19 +278,56 @@ export class TimelineView {
     for (const t of this.tracks) {
       for (const c of t.clips) end = Math.max(end, clipEnd(c));
     }
-    return Math.ceil((end / SAMPLE_RATE + this.tailSecs) * this.pxPerSec);
+    // ----- recording-aware UI: the growing live region is content. When a
+    // take is live the width quantizes to 2-second steps so the canvas
+    // buffer and the cached lane/grid layer do not repaint every frame —
+    // only every ~2 s of captured audio. With no live take this method is
+    // byte-for-byte the pre-recUI formula. -----
+    if (this.live && this.live.length > 0) end = Math.max(end, this.live.start + this.live.length);
+    const px = Math.ceil((end / SAMPLE_RATE + this.tailSecs) * this.pxPerSec);
+    if (!this.live || this.live.length <= 0) return px;
+    const step = Math.max(1, Math.ceil(this.pxPerSec * 2));
+    return Math.ceil(px / step) * step;
   }
 
+  // ----- hidpi (founder) -----
   private resize(): void {
     const w = Math.max(600, this.contentWidth());
     const h = Math.max(TRACK_HEIGHT, this.tracks.length * TRACK_HEIGHT);
     const dpr = window.devicePixelRatio || 1;
-    this.canvas.width = Math.ceil(w * dpr);
-    this.canvas.height = Math.ceil(h * dpr);
-    this.canvas.style.width = `${w}px`;
-    this.canvas.style.height = `${h}px`;
+    // Device-exact buffer: the backing store maps 1:1 onto the element's
+    // device box (fractional CSS size). ceil(w*dpr) left the buffer up to 1
+    // device px larger than the displayed box, so the compositor rescaled
+    // the WHOLE canvas on every frame at 1.25/1.5 — uniform softness.
+    const bw = Math.max(1, Math.round(w * dpr));
+    const bh = Math.max(1, Math.round(h * dpr));
+    this.canvas.width = bw;
+    this.canvas.height = bh;
+    this.cssW = bw / dpr;
+    this.cssH = bh / dpr;
+    this.canvas.style.width = `${this.cssW}px`;
+    this.canvas.style.height = `${this.cssH}px`;
+    // Align the element's device-box origin. At fractional dpr the canvas
+    // can sit at a fractional device position (e.g. CSS x=230 at 1.25 ->
+    // device 287.5): the buffer is then composited with a bilinear smear
+    // even though it is device-exact. A <0.5 CSS px margin nudge puts the
+    // element on the device grid, so on-screen pixels map 1:1 to it.
+    this.canvas.style.marginLeft = '0px';
+    this.canvas.style.marginTop = '0px';
+    const rect = this.canvas.getBoundingClientRect();
+    const ox = rect.left * dpr - Math.round(rect.left * dpr);
+    const oy = rect.top * dpr - Math.round(rect.top * dpr);
+    this.canvas.style.marginLeft = `${-ox / dpr}px`;
+    this.canvas.style.marginTop = `${-oy / dpr}px`;
+    this.lastDpr = dpr;
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
+
+  /** Snap a CSS coordinate onto the device-pixel grid (crisp verticals). */
+  private snapPx(v: number): number {
+    return Math.round(v * this.lastDpr) / this.lastDpr;
+  }
+  // ----- end hidpi (founder) -----
 
   private sampleToX(sample: number): number {
     return (sample / SAMPLE_RATE) * this.pxPerSec;
@@ -207,8 +347,22 @@ export class TimelineView {
   private draw(): void {
     const { ctx } = this;
     const t0 = performance.now();
-    const w = this.canvas.clientWidth;
-    const h = this.canvas.clientHeight;
+    // ----- hidpi (founder): dpr can change with NO app event (monitor
+    // move, browser zoom). The per-frame check re-rasterizes the buffer,
+    // the cached bg layer (key carries dpr) and — via the cache key —
+    // every clip bitmap at the new dpr. -----
+    const dprNow = window.devicePixelRatio || 1;
+    if (dprNow !== this.lastDpr) this.resize();
+    // ----- recording-aware UI: grow the (quantized) canvas when the live
+    // capture outgrew the current width. resize() itself is untouched. -----
+    if (this.live && this.live.length > 0) {
+      const needW = Math.ceil(
+        ((this.live.start + this.live.length) / SAMPLE_RATE) * this.pxPerSec,
+      );
+      if (needW > this.cssW) this.resize();
+    }
+    const w = this.cssW;
+    const h = this.cssH;
 
     // Canvas background (dark canvas per spec UI tokens). Opaque and covers
     // the full canvas, so no clearRect pass is needed.
@@ -220,13 +374,13 @@ export class TimelineView {
       this.loopPreview ??
       (this.loop.enabled && this.loop.end > this.loop.start ? this.loop : null);
     if (region) {
-      const x0 = this.sampleToX(region.start);
-      const x1 = this.sampleToX(region.end);
+      const x0 = this.snapPx(this.sampleToX(region.start));
+      const x1 = this.snapPx(this.sampleToX(region.end));
       ctx.fillStyle = 'rgba(20, 184, 166, 0.10)';
       ctx.fillRect(x0, 0, x1 - x0, h);
       ctx.strokeStyle = 'rgba(20, 184, 166, 0.45)';
       ctx.lineWidth = 1;
-      ctx.strokeRect(x0 + 0.5, 0.5, x1 - x0 - 1, h - 1);
+      ctx.strokeRect(x0 - 0.5, 0.5, x1 - x0 + 1, h - 1);
     }
 
     // Per-track lanes + beat grid: cached to an offscreen layer and blitted,
@@ -266,8 +420,17 @@ export class TimelineView {
       }
     });
 
-    // Playhead.
-    const px = this.sampleToX(this.position);
+    // ----- recording-aware UI: dim every lane that is neither the armed
+    // (live) lane, hovered, nor the selected clip's lane; tint the armed
+    // lane; draw the growing live take region above any takes it will
+    // stack over. Runs AFTER the clip pass (so a sibling's trim visuals
+    // painted with the clip stay under the dim, correctly), BEFORE the
+    // playhead. -----
+    if (this.live) this.drawRecordingState(w, h);
+
+    // Playhead. Snapped to the device grid: the only full-height line on
+    // the timeline, crisp at any dpr.
+    const px = this.snapPx(this.sampleToX(this.position));
     ctx.strokeStyle = this.playing ? '#14b8a6' : '#e5e5e5';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -299,15 +462,21 @@ export class TimelineView {
   /** Lanes + beat grid, painted verbatim from the pre-cache per-frame path.
    * Runs into the cached background layer (or directly when not cacheable). */
   private paintLanesAndGrid(ctx: CanvasRenderingContext2D, w: number): void {
+    // ----- hidpi (founder): align fills/strokes to the layer's device grid
+    // so lane surfaces, dividers and beat lines stay crisp at 1.25/1.5. -----
+    const sc = ctx.getTransform().a || 1;
+    const fillY = (v: number) => Math.round(v * sc) / sc;
+    const lineY = (v: number) => (Math.round(v * sc) + 0.5) / sc;
+    const lineX = (v: number) => (Math.round(v * sc) + 0.5) / sc;
     this.tracks.forEach((_track, i) => {
       const y = i * TRACK_HEIGHT;
       // Lane surface + divider.
       ctx.fillStyle = '#1e1e1e';
-      ctx.fillRect(0, y + 1, w, TRACK_HEIGHT - 2);
+      ctx.fillRect(0, fillY(y + 1), w, TRACK_HEIGHT - 2);
       ctx.strokeStyle = '#2a2a2a';
       ctx.beginPath();
-      ctx.moveTo(0, y + TRACK_HEIGHT + 0.5);
-      ctx.lineTo(w, y + TRACK_HEIGHT + 0.5);
+      ctx.moveTo(0, lineY(y + TRACK_HEIGHT));
+      ctx.lineTo(w, lineY(y + TRACK_HEIGHT));
       ctx.stroke();
 
       // Beat grid lines (lighter for bar lines).
@@ -315,7 +484,7 @@ export class TimelineView {
       const startBeat = Math.floor(this.xToSample(0) / beat);
       const endSample = this.xToSample(w);
       for (let b = startBeat; b * beat <= endSample; b++) {
-        const x = this.sampleToX(b * beat) + HEADER_WIDTH;
+        const x = lineX(this.sampleToX(b * beat) + HEADER_WIDTH);
         ctx.strokeStyle = b % BEATS_PER_BAR === 0 ? '#333333' : '#262626';
         ctx.beginPath();
         ctx.moveTo(x, y + 2);
@@ -323,6 +492,102 @@ export class TimelineView {
         ctx.stroke();
       }
     });
+  }
+
+  // ----- recording-aware UI (paint; sibling cards: do not merge here) -----
+
+  /**
+   * Recording-aware UI (v0.2): the dim, the armed lane tint and the
+   * growing live take region. Drawn AFTER the clips (the region will
+   * stack over existing takes) and BEFORE the playhead. Record-red is
+   * the only record signal on the timeline.
+   */
+  private drawRecordingState(w: number, h: number): void {
+    const { ctx } = this;
+    const live = this.live as LiveTake;
+    const selLane = this.selectedClipId ? (this.findClip(this.selectedClipId)?.trackIndex ?? null) : null;
+    for (let i = 0; i < this.tracks.length; i++) {
+      // Hover and selection restore full visibility on non-armed lanes.
+      if (i === live.track || i === this.hoverLane || i === selLane) continue;
+      ctx.fillStyle = REC_DIM;
+      ctx.fillRect(0, i * TRACK_HEIGHT, w, TRACK_HEIGHT);
+    }
+    const laneY = live.track * TRACK_HEIGHT;
+    ctx.fillStyle = REC_RED_TINT;
+    ctx.fillRect(0, laneY, w, Math.min(TRACK_HEIGHT, h - laneY));
+    ctx.fillStyle = REC_RED_LINE;
+    ctx.fillRect(0, laneY, w, 1);
+
+    const top = laneY + 6;
+    const bodyH = TRACK_HEIGHT - 12;
+    const x0 = this.sampleToX(live.start);
+    if (live.length <= 0) {
+      // Count-in: nothing has landed yet — the anchor tick marks where the
+      // take WILL land (takeStartSample, the same computation the landing
+      // uses), so "where" is visible from the first count-in click.
+      ctx.fillStyle = REC_RED;
+      ctx.fillRect(x0, top, 2, bodyH);
+      return;
+    }
+    const x1 = this.sampleToX(live.start + live.length);
+    ctx.fillStyle = REC_RED_FILL;
+    ctx.fillRect(x0, top, x1 - x0, bodyH);
+    // Live waveform outline from the in-flight recorder chunks (per-chunk
+    // min/max peaks are cheap — one pass per 4096-frame chunk on arrival).
+    if (live.peaks && live.bucketSamples > 0) {
+      this.drawLiveWave(live, live.peaks, top, bodyH, x1 - x0);
+    }
+    // Moving edge at the capture head.
+    ctx.fillStyle = REC_RED;
+    ctx.fillRect(Math.max(x0, x1 - 2), top, 2, bodyH);
+  }
+
+  /** The live region's in-flight waveform: peak buckets aggregated into
+   * output-pixel columns (scratch arrays reused — no per-frame allocation).
+   * Buckets cover ALL captured audio; `peakOffset` skips the count-in head
+   * the landing cuts (up to one bucket of seam remains — decorative). */
+  private drawLiveWave(
+    live: LiveTake,
+    peaks: Float32Array,
+    top: number,
+    bodyH: number,
+    width: number,
+  ): void {
+    const { ctx } = this;
+    const midY = top + bodyH / 2;
+    const amp = (bodyH - 8) / 2;
+    const innerX = 2;
+    const innerW = Math.max(2, width - innerX * 2);
+    const cols = Math.max(4, Math.floor(innerW / 2));
+    if (this.liveColMin.length !== cols) {
+      this.liveColMin = new Float32Array(cols);
+      this.liveColMax = new Float32Array(cols);
+    }
+    this.liveColMin.fill(0);
+    this.liveColMax.fill(0);
+    const bucketCount = Math.min(
+      live.peakOffset + Math.ceil(live.length / live.bucketSamples) + 1,
+      peaks.length / 2,
+    );
+    for (let b = live.peakOffset; b < bucketCount; b++) {
+      const landed = (b - live.peakOffset) * live.bucketSamples + live.bucketSamples / 2;
+      if (landed < 0 || landed > live.length) continue;
+      const x = (landed / SAMPLE_RATE) * this.pxPerSec;
+      const col = Math.floor(((x - innerX) / innerW) * cols);
+      if (col < 0 || col >= cols) continue;
+      const min = peaks[b * 2];
+      const max = peaks[b * 2 + 1];
+      if (min < this.liveColMin[col]) this.liveColMin[col] = min;
+      if (max > this.liveColMax[col]) this.liveColMax[col] = max;
+    }
+    ctx.fillStyle = REC_RED_WAVE;
+    for (let col = 0; col < cols; col++) {
+      const y0 = midY - this.liveColMax[col] * amp;
+      const y1 = midY - this.liveColMin[col] * amp;
+      if (y1 - y0 < 0.5) continue; // silent column — keep the fill clean
+      const bx = innerX + ((col + 0.5) / cols) * innerW;
+      ctx.fillRect(bx - 0.6, y0, 1.2, Math.max(1, y1 - y0));
+    }
   }
 
   /** Body rectangle of a clip in canvas coordinates (the playable window). */
@@ -348,20 +613,22 @@ export class TimelineView {
     const h = r.h;
     const y = r.y;
 
-    // Bitmap cache: one offscreen canvas per (PCM identity, window state).
-    const key = `${Math.round(width)}|${selected ? 1 : 0}|${clipGain(clip)}|${Math.round(clip.trimStart)}|${Math.round(clip.trimEnd)}`;
+    // ----- hidpi (founder): the cache key carries dpr — a dpr change
+    // (monitor move / zoom) re-rasterizes every clip bitmap at the new
+    // resolution instead of blitting stale-dpr bitmaps upscaled. -----
+    const key = `${this.lastDpr}|${Math.round(width)}|${selected ? 1 : 0}|${clipGain(clip)}|${Math.round(clip.trimStart)}|${Math.round(clip.trimEnd)}`;
     let byKey = clipBitmaps.get(clip.pcm);
     if (!byKey) {
       byKey = new Map();
       clipBitmaps.set(clip.pcm, byKey);
     }
     if (byKey.size >= BITMAP_KEYS_MAX && !byKey.has(key)) byKey.clear();
+    const bwDev = Math.max(1, Math.min(BITMAP_MAX_W, Math.ceil(width * this.lastDpr)));
     let bmp = byKey.get(key);
     if (!bmp) {
       bmp = document.createElement('canvas');
-      const dpr = window.devicePixelRatio || 1;
-      bmp.width = Math.max(1, Math.min(BITMAP_MAX_W, Math.ceil(width * dpr)));
-      bmp.height = Math.max(1, Math.ceil(h * dpr));
+      bmp.width = bwDev;
+      bmp.height = Math.max(1, Math.ceil(h * this.lastDpr));
       const bctx = bmp.getContext('2d');
       if (bctx) {
         bctx.scale(bmp.width / width, bmp.height / h);
@@ -369,14 +636,23 @@ export class TimelineView {
       }
       byKey.set(key, bmp);
     }
-    ctx.drawImage(bmp, x, y, width, h);
+    // Blit 1:1 on the device grid — device-exact size, device-aligned
+    // origin: zero resample, zero fractional offset (pre-fix every clip
+    // edge straddled device pixels at fractional dpr).
+    ctx.drawImage(
+      bmp,
+      this.snapPx(x),
+      this.snapPx(y),
+      bwDev < width * this.lastDpr ? width : bmp.width / this.lastDpr,
+      bmp.height / this.lastDpr,
+    );
 
     // Trim rails: a teal strip marks each TRIMMED edge (trim is a view — the
     // rail tells the founder the edge can be dragged back out).
     if (clip.trimStart > 0 || clip.trimEnd > 0) {
       ctx.fillStyle = 'rgba(20, 184, 166, 0.45)';
-      if (clip.trimStart > 0) ctx.fillRect(x, y, 2, h);
-      if (clip.trimEnd > 0) ctx.fillRect(x + width - 2, y, 2, h);
+      if (clip.trimStart > 0) ctx.fillRect(this.snapPx(x), y, 2, h);
+      if (clip.trimEnd > 0) ctx.fillRect(this.snapPx(x + width - 2), y, 2, h);
     }
 
     // Fade triangles: linear-curve indicator over the waveform (always drawn
@@ -416,26 +692,178 @@ export class TimelineView {
       ctx.stroke();
     }
 
-    // Handles: visible on the SELECTED clip only — fade handles on the top
-    // edge at each fade boundary, trim edges highlighted as bright strips.
+    // ----- trim/hidpi (founder): affordance pass on the SELECTED clip —
+    // bright outline, grip trim strips that inflate on hover, per-zone
+    // cursors, fade handles with hover halo, drag-time readout + ghost of
+    // the trimmed-away audio. Math/semantics untouched (visuals only). -----
     if (selected) {
-      const hy = y + CLIP_TITLE_H;
-      ctx.fillStyle = '#14b8a6';
-      ctx.strokeStyle = '#0f2f2b';
-      ctx.lineWidth = 1;
       const fInPx = this.fadePx(clip.fadeInMs, width);
       const fOutPx = this.fadePx(clip.fadeOutMs, width);
-      for (const hx of [x + fInPx, x + width - fOutPx]) {
+      // Bright outline: the editable edges read instantly.
+      const sx = this.snapPx(x);
+      const sy = this.snapPx(y);
+      const ex = this.snapPx(x + width);
+      const ey = this.snapPx(y + h);
+      ctx.strokeStyle = '#5eead4';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(sx + 1, sy + 1, ex - sx - 2, ey - sy - 2);
+
+      // Trim strips: grip pattern, inflate on hover/drag, bright boundary.
+      const strip = (kind: 'trim-l' | 'trim-r'): void => {
+        const hot = this.hoverKind === kind || this.drag?.kind === kind;
+        const wpx = hot ? EDGE_HOVER_W : EDGE_REST_W;
+        const x0 = kind === 'trim-l' ? sx : this.snapPx(x + width - wpx);
+        const y0 = sy;
+        const hh = ey - sy;
+        ctx.fillStyle = hot ? 'rgba(20, 184, 166, 0.50)' : 'rgba(20, 184, 166, 0.30)';
+        ctx.fillRect(x0, y0, wpx, hh);
+        // Grip: two vertical hairlines.
+        ctx.strokeStyle = hot ? 'rgba(154, 230, 221, 0.85)' : 'rgba(154, 230, 221, 0.45)';
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.rect(hx - 4, hy - 4, 8, 8);
-        ctx.fill();
+        for (const gx of [x0 + wpx * 0.4, x0 + wpx * 0.6]) {
+          const gxS = Math.round(gx * this.lastDpr) / this.lastDpr;
+          ctx.moveTo(gxS + 0.5, y0 + 5);
+          ctx.lineTo(gxS + 0.5, y0 + hh - 5);
+        }
         ctx.stroke();
+        // Bright boundary on the live trim edge while hot.
+        if (hot) {
+          const bx = (kind === 'trim-l' ? sx : ex) + (kind === 'trim-l' ? 0.5 : -0.5);
+          ctx.strokeStyle = '#5eead4';
+          ctx.beginPath();
+          ctx.moveTo(bx, y0);
+          ctx.lineTo(bx, y0 + hh);
+          ctx.stroke();
+        }
+      };
+      strip('trim-l');
+      strip('trim-r');
+
+      // Fade handles: solid ▶ (in) vs hollow ◀ (out) + hover halo — the
+      // shapes are unambiguous at a glance and distinct from trim grips.
+      const hyS = this.snapPx(y + CLIP_TITLE_H);
+      const drawFadeHandle = (hx: number, kind: 'fade-in' | 'fade-out'): void => {
+        const hot = this.hoverKind === kind || this.drag?.kind === kind;
+        const hxS = this.snapPx(hx);
+        if (hot) {
+          ctx.beginPath();
+          ctx.arc(hxS, hyS, HANDLE_HALO_R, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(20, 184, 166, 0.18)';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(94, 234, 212, 0.9)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        const rad = HANDLE_R + (hot ? 1 : 0);
+        ctx.beginPath();
+        if (kind === 'fade-in') {
+          // Solid right-pointing triangle (drag right = longer fade-in).
+          ctx.moveTo(hxS - rad, hyS - rad);
+          ctx.lineTo(hxS + rad, hyS);
+          ctx.lineTo(hxS - rad, hyS + rad);
+        } else {
+          // Hollow left-pointing triangle (drag left = longer fade-out).
+          ctx.moveTo(hxS + rad, hyS - rad);
+          ctx.lineTo(hxS - rad, hyS);
+          ctx.lineTo(hxS + rad, hyS + rad);
+        }
+        ctx.closePath();
+        if (kind === 'fade-in') {
+          ctx.fillStyle = '#14b8a6';
+          ctx.fill();
+          ctx.strokeStyle = '#0f2f2b';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = '#2dd4bf';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      };
+      drawFadeHandle(x + fInPx, 'fade-in');
+      drawFadeHandle(x + width - fOutPx, 'fade-out');
+
+      // Drag-time feedback: ghost of the trimmed-away audio + floating
+      // readout. Values read the LIVE clip (Studio re-pushes it on every
+      // drag event) — no second math source.
+      const drag = this.drag;
+      if (drag && drag.clipId === clip.id) {
+        const tsPx = (clip.trimStart / SAMPLE_RATE) * this.pxPerSec;
+        const tePx = (clip.trimEnd / SAMPLE_RATE) * this.pxPerSec;
+        if (drag.kind === 'trim-l' && tsPx > 0) {
+          this.drawTrimGhost(Math.max(0, x - tsPx), x, x, y, h);
+        }
+        if (drag.kind === 'trim-r' && tePx > 0) {
+          this.drawTrimGhost(x + width, Math.min(this.cssW, x + width + tePx), x + width, y, h);
+        }
+        const winS = clipLength(clip) / SAMPLE_RATE;
+        if (drag.kind === 'trim-l') {
+          this.drawReadout(`${winS.toFixed(2)} s · +${(clip.trimStart / SAMPLE_RATE).toFixed(2)} s hidden`, x, y);
+        } else if (drag.kind === 'trim-r') {
+          this.drawReadout(`${winS.toFixed(2)} s · +${(clip.trimEnd / SAMPLE_RATE).toFixed(2)} s hidden`, x + width, y);
+        } else if (drag.kind === 'fade-in') {
+          this.drawReadout(`fade-in ${Math.round(clip.fadeInMs)} ms`, x + fInPx, y);
+        } else if (drag.kind === 'fade-out') {
+          this.drawReadout(`fade-out ${Math.round(clip.fadeOutMs)} ms`, x + width - fOutPx, y);
+        }
       }
-      ctx.fillStyle = 'rgba(20, 184, 166, 0.30)';
-      ctx.fillRect(x, y, EDGE_W, h);
-      ctx.fillRect(x + width - EDGE_W, y, EDGE_W, h);
     }
   }
+
+  // ----- trim/hidpi (founder) -----
+
+  /** Shaded ghost of the trimmed-away audio region (non-destructive trim:
+   * show what is hidden). `edgeX` is the live trim boundary — dashed. */
+  private drawTrimGhost(
+    gx0: number,
+    gx1: number,
+    edgeX: number,
+    y: number,
+    h: number,
+  ): void {
+    const { ctx } = this;
+    const x0 = this.snapPx(gx0);
+    const x1 = this.snapPx(gx1);
+    if (x1 - x0 < 1) return;
+    const y0 = this.snapPx(y);
+    const y1 = this.snapPx(y + h);
+    ctx.fillStyle = 'rgba(94, 234, 212, 0.10)';
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = 'rgba(94, 234, 212, 0.65)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(this.snapPx(edgeX) + 0.5, y0);
+    ctx.lineTo(this.snapPx(edgeX) + 0.5, y1);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  /** Floating drag readout: dark rounded chip near the handle, teal border.
+   * Sits above the clip when there is headroom, else inside under the title. */
+  private drawReadout(text: string, cx: number, clipTop: number): void {
+    const { ctx } = this;
+    ctx.font = '11px system-ui, sans-serif';
+    const padX = 7;
+    const bh = 19;
+    const bw = Math.ceil(ctx.measureText(text).width) + padX * 2;
+    let bx = this.snapPx(cx) - bw / 2;
+    bx = Math.max(2, Math.min(bx, this.cssW - bw - 2));
+    const by = clipTop >= bh + 4 ? this.snapPx(clipTop - bh - 4) : this.snapPx(clipTop + 22);
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 4);
+    ctx.fillStyle = '#0c211e';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(20, 184, 166, 0.70)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = '#9ae6dd';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, bx + padX, by + bh / 2 + 0.5);
+    ctx.textBaseline = 'alphabetic';
+  }
+  // ----- end trim/hidpi (founder) -----
 
   /** Paint one clip in LOCAL coordinates (0,0 = clip top-left) — the exact
    * ops the pre-cache per-frame path ran, so rendered output is identical.
@@ -447,10 +875,24 @@ export class TimelineView {
     clip: Clip,
     selected: boolean,
   ): void {
+    // ----- hidpi (founder): paint on the bitmap's own device grid. The
+    // bitmap is a device-resolution canvas (scale ≈ dpr); aligning bar x
+    // and border strokes to it keeps every vertical crisp at 1.25/1.5
+    // (pre-fix the 2-CSS-px bucket period fell between device pixels and
+    // rendered the whole envelope as a half-tone smear). -----
+    const sc = ctx.getTransform().a || 1;
+    const fillX = (v: number) => Math.round(v * sc) / sc;
+    const lineX = (v: number) => (Math.round(v * sc) + 0.5) / sc;
+    const lineY = (v: number) => (Math.round(v * sc) + 0.5) / sc;
     ctx.fillStyle = selected ? '#1a5f57' : '#173f3a';
     ctx.fillRect(0, 0, width, h);
     ctx.strokeStyle = selected ? '#14b8a6' : '#2c6b63';
-    ctx.strokeRect(0.5, 0.5, width - 1, h - 1);
+    ctx.strokeRect(
+      lineX(0.5),
+      lineY(0.5),
+      lineX(width - 0.5) - lineX(0.5),
+      lineY(h - 0.5) - lineY(0.5),
+    );
 
     // Title bar.
     ctx.fillStyle = 'rgba(0,0,0,0.35)';
@@ -466,7 +908,13 @@ export class TimelineView {
     const view = clip.pcm.subarray(from, to);
     const innerX = 2;
     const innerW = Math.max(2, width - innerX * 2);
-    const buckets = Math.max(4, Math.floor(innerW / 2));
+    // Bucket period rounded to WHOLE device px so bars + gaps land on the
+    // device grid at every dpr (at 1.25 the 2-CSS-px period is 2.5 device
+    // px — no snapping can align it; an integer period aligns every edge
+    // by construction, the pre-fix source of the 1.25 half-tone smear).
+    const periodDev = Math.max(2, Math.round(2 * sc));
+    const barDev = Math.max(1, Math.round(periodDev * 0.6));
+    const buckets = Math.max(4, Math.round((innerW * sc) / periodDev));
     const peaks = computePeaks(view, buckets);
     const midY = CLIP_TITLE_H + (h - CLIP_TITLE_H) / 2;
     // Clip gain scales the drawn envelope by the same factor the engine
@@ -478,10 +926,13 @@ export class TimelineView {
     for (let b = 0; b < buckets; b++) {
       const min = peaks[b * 2] * g;
       const max = peaks[b * 2 + 1] * g;
-      const bx = innerX + (b / buckets) * innerW;
+      const bx = fillX(innerX + (b / buckets) * innerW);
+      // Bar = barDev device px from a device-aligned start: the end edge is
+      // device-aligned too, by construction. Same bars-with-gaps rhythm.
+      const bw = barDev / sc;
       const y0 = midY - max * amp;
       const y1 = midY - min * amp;
-      ctx.fillRect(bx, y0, 1.2, Math.max(1, y1 - y0));
+      ctx.fillRect(bx, y0, bw, Math.max(1, y1 - y0));
     }
   }
 
@@ -529,11 +980,26 @@ export class TimelineView {
       return 'fade-out';
     }
     if (y >= r.y && y <= r.y + r.h) {
-      if (x >= r.x && x <= r.x + EDGE_W) return 'trim-l';
-      if (x <= r.x + r.w && x >= r.x + r.w - EDGE_W) return 'trim-r';
+      if (x >= r.x && x <= r.x + EDGE_HIT_W) return 'trim-l';
+      if (x <= r.x + r.w && x >= r.x + r.w - EDGE_HIT_W) return 'trim-r';
     }
     return null;
   }
+
+  // ----- trim/hidpi (founder) -----
+
+  /** Distinct cursor per zone: west/east resize on the matching trim edge,
+   * grab on fade handles (grabbing while dragging them). */
+  private cursorFor(kind: DragState['kind'] | null): string {
+    switch (kind) {
+      case 'trim-l': return 'w-resize';
+      case 'trim-r': return 'e-resize';
+      case 'fade-in':
+      case 'fade-out': return 'grab';
+      default: return '';
+    }
+  }
+  // ----- end trim/hidpi (founder) -----
 
   private localXY(event: PointerEvent): { x: number; y: number } {
     const rect = this.canvas.getBoundingClientRect();
@@ -562,6 +1028,8 @@ export class TimelineView {
           grabOffset: 0,
           startY: y,
         };
+        // ----- trim/hidpi (founder): grabbing cursor during fades. -----
+        this.canvas.style.cursor = zone === 'fade-in' || zone === 'fade-out' ? 'grabbing' : this.cursorFor(zone);
         this.canvas.setPointerCapture(event.pointerId);
         return;
       }
@@ -598,9 +1066,15 @@ export class TimelineView {
       return;
     }
     if (!this.drag) {
-      // Hover feedback: resize cursor over the selected clip's handles.
+      // Hover feedback: per-zone cursor + affordance state over the
+      // selected clip's handles (resize/grip strips inflate), and remember
+      // the hovered lane (recording-aware UI: a hovered non-armed lane
+      // stays at full opacity while another track records).
       const { x, y } = this.localXY(event);
-      this.canvas.style.cursor = this.handleHit(x, y) ? 'ew-resize' : '';
+      this.hoverLane = Math.floor(y / TRACK_HEIGHT); // clamped in draw; sentinel ok
+      // ----- trim/hidpi (founder): per-zone cursor + inflation state. -----
+      this.hoverKind = this.handleHit(x, y);
+      this.canvas.style.cursor = this.cursorFor(this.hoverKind);
       return;
     }
     // Dragging happens via pointerup commit using the final position; we
@@ -659,5 +1133,14 @@ export class TimelineView {
       return;
     }
     this.drag = null;
+    // ----- trim/hidpi (founder): restore the hover cursor for the zone
+    // still under the pointer (or plain). -----
+    this.canvas.style.cursor = this.cursorFor(this.hoverKind);
+  };
+
+  private onPointerLeave = (): void => {
+    this.hoverLane = null;
+    this.hoverKind = null;
+    this.canvas.style.cursor = '';
   };
 }

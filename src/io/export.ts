@@ -12,7 +12,7 @@ export type ExportFormat = 'wav16' | 'wav24' | 'mp3';
 
 /** Render the offline mixdown in the engine worker. */
 export async function renderMixdown(project: Project): Promise<Uint8Array> {
-  return renderWav(project, projectLength(project.tracks, project.tempo), 16);
+  return renderWav(project, projectLength(project.tracks, project.tempo), 16, SAMPLE_RATE);
 }
 
 /** Parse our WAV output into interleaved 16-bit stereo for the MP3 encoder. */
@@ -118,11 +118,14 @@ export async function exportProject(
 }
 
 async function renderWavBits(project: Project, len: number, bits: 16 | 24 | 32): Promise<Uint8Array> {
-  return renderWav(project, len, bits);
+  return renderWav(project, len, bits, SAMPLE_RATE);
 }
 
 /**
- * Render `len` samples through the engine worker as WAV bytes.
+ * Render `len` samples through the engine worker as WAV bytes. The engine
+ * renders at the project rate; when `targetRate` differs it performs REAL
+ * sample-rate conversion (windowed-sinc) before writing the WAV, so the
+ * header rate and frame count match the target exactly.
  * `soloTrack` renders one track in isolation (its own params, all others
  * muted, mute/solo flags ignored) — the stems export path.
  */
@@ -130,6 +133,7 @@ async function renderWav(
   project: Project,
   len: number,
   bits: 16 | 24 | 32,
+  targetRate: number,
   soloTrack?: number,
 ): Promise<Uint8Array> {
   const worker = new Worker(new URL('./export-worker.ts', import.meta.url), { type: 'module' });
@@ -137,6 +141,7 @@ async function renderWav(
     const request: ExportRequest = {
       type: 'export',
       sampleRate: SAMPLE_RATE,
+      targetRate,
       tracks: project.tracks.length,
       block: BLOCK_SIZE,
       // Clips, not composed PCM: fades/trim/crossfades are baked per clip by
@@ -182,14 +187,23 @@ export function downloadBytes(bytes: Uint8Array, filename: string): void {
 
 export type ExportSource = 'master' | 'stems';
 export type ExportRange = 'all' | 'loop';
-export type DialogFormat = 'wav16' | 'wav24' | 'mp3-128' | 'mp3-192' | 'mp3-320' | 'flac16' | 'flac24';
+export type DialogFormat = 'wav16' | 'wav24' | 'mp3-128' | 'mp3-192' | 'mp3-320' | 'flac16' | 'flac24' | 'ogg-q5';
 export type ExportChannels = 'stereo' | 'mono';
+/** Export sample rate: the project rate as-is, or a real SRC to a fixed rate. */
+export type ExportRate = 'project' | '44100' | '48000';
+
+/** Numeric target rate for an export: 'project' keeps the live project rate. */
+export function resolveExportRate(rate: ExportRate, projectRate: number): number {
+  if (rate === 'project') return projectRate;
+  return Number(rate);
+}
 
 export interface ExportOptions {
   source: ExportSource;
   range: ExportRange;
   format: DialogFormat;
   channels: ExportChannels;
+  rate: ExportRate;
   baseName: string;
 }
 
@@ -207,7 +221,7 @@ export interface ExportProgress {
 const slug = (name: string): string =>
   name.toLowerCase().replace(/[^a-z0-9-_]+/g, '-').replace(/^-+|-+$/g, '') || 'track';
 
-const FORMAT_META: Record<DialogFormat, { ext: string; bits: 16 | 24; kbps: number }> = {
+export const FORMAT_META: Record<DialogFormat, { ext: string; bits: 16 | 24; kbps: number }> = {
   'wav16': { ext: 'wav', bits: 16, kbps: 0 },
   'wav24': { ext: 'wav', bits: 24, kbps: 0 },
   'mp3-128': { ext: 'mp3', bits: 16, kbps: 128 },
@@ -215,23 +229,31 @@ const FORMAT_META: Record<DialogFormat, { ext: string; bits: 16 | 24; kbps: numb
   'mp3-320': { ext: 'mp3', bits: 16, kbps: 320 },
   'flac16': { ext: 'flac', bits: 16, kbps: 0 },
   'flac24': { ext: 'flac', bits: 24, kbps: 0 },
+  'ogg-q5': { ext: 'ogg', bits: 16, kbps: 160 },
 };
 
 /** Rough output size for the dialog footer. */
 export function estimateExportBytes(opts: ExportOptions, durationSec: number): number {
+  const rate = resolveExportRate(opts.rate, SAMPLE_RATE);
+  const ch = opts.channels === 'mono' ? 1 : 2;
   if (opts.format.startsWith('mp3')) {
     return Math.ceil((FORMAT_META[opts.format].kbps * 1000 * durationSec) / 8);
   }
+  if (opts.format === 'ogg-q5') {
+    // Vorbis q5 VBR: ~160 kbps per stereo pair, roughly halved for mono.
+    const kbps = ch === 1 ? 80 : 160;
+    return Math.ceil((kbps * 1000 * durationSec) / 8);
+  }
   const bits = opts.format === 'wav24' || opts.format === 'flac24' ? 24 : 16;
-  const ch = opts.channels === 'mono' ? 1 : 2;
   // FLAC is lossless compressed; ~60% of raw PCM is a decent ballpark.
   const flacFactor = opts.format.startsWith('flac') ? 0.6 : 1;
-  return Math.ceil((durationSec * SAMPLE_RATE * ch * (bits / 8) + 44) * flacFactor);
+  return Math.ceil((durationSec * rate * ch * (bits / 8) + 44) * flacFactor);
 }
 
 /**
  * Full export for the dialog: master mixdown or per-track stems, optional
- * loop-range trim, stereo/mono, WAV 16/24 or MP3 at the chosen bitrate.
+ * loop-range trim, stereo/mono, WAV 16/24, MP3 at the chosen bitrate, FLAC
+ * 16/24 or OGG Vorbis q5 — at the project rate or REAL-converted to 44.1k.
  * Non-destructive: renders copies through the engine, never touches the
  * project. Reports progress; checks `aborted` between files.
  */
@@ -242,10 +264,16 @@ export async function exportProjectEx(
   aborted: () => boolean,
 ): Promise<{ files: ExportedFile[]; skipped: string[] }> {
   const meta = FORMAT_META[opts.format];
+  const projRate = SAMPLE_RATE;
+  const targetRate = resolveExportRate(opts.rate, projRate);
   const len = projectLength(project.tracks, project.tempo);
   const useLoop = opts.range === 'loop' && project.loop.end > project.loop.start;
   const rangeEnd = useLoop ? project.loop.end : len;
   const rangeStart = useLoop ? project.loop.start : 0;
+  // Loop bounds are project-rate samples; the engine renders/converts to
+  // targetRate first, so the trim window converts with them.
+  const trimStart = Math.round(rangeStart * targetRate / projRate);
+  const trimEnd = Math.round(rangeEnd * targetRate / projRate);
   const targets =
     opts.source === 'stems'
       ? project.tracks.map((t, i) => ({ i, name: t.name })).filter(({ i }) => project.tracks[i].clips.length > 0)
@@ -262,10 +290,10 @@ export async function exportProjectEx(
     const label =
       target.i === -1 ? 'Rendering mixdown…' : `Rendering ${target.name} (${n + 1}/${targets.length})…`;
     onProgress({ frac: targets.length === 1 ? -1 : n / targets.length, label });
-    let bytes = await renderWav(project, rangeEnd, meta.bits, target.i === -1 ? undefined : target.i);
+    let bytes = await renderWav(project, rangeEnd, meta.bits, targetRate, target.i === -1 ? undefined : target.i);
     if (useLoop) {
       onProgress({ frac: targets.length === 1 ? -1 : (n + 0.35) / targets.length, label: 'Trimming to loop range…' });
-      bytes = trimWav(bytes, rangeStart, rangeEnd);
+      bytes = trimWav(bytes, trimStart, trimEnd);
     }
     if (opts.channels === 'mono') {
       onProgress({ frac: targets.length === 1 ? -1 : (n + 0.6) / targets.length, label: 'Downmixing to mono…' });
@@ -289,10 +317,33 @@ export async function exportProjectEx(
       bytes = await encodeFlac(planar, {
         bitsPerSample: meta.bits,
         level: 5,
+        sampleRate: targetRate,
         onProgress: (f) => {
           const base = targets.length === 1 ? 0 : (n + 0.7) / targets.length;
           const span = targets.length === 1 ? 1 : 0.3 / targets.length;
           onProgress({ frac: base + f * span, label: `Encoding FLAC (${meta.bits}-bit)…` });
+        },
+      });
+    }
+    if (meta.ext === 'ogg') {
+      const mono = opts.channels === 'mono';
+      const qLabel = `Encoding OGG (Vorbis q5${mono ? ', mono' : ', ≈160 kbps'})…`;
+      onProgress({ frac: targets.length === 1 ? 0 : (n + 0.7) / targets.length, label: qLabel });
+      // Dynamic import of the WRAPPER (not the package): ogg.ts statically
+      // imports the encoder, which tree-shakes the mp3 blob — this chunk
+      // loads once, on the first OGG export, never at boot.
+      const planar = decodeWavToPlanarFloat(bytes);
+      const { encodeOgg } = await import('./ogg.js');
+      // Mono exports become REAL 1-channel Vorbis files (honest mono),
+      // stereo keeps the usual two channels.
+      bytes = await encodeOgg(mono ? [planar.left] : [planar.left, planar.right], {
+        channels: mono ? 1 : 2,
+        sampleRate: targetRate,
+        vbrQuality: 5,
+        onProgress: (f) => {
+          const base = targets.length === 1 ? 0 : (n + 0.7) / targets.length;
+          const span = targets.length === 1 ? 1 : 0.3 / targets.length;
+          onProgress({ frac: base + f * span, label: qLabel });
         },
       });
     }
