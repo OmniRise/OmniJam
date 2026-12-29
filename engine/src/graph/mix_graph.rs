@@ -137,10 +137,7 @@ pub struct TrackInputsOwned {
 impl TrackInputsOwned {
     /// Fill `views` with borrowed views of the owned inputs. Call once before
     /// a block loop so no allocation happens per block.
-    pub fn fill_views<'a>(
-        tracks: &'a [TrackInputOwned],
-        views: &mut Vec<TrackInput<'a>>,
-    ) {
+    pub fn fill_views<'a>(tracks: &'a [TrackInputOwned], views: &mut Vec<TrackInput<'a>>) {
         views.clear();
         views.extend(tracks.iter().map(|t| TrackInput {
             l: &t.l,
@@ -201,7 +198,16 @@ impl TrackChain {
 
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::too_many_arguments)] // per-track render carries graph state explicitly
-    fn render(&mut self, n: usize, ti: &TrackInput, sample_rate: f32, pos_s: f64, auto_gain: Option<f32>, master_l: &mut [f32], master_r: &mut [f32]) {
+    fn render(
+        &mut self,
+        n: usize,
+        ti: &TrackInput,
+        sample_rate: f32,
+        pos_s: f64,
+        auto_gain: Option<f32>,
+        master_l: &mut [f32],
+        master_r: &mut [f32],
+    ) {
         let fx = &ti.fx;
         for k in 0..n {
             self.scratch_l[k] = ti.l.get(k).copied().unwrap_or(0.0);
@@ -209,9 +215,12 @@ impl TrackChain {
         }
         if fx.eq_enabled {
             let sr = sample_rate as f64;
-            self.eq_low.set_low_shelf(EQ_LOW_HZ, fx.eq_low_db as f64, EQ_Q, sr);
-            self.eq_mid.set_peaking(EQ_MID_HZ, fx.eq_mid_db as f64, EQ_Q, sr);
-            self.eq_high.set_high_shelf(EQ_HIGH_HZ, fx.eq_high_db as f64, EQ_Q, sr);
+            self.eq_low
+                .set_low_shelf(EQ_LOW_HZ, fx.eq_low_db as f64, EQ_Q, sr);
+            self.eq_mid
+                .set_peaking(EQ_MID_HZ, fx.eq_mid_db as f64, EQ_Q, sr);
+            self.eq_high
+                .set_high_shelf(EQ_HIGH_HZ, fx.eq_high_db as f64, EQ_Q, sr);
             for eq in [&mut self.eq_low, &mut self.eq_mid, &mut self.eq_high] {
                 eq.begin_block();
                 eq.process_block(&mut self.scratch_l);
@@ -231,14 +240,26 @@ impl TrackChain {
             self.comp.process_block(&mut self.scratch_r);
         }
         if fx.delay_enabled {
-            self.delay_l.set(fx.delay_time_s, fx.delay_feedback, fx.delay_wet, fx.delay_dry);
-            self.delay_r.set(fx.delay_time_s, fx.delay_feedback, fx.delay_wet, fx.delay_dry);
+            self.delay_l.set(
+                fx.delay_time_s,
+                fx.delay_feedback,
+                fx.delay_wet,
+                fx.delay_dry,
+            );
+            self.delay_r.set(
+                fx.delay_time_s,
+                fx.delay_feedback,
+                fx.delay_wet,
+                fx.delay_dry,
+            );
             self.delay_l.process_block(&mut self.scratch_l);
             self.delay_r.process_block(&mut self.scratch_r);
         }
         if fx.reverb_enabled {
-            self.reverb_l.set(fx.reverb_rt60_s, fx.reverb_wet, fx.reverb_dry);
-            self.reverb_r.set(fx.reverb_rt60_s, fx.reverb_wet, fx.reverb_dry);
+            self.reverb_l
+                .set(fx.reverb_rt60_s, fx.reverb_wet, fx.reverb_dry);
+            self.reverb_r
+                .set(fx.reverb_rt60_s, fx.reverb_wet, fx.reverb_dry);
             self.reverb_l.process_block(&mut self.scratch_l);
             self.reverb_r.process_block(&mut self.scratch_r);
         }
@@ -246,7 +267,8 @@ impl TrackChain {
         let g = auto_gain.unwrap_or(ti.gain);
         self.gain_pan.set(g, ti.pan);
         self.gain_pan.begin_block();
-        self.gain_pan.process(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
+        self.gain_pan
+            .process(&mut self.scratch_l[..n], &mut self.scratch_r[..n]);
         for k in 0..n {
             master_l[k] += self.scratch_l[k];
             master_r[k] += self.scratch_r[k];
@@ -325,7 +347,11 @@ impl MixGraph {
     /// Pure, deterministic, allocation-free.
     pub fn render_block(&mut self, out: &mut [f32], inputs: &TrackInputs) {
         let n = self.block_size;
-        assert_eq!(out.len(), n * 2, "out must hold block_size * 2 interleaved samples");
+        assert_eq!(
+            out.len(),
+            n * 2,
+            "out must hold block_size * 2 interleaved samples"
+        );
         assert_eq!(
             inputs.tracks.len(),
             self.chains.len(),
@@ -346,13 +372,22 @@ impl MixGraph {
                 continue;
             }
             let auto_gain = self.automation[i].value_at(pos_s);
-            self.chains[i].render(n, ti, self.sample_rate, pos_s, auto_gain, &mut self.master_l, &mut self.master_r);
+            self.chains[i].render(
+                n,
+                ti,
+                self.sample_rate,
+                pos_s,
+                auto_gain,
+                &mut self.master_l,
+                &mut self.master_r,
+            );
         }
         for k in 0..n {
             self.master_l[k] *= self.master_gain;
             self.master_r[k] *= self.master_gain;
         }
-        self.limiter.process_block(&mut self.master_l[..n], &mut self.master_r[..n]);
+        self.limiter
+            .process_block(&mut self.master_l[..n], &mut self.master_r[..n]);
         for k in 0..n {
             out[2 * k] = self.master_l[k];
             out[2 * k + 1] = self.master_r[k];

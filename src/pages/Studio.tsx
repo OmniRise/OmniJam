@@ -76,11 +76,26 @@ import {
   setStorageNotifier,
   type SlotInfo,
 } from '../io/storage.js';
-import { readProjectFile, writeProjectFile } from '../io/project-file.js';
+import { parseProjectFileText, readProjectFile, serializeProject, writeProjectFile } from '../io/project-file.js';
 import { SlotMenu, slotDisplayName, type MenuMode } from './SlotMenu.js';
 import { ClipInspector } from './ClipInspector.js';
 import type { ChangeEvent } from 'react';
 import type { FxParams } from '../engine-bridge/types.js';
+import { UpdaterChip } from '../native/UpdaterChip.js';
+import {
+  getLaunchProjectPath,
+  installCloseGuard,
+  isNative,
+  loadRecents,
+  onOpenPathEvent,
+  pathBasename,
+  pushRecent,
+  readProjectDialog,
+  readTextFile,
+  saveProjectDialog,
+  writeText,
+  type RecentProject,
+} from '../native/tauri.js';
 
 /** The Autosaved note yields the status line to action feedback for this long. */
 const AUTOSAVE_STATUS_YIELD_MS = 4500;
@@ -554,6 +569,13 @@ export default function Studio() {
   // Rolling autosave: 5s debounce after any project change. The initial
   // mount render is skipped (nothing changed yet).
   const firstProjectRender = useRef(true);
+  // Native (Tauri) state: recent .omnijam files for the Open flow, the dirty
+  // flag the close-confirm guard reads, and a fresh-closure handle for
+  // open requests arriving outside React (launch argv, second instance).
+  // All unused in web builds (isNative gate keeps them inert).
+  const [recents, setRecents] = useState<RecentProject[]>(() => loadRecents());
+  const dirtyRef = useRef(false);
+  const nativeOpenRef = useRef<(path?: string) => void>(() => {});
   // Status-line priority: action feedback (Imported/Exported/errors/…) owns
   // the line; the rolling 'Autosaved hh:mm:ss' note may only take over once
   // the last non-autosave status has had the line to itself for a while.
@@ -623,6 +645,7 @@ export default function Studio() {
    * the engine push memo and React identity stay quiet.
    */
   const mutateProject = (fn: (p: Project) => Project, actionKey?: string): void => {
+    dirtyRef.current = true; // native close-confirm only; harmless in web
     pushHistory(projectRef.current, actionKey);
     setProject((p) => reconcileTakes(fn(p)));
   };
@@ -650,14 +673,20 @@ export default function Studio() {
     if (recRef.current || !canUndo()) return;
     if (hostRef.current?.isPlaying()) hostRef.current.stop();
     const restored = undoHistory(projectRef.current);
-    if (restored) setProject(restored);
+    if (restored) {
+      dirtyRef.current = true;
+      setProject(restored);
+    }
   };
 
   const doRedo = (): void => {
     if (recRef.current || !canRedo()) return;
     if (hostRef.current?.isPlaying()) hostRef.current.stop();
     const restored = redoHistory(projectRef.current);
-    if (restored) setProject(restored);
+    if (restored) {
+      dirtyRef.current = true;
+      setProject(restored);
+    }
   };
 
   const mutateTrack = (idx: number, fn: (t: Track) => Track, actionKey?: string): void => {
@@ -792,6 +821,7 @@ export default function Studio() {
     hostRef.current?.stop();
     pushHistory(projectRef.current);
     setProject(p);
+    dirtyRef.current = false;
     setSelectedClipId(null);
     timelineRef.current?.selectClip(null);
     setAutosaveFound(false);
@@ -805,16 +835,99 @@ export default function Studio() {
     setMenu(null);
     void saveProject(slot, projectRef.current, label).then((ok) => {
       // Failure already reported by the storage notifier — don't overwrite it.
-      if (ok) setStatus(`Saved to ${label} — ${new Date().toLocaleTimeString()}`);
+      if (ok) {
+        dirtyRef.current = false;
+        setStatus(`Saved to ${label} — ${new Date().toLocaleTimeString()}`);
+      }
     });
   };
 
-  /** Download the live project as a portable .omnijam file (founder's mental model: browser autosave by default, file when you want to keep/share a project). */
+  /** Save the live project as a portable .omnijam file (native: real file via dialog+fs; web: browser download). */
   const onSaveProjectFile = (): void => {
     setMenu(null);
+    if (isNative) {
+      void saveProjectFileNative();
+      return;
+    }
     writeProjectFile(projectRef.current, `omnijam-${new Date().toISOString().slice(0, 10)}`);
+    dirtyRef.current = false;
     setStatus('Project downloaded as .omnijam — clips, audio, FX, loop, tempo included');
   };
+
+  /** Native save-as: dialog, then the same serializer the web download uses. */
+  const saveProjectFileNative = async (): Promise<void> => {
+    const suggested = `omnijam-${new Date().toISOString().slice(0, 10)}.omnijam`;
+    const target = await saveProjectDialog(suggested);
+    if (!target) return;
+    try {
+      await writeText(target, JSON.stringify(serializeProject(projectRef.current)));
+    } catch {
+      setStatus(`Save failed — could not write ${pathBasename(target)}`);
+      return;
+    }
+    setRecents(pushRecent(target));
+    dirtyRef.current = false;
+    setStatus(`Saved ${pathBasename(target)} — clips, audio, FX, loop, tempo included`);
+  };
+
+  /**
+   * Native open flow: file dialog when no path is given, else the direct
+   * path (launch argv, second-instance forward, recent-files row). Reads
+   * through the fs plugin and reuses the same parser as the web file input.
+   */
+  const openNativeProject = async (path?: string): Promise<void> => {
+    setMenu(null);
+    let picked: { path: string; text: string } | null = null;
+    try {
+      picked = path ? { path, text: await readTextFile(path) } : await readProjectDialog();
+    } catch {
+      setStatus(`Open failed — ${path ? pathBasename(path) : 'selected file'} is missing or unreadable`);
+      return;
+    }
+    if (!picked) return;
+    const name = pathBasename(picked.path);
+    const res = parseProjectFileText(picked.text, name);
+    if (!res.ok) {
+      setStatus(`Open failed — ${res.error.message}`);
+      return;
+    }
+    applyRestoredProject(res.project, name);
+    setRecents(pushRecent(picked.path));
+  };
+
+  /** Open menu wiring for the native shell (undefined in web → menu unchanged). */
+  const nativeOpenMenu = isNative
+    ? {
+        recents,
+        onOpenFile: () => openNativeProject(),
+        onOpenRecent: (p: string) => openNativeProject(p),
+      }
+    : undefined;
+
+  // Keep the ref fresh: open requests arrive outside React (launch argv,
+  // single-instance event) and must reach the latest closure.
+  nativeOpenRef.current = (path?: string): void => {
+    void openNativeProject(path);
+  };
+
+  useEffect(() => {
+    if (!isNative) return;
+    // Close-confirm: ask before dropping unsaved changes (native only).
+    void installCloseGuard(() => dirtyRef.current);
+    // Open-on-launch (.omnijam file association / CLI argument).
+    void getLaunchProjectPath().then((p) => {
+      if (p) nativeOpenRef.current(p);
+    });
+    // Open requests forwarded from a second app instance.
+    let unlisten: (() => void) | undefined;
+    void onOpenPathEvent((p) => nativeOpenRef.current(p)).then((f) => {
+      unlisten = f;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+    // Mount-only: handlers read refs/setters, so no deps are needed.
+  }, []);
 
   const onRestoreSlot = (slot: string, label: string): void => {
     setMenu(null);
@@ -1312,6 +1425,7 @@ export default function Studio() {
         </div>
         <span className={`oj-status${autosaveFound ? ' oj-banner' : ''}`}>{status}</span>
         <div className="oj-topbar-actions">
+          {isNative && <UpdaterChip />}
           <div className="oj-menu-anchor">
             <button
               className="oj-btn"
@@ -1330,6 +1444,7 @@ export default function Studio() {
                 onRestoreSlot={onRestoreSlot}
                 onOpenFile={onOpenProjectFile}
                 onSaveFile={onSaveProjectFile}
+                nativeOpen={nativeOpenMenu}
               />
             )}
           </div>
@@ -1351,6 +1466,7 @@ export default function Studio() {
                 onRestoreSlot={onRestoreSlot}
                 onOpenFile={onOpenProjectFile}
                 onSaveFile={onSaveProjectFile}
+                nativeOpen={nativeOpenMenu}
               />
             )}
           </div>

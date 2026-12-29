@@ -6,14 +6,16 @@ use engine::dsp::delay::Delay;
 use engine::dsp::gain_pan::GainPan;
 use engine::dsp::limiter::Limiter;
 use engine::dsp::reverb::Reverb;
-use engine::graph::mix_graph::{FxParams, MixGraph, TrackInput, TrackInputs, TrackInputOwned, TrackInputsOwned};
+use engine::graph::mix_graph::{
+    FxParams, MixGraph, TrackInput, TrackInputOwned, TrackInputs, TrackInputsOwned,
+};
 
 const SR: f32 = 48_000.0;
 const BLOCK: usize = 128;
 
 fn sine(freq: f32, amp: f32, n: usize) -> Vec<f32> {
     (0..n)
-        .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / SR) .sin() * amp)
+        .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / SR).sin() * amp)
         .collect()
 }
 
@@ -74,7 +76,11 @@ fn delay_impulse_lands_at_the_set_time_and_decays() {
         (470..=490).contains(&peak_idx),
         "echo peak at {peak_idx}, expected ~480"
     );
-    assert!(buf[peak_idx] > 0.9, "first echo too quiet: {}", buf[peak_idx]);
+    assert!(
+        buf[peak_idx] > 0.9,
+        "first echo too quiet: {}",
+        buf[peak_idx]
+    );
     // Feedback echo ~0.5 amplitude one period later.
     let second = &buf[(peak_idx + 470).min(n - 1)..(peak_idx + 510).min(n - 1)];
     let second_peak = second.iter().fold(0.0f32, |a, v| a.max(*v));
@@ -115,10 +121,17 @@ fn sine_sweep_through_fx_chain_stays_finite_and_bounded() {
         }],
     };
     let out = g.mixdown(&owned, n / BLOCK);
-    assert!(out.iter().all(|v| v.is_finite()), "non-finite output sample");
+    assert!(
+        out.iter().all(|v| v.is_finite()),
+        "non-finite output sample"
+    );
     let peak = out.iter().fold(0.0f32, |a, v| a.max(v.abs()));
     assert!(peak <= 1.01, "output exceeded limiter ceiling: {peak}");
-    assert!(rms(&out) > 0.01, "output is effectively silent, rms {}", rms(&out));
+    assert!(
+        rms(&out) > 0.01,
+        "output is effectively silent, rms {}",
+        rms(&out)
+    );
 }
 
 #[test]
@@ -333,8 +346,14 @@ fn graph_gain_automation_interpolates_per_block() {
     let rms_first = rms(&out[0..BLOCK * 2]);
     let rms_mid = rms(&out[((n_blocks / 2) * BLOCK * 2)..((n_blocks / 2 + 1) * BLOCK * 2)]);
     let rms_last = rms(&out[((n_blocks - 1) * BLOCK * 2)..]);
-    assert!(rms_first < rms_mid * 0.2, "automation not ramping up: {rms_first} vs {rms_mid}");
-    assert!(rms_last > rms_mid, "automation should reach 1.0 by the end: {rms_last} vs {rms_mid}");
+    assert!(
+        rms_first < rms_mid * 0.2,
+        "automation not ramping up: {rms_first} vs {rms_mid}"
+    );
+    assert!(
+        rms_last > rms_mid,
+        "automation should reach 1.0 by the end: {rms_last} vs {rms_mid}"
+    );
 }
 
 #[test]

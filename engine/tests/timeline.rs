@@ -11,7 +11,9 @@ const TRACKS: usize = 3;
 
 fn sine(freq: f32, len: usize, amp: f32) -> Vec<f32> {
     (0..len)
-        .map(|i| (2.0 * core::f64::consts::PI * freq as f64 * (i as f64 / SR as f64)).sin() as f32 * amp)
+        .map(|i| {
+            (2.0 * core::f64::consts::PI * freq as f64 * (i as f64 / SR as f64)).sin() as f32 * amp
+        })
         .collect()
 }
 
@@ -136,5 +138,9 @@ fn clicks_only_render_while_playing_and_add_to_output() {
         e.render_play_block(&mut out);
         peak = peak.max(out.iter().fold(0.0f32, |m, v| m.max(v.abs())));
     }
-    assert!(peak > 0.2, "metronome click should be audible, got {}", peak);
+    assert!(
+        peak > 0.2,
+        "metronome click should be audible, got {}",
+        peak
+    );
 }

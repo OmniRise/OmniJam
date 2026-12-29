@@ -7,9 +7,7 @@ const SR: u32 = 48_000;
 
 #[test]
 fn wav16_roundtrip_within_quantisation() {
-    let samples: Vec<f32> = (0..480)
-        .map(|i| ((i as f32 * 0.05).sin()) * 0.9)
-        .collect();
+    let samples: Vec<f32> = (0..480).map(|i| ((i as f32 * 0.05).sin()) * 0.9).collect();
     let bytes = write_wav(&samples, SR, 2, WavBits::I16);
     let parsed = read_wav(&bytes).unwrap();
     assert_eq!(parsed.sample_rate, SR);
@@ -133,10 +131,7 @@ fn clock_click_accent_on_downbeat() {
     // Second beat click starts at sample 24000 (non-accent 800 Hz).
     let peak = out.iter().fold(0.0f32, |a, v| a.max(*v));
     assert!(peak > 0.5, "click gain not applied: {peak}");
-    assert!(
-        out.iter().all(|v| v.is_finite()),
-        "non-finite click sample"
-    );
+    assert!(out.iter().all(|v| v.is_finite()), "non-finite click sample");
     let _ = &mut downbeat;
 }
 

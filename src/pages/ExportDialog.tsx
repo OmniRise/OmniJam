@@ -19,6 +19,7 @@ import {
 } from '../io/export.js';
 import { projectLength, SAMPLE_RATE, type Project } from '../state/project.js';
 import { Segmented } from '../ui/Segmented.js';
+import { isNative, writeExportFilesNative } from '../native/tauri.js';
 
 const LS_KEY = 'omnijam-export-settings';
 
@@ -95,10 +96,22 @@ export function ExportDialog(props: {
         () => abortRef.current,
       );
       // Stagger so multi-file downloads are not swallowed by the browser.
-      files.forEach((f, i) => setTimeout(() => downloadBytes(f.bytes, f.name), i * 350));
       const note = skipped.length > 0 ? ` (skipped empty tracks: ${skipped.join(', ')})` : '';
-      props.onDone(`Exported ${files.map((f) => f.name).join(', ')}${note}`);
-      setDone(`✓ ${files.length} file${files.length === 1 ? '' : 's'} downloaded`);
+      if (isNative) {
+        // Desktop: real files — one save dialog (single file) or a folder pick (stems).
+        const target = await writeExportFilesNative(files);
+        if (!target) {
+          props.onDone('Export cancelled');
+          props.onClose();
+          return;
+        }
+        props.onDone(`Exported ${files.map((f) => f.name).join(', ')}${note} to ${target}`);
+        setDone(`✓ ${files.length} file${files.length === 1 ? '' : 's'} saved to ${target}`);
+      } else {
+        files.forEach((f, i) => setTimeout(() => downloadBytes(f.bytes, f.name), i * 350));
+        props.onDone(`Exported ${files.map((f) => f.name).join(', ')}${note}`);
+        setDone(`✓ ${files.length} file${files.length === 1 ? '' : 's'} downloaded`);
+      }
     } catch (e: unknown) {
       const msg = String(e);
       if (msg.includes('cancelled')) {

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OmniJam Studio",
+  "productName": "OmniJam",
   "version": "0.1.1",
-  "identifier": "dev.omnijam.studio",
+  "identifier": "com.omnirise.omnijam",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -15,7 +15,7 @@
         "title": "OmniJam Studio",
         "width": 1280,
         "height": 800,
-        "minWidth": 960,
+        "minWidth": 400,
         "minHeight": 600,
         "resizable": true
       }
@@ -26,13 +26,31 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["appimage"],
+    "targets": ["deb", "appimage", "nsis"],
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["omnijam"],
+        "name": "OmniJam Project",
+        "description": "OmniJam Studio multi-track project (clips, audio, FX, loop, tempo)",
+        "mimeType": "application/x-omnijam",
+        "role": "Editor"
+      }
     ]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/OmniRise/OmniJam/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyMjRGQjE1QkVERTk2MzIKUldReWx0NitGZnNrRW9GVEdwMUpMdFZEc3ROb3ZMYUVGZFREVm5YVGtaa1Z4cTVYUzY5aVo3YkcK"
+    }
   }
 }

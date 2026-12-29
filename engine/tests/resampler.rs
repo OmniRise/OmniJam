@@ -14,7 +14,8 @@ use engine::wasm_api::Engine;
 fn naive_linear(input: &[f32], channels: usize, src_rate: u32, dst_rate: u32) -> Vec<f32> {
     let ch = channels.max(1);
     let in_frames = input.len() / ch;
-    let out_frames = ((in_frames as f64) * f64::from(dst_rate) / f64::from(src_rate)).round() as usize;
+    let out_frames =
+        ((in_frames as f64) * f64::from(dst_rate) / f64::from(src_rate)).round() as usize;
     let step = f64::from(src_rate) / f64::from(dst_rate);
     let mut out = vec![0.0f32; out_frames * ch];
     for n in 0..out_frames {
@@ -125,7 +126,10 @@ fn tone_48k_to_44k1_snr_beats_naive() {
         let snr_ours = snr_vs_ideal(&ours, 44_100, freq, 0.0);
         let snr_naive = snr_vs_ideal(&naive, 44_100, freq, 0.0);
         println!("{freq} Hz: ours {snr_ours:.1} dB, naive {snr_naive:.1} dB");
-        assert!(snr_ours > floor, "{freq} Hz SNR {snr_ours:.1} dB below floor {floor} dB");
+        assert!(
+            snr_ours > floor,
+            "{freq} Hz SNR {snr_ours:.1} dB below floor {floor} dB"
+        );
         assert!(
             snr_naive < snr_ours - 15.0 && snr_naive < naive_ceiling,
             "{freq} Hz: naive baseline {snr_naive:.1} dB not clearly worse than ours {snr_ours:.1} dB"
@@ -155,8 +159,15 @@ fn engine_export_wav_resampled_writes_real_src() {
     let same = read_wav(&eng.export_wav_resampled(16, 48_000)).expect("same-rate export parses");
     assert_eq!(same.sample_rate, 48_000);
     // The 44.1 k output must still carry the tone audibly (energy present).
-    let energy: f64 = wav.samples.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
-    assert!(energy > 1.0, "resampled export lost its tone (energy {energy})");
+    let energy: f64 = wav
+        .samples
+        .iter()
+        .map(|v| f64::from(*v) * f64::from(*v))
+        .sum();
+    assert!(
+        energy > 1.0,
+        "resampled export lost its tone (energy {energy})"
+    );
 }
 
 #[test]

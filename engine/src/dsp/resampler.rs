@@ -12,12 +12,15 @@
 //! tone; this kernel should hold > 60 dB.
 
 /// Half-width of the kernel in input samples (taps per side = 2 * HALF + 1).
-const HALF: usize = 24;
+/// `pub(crate)`: the native streaming resampler (src/native/stream_resampler.rs)
+/// reuses the exact same kernel so a streamed conversion is bit-identical to
+/// the whole-buffer one.
+pub(crate) const HALF: usize = 24;
 /// Kaiser window shape parameter (~73 dB stopband at HALF = 24).
-const BETA: f64 = 8.5;
+pub(crate) const BETA: f64 = 8.5;
 
 /// Modified Bessel function of the first kind, order 0 (series expansion).
-fn bessel_i0(x: f64) -> f64 {
+pub(crate) fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
     let mut k = 1.0;
@@ -44,7 +47,12 @@ fn sample_at(input: &[f32], idx: isize, c: usize, ch: usize) -> f64 {
 
 /// Resample interleaved audio from `src_rate` to `dst_rate` (Hz). Equal rates
 /// return the input unchanged. Returns `round(frames * dst / src)` frames.
-pub fn resample_interleaved(input: &[f32], channels: usize, src_rate: u32, dst_rate: u32) -> Vec<f32> {
+pub fn resample_interleaved(
+    input: &[f32],
+    channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
+) -> Vec<f32> {
     let ch = channels.max(1);
     if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 || input.is_empty() {
         return input.to_vec();
@@ -70,7 +78,7 @@ pub fn resample_interleaved(input: &[f32], channels: usize, src_rate: u32, dst_r
             for k in -(HALF as isize)..=(HALF as isize) {
                 let idx = base + k;
                 let x = t - idx as f64; // distance from position, |x| <= HALF+1
-                // Windowed sinc: sinc at the (scaled) distance, Kaiser taper.
+                                        // Windowed sinc: sinc at the (scaled) distance, Kaiser taper.
                 let sinc = if x.abs() < 1e-12 {
                     cutoff
                 } else {
@@ -134,7 +142,9 @@ mod tests {
     fn upsampling_preserves_tone_length() {
         let n = 44_100; // 1 s at 44.1 kHz
         let input: Vec<f32> = (0..n * 2)
-            .map(|i| (std::f64::consts::TAU * 440.0 * (i as f64 / 2.0) / 44_100.0).sin() as f32 * 0.5)
+            .map(|i| {
+                (std::f64::consts::TAU * 440.0 * (i as f64 / 2.0) / 44_100.0).sin() as f32 * 0.5
+            })
             .collect();
         let out = resample_interleaved(&input, 2, 44_100, 48_000);
         assert_eq!(out.len() / 2, 48_000);

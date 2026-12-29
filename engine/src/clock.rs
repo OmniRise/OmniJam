@@ -122,7 +122,11 @@ impl Clock {
             if t0 >= end {
                 break;
             }
-            let freq = if b.is_multiple_of(self.beats_per_bar.max(1) as u64) { 1200.0 } else { 800.0 };
+            let freq = if b.is_multiple_of(self.beats_per_bar.max(1) as u64) {
+                1200.0
+            } else {
+                800.0
+            };
             let decay = 1.0 / (0.008 * self.sample_rate);
             for i in 0..click_len {
                 let abs = t0 as usize + i;

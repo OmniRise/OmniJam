@@ -7,8 +7,16 @@
  */
 import { useEffect, useRef, type ReactElement } from 'react';
 import { MANUAL_SLOTS, type SlotInfo } from '../io/storage.js';
+import { pathBasename, type RecentProject } from '../native/tauri.js';
 
 export type MenuMode = 'save' | 'open';
+
+/** Native (Tauri) open wiring: recents rows + dialog open (undefined in web). */
+type NativeOpen = {
+  recents: RecentProject[];
+  onOpenFile: () => void;
+  onOpenRecent: (path: string) => void;
+};
 
 /** Human label for a slot key ('autosave' → Autosave, 'slot-2' → Slot 2). */
 export const slotDisplayName = (slot: string): string =>
@@ -31,6 +39,8 @@ export function SlotMenu(props: {
   onOpenFile: (file: File) => void;
   /** Save-mode only: download the live project as a portable .omnijam file. */
   onSaveFile: () => void;
+  /** Native shell only: recent-file rows + real open dialog instead of the hidden input. */
+  nativeOpen?: NativeOpen;
 }): ReactElement {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const autosave = props.slots.find((s) => s.slot === 'autosave');
@@ -109,20 +119,52 @@ export function SlotMenu(props: {
           </div>
         ))
       )}
-      <input
-        ref={fileRef}
-        type="file"
-        accept=".omnijam"
-        hidden
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) props.onOpenFile(f);
-          e.target.value = '';
-        }}
-      />
-      <button className="oj-btn oj-menu-filebtn" onClick={() => fileRef.current?.click()}>
-        Open .omnijam file…
-      </button>
+      {props.nativeOpen && props.nativeOpen.recents.length > 0 && (
+        <>
+          <div className="oj-menu-title">Recent files</div>
+          {props.nativeOpen.recents.map((r) => (
+            <div key={r.path} className="oj-slot-row" data-recent={r.path}>
+              <div className="oj-slot-main">
+                <span className="oj-slot-name">{pathBasename(r.path)}</span>
+                <span className="oj-slot-meta">opened {timeText(r.ts)}</span>
+              </div>
+              <button
+                className="oj-btn oj-btn-sm"
+                onClick={() => props.nativeOpen?.onOpenRecent(r.path)}
+                title={`Open ${r.path}`}
+              >
+                Open
+              </button>
+            </div>
+          ))}
+        </>
+      )}
+      {props.nativeOpen ? (
+        <button
+          className="oj-btn oj-menu-filebtn"
+          onClick={() => props.nativeOpen?.onOpenFile()}
+          title="Pick a .omnijam project file — clips, audio, FX, loop, tempo included"
+        >
+          Open .omnijam file…
+        </button>
+      ) : (
+        <>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".omnijam"
+            hidden
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) props.onOpenFile(f);
+              e.target.value = '';
+            }}
+          />
+          <button className="oj-btn oj-menu-filebtn" onClick={() => fileRef.current?.click()}>
+            Open .omnijam file…
+          </button>
+        </>
+      )}
     </div>
   );
 }

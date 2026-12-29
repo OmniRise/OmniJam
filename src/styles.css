@@ -4158,6 +4158,9 @@ footer.track-extra,
 .oj-btn-sm { padding: 4px 10px; font-size: 12px; }
 .oj-menu-empty { font-size: 12px; color: #8a8a8a; padding: 6px 2px; }
 .oj-menu-filebtn { width: 100%; margin-top: 4px; }
+/* Native updater chip (Tauri builds only — never rendered in web). */
+.oj-update-chip { border-color: #14b8a6; color: #14b8a6; font-weight: 600; }
+.oj-update-chip:disabled { opacity: 0.7; }
 /* Banner-style status message (boot-time "Autosave found"). */
 .oj-status.oj-banner {
   color: #5eead4;

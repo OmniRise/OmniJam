@@ -85,7 +85,14 @@ impl Engine {
         self.graph.set_master_gain(gain);
     }
 
-    pub fn set_track_eq(&mut self, index: usize, low_db: f32, mid_db: f32, high_db: f32, enabled: bool) {
+    pub fn set_track_eq(
+        &mut self,
+        index: usize,
+        low_db: f32,
+        mid_db: f32,
+        high_db: f32,
+        enabled: bool,
+    ) {
         if let Some(p) = self.params.get_mut(index) {
             p.fx.eq_enabled = enabled;
             p.fx.eq_low_db = low_db;
@@ -94,7 +101,14 @@ impl Engine {
         }
     }
 
-    pub fn set_track_comp(&mut self, index: usize, threshold_db: f32, ratio: f32, makeup_db: f32, enabled: bool) {
+    pub fn set_track_comp(
+        &mut self,
+        index: usize,
+        threshold_db: f32,
+        ratio: f32,
+        makeup_db: f32,
+        enabled: bool,
+    ) {
         if let Some(p) = self.params.get_mut(index) {
             p.fx.comp_enabled = enabled;
             p.fx.comp_threshold_db = threshold_db;
@@ -103,7 +117,15 @@ impl Engine {
         }
     }
 
-    pub fn set_track_delay(&mut self, index: usize, time_s: f32, feedback: f32, wet: f32, dry: f32, enabled: bool) {
+    pub fn set_track_delay(
+        &mut self,
+        index: usize,
+        time_s: f32,
+        feedback: f32,
+        wet: f32,
+        dry: f32,
+        enabled: bool,
+    ) {
         if let Some(p) = self.params.get_mut(index) {
             p.fx.delay_enabled = enabled;
             p.fx.delay_time_s = time_s;
@@ -113,7 +135,14 @@ impl Engine {
         }
     }
 
-    pub fn set_track_reverb(&mut self, index: usize, rt60_s: f32, wet: f32, dry: f32, enabled: bool) {
+    pub fn set_track_reverb(
+        &mut self,
+        index: usize,
+        rt60_s: f32,
+        wet: f32,
+        dry: f32,
+        enabled: bool,
+    ) {
         if let Some(p) = self.params.get_mut(index) {
             p.fx.reverb_enabled = enabled;
             p.fx.reverb_rt60_s = rt60_s;
@@ -240,7 +269,8 @@ impl Engine {
     /// Render one block (interleaved stereo) with silent track inputs.
     pub fn render_block(&mut self, out: &mut [f32]) {
         let views = self.views();
-        self.graph.render_block(out, &TrackInputs { tracks: &views });
+        self.graph
+            .render_block(out, &TrackInputs { tracks: &views });
     }
 
     /// Render one block with a mono input fed to track 0 (both channels).
@@ -268,7 +298,8 @@ impl Engine {
                 fx: p.fx.clone(),
             })
             .collect();
-        self.graph.render_block(out, &TrackInputs { tracks: &views });
+        self.graph
+            .render_block(out, &TrackInputs { tracks: &views });
     }
 
     /// Render one transport block at the current clock position: slices each
@@ -285,7 +316,8 @@ impl Engine {
         // Per-track block inputs. A block may straddle the loop point, so each
         // track's slice is filled in up to two segments (tail before the loop
         // end, head after wrapping to the loop start).
-        let mut track_bufs: Vec<Vec<f32>> = (0..self.params.len()).map(|_| vec![0.0f32; n]).collect();
+        let mut track_bufs: Vec<Vec<f32>> =
+            (0..self.params.len()).map(|_| vec![0.0f32; n]).collect();
         if playing {
             let mut remaining = n as u64;
             let mut read = pos;
@@ -327,7 +359,8 @@ impl Engine {
                 fx: p.fx.clone(),
             })
             .collect();
-        self.graph.render_block(out, &TrackInputs { tracks: &views });
+        self.graph
+            .render_block(out, &TrackInputs { tracks: &views });
 
         if playing {
             let mut clicks = vec![0.0f32; n];

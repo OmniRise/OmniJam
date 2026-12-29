@@ -97,12 +97,16 @@ pub fn read_wav(data: &[u8]) -> Result<WavData, WavError> {
         for c in 0..channels {
             let o = f * frame_bytes + c * bps;
             let v = match (code, bits) {
-                (1, 16) => {
-                    i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32 / 32768.0
-                }
+                (1, 16) => i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32 / 32768.0,
                 (1, 24) => {
-                    let raw = (bytes[o] as i32) | ((bytes[o + 1] as i32) << 8) | ((bytes[o + 2] as i32) << 16);
-                    let signed = if raw & 0x0080_0000 != 0 { raw - 0x0100_0000 } else { raw };
+                    let raw = (bytes[o] as i32)
+                        | ((bytes[o + 1] as i32) << 8)
+                        | ((bytes[o + 2] as i32) << 16);
+                    let signed = if raw & 0x0080_0000 != 0 {
+                        raw - 0x0100_0000
+                    } else {
+                        raw
+                    };
                     signed as f32 / 8_388_608.0
                 }
                 (_, 32) => f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]),

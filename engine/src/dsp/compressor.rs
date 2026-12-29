@@ -32,7 +32,14 @@ impl Compressor {
         }
     }
 
-    pub fn set(&mut self, threshold_db: f32, ratio: f32, attack_s: f32, release_s: f32, makeup_db: f32) {
+    pub fn set(
+        &mut self,
+        threshold_db: f32,
+        ratio: f32,
+        attack_s: f32,
+        release_s: f32,
+        makeup_db: f32,
+    ) {
         self.threshold_db = threshold_db.clamp(-80.0, 0.0);
         self.ratio = ratio.clamp(1.0, 20.0);
         self.attack_s = attack_s.clamp(0.0005, 1.0);
@@ -60,7 +67,11 @@ impl Compressor {
         let makeup = 10f32.powf(self.makeup_db / 20.0);
         for x in buf.iter_mut() {
             let sq = *x * *x;
-            self.env_sq += if sq > self.env_sq { ea * (sq - self.env_sq) } else { er * (sq - self.env_sq) };
+            self.env_sq += if sq > self.env_sq {
+                ea * (sq - self.env_sq)
+            } else {
+                er * (sq - self.env_sq)
+            };
             let env_db = 10.0 * self.env_sq.max(1e-12).log10();
             let over_db = env_db - self.threshold_db;
             let target = if over_db <= 0.0 {
@@ -68,7 +79,11 @@ impl Compressor {
             } else {
                 10f32.powf(-over_db * (1.0 - 1.0 / self.ratio) / 20.0)
             };
-            self.gain += if target < self.gain { ga * (target - self.gain) } else { gr * (target - self.gain) };
+            self.gain += if target < self.gain {
+                ga * (target - self.gain)
+            } else {
+                gr * (target - self.gain)
+            };
             *x *= self.gain * makeup;
         }
     }

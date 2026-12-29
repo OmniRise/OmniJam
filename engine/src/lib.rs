@@ -32,3 +32,9 @@ pub mod io {
 // The wasm-bindgen API also compiles natively (the attribute degrades to a
 // plain impl), so the playback/export surface is testable without a browser.
 pub mod wasm_api;
+
+// Native desktop audio host (cpal): device enumeration, playback + capture
+// streams, buffer/latency math, offline render parity. Compiled only off-wasm
+// and only with the `native` feature (default on; wasm builds never see it).
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+pub mod native;

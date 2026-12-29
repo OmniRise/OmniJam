@@ -12,7 +12,9 @@ const TRACKS: usize = 2;
 
 fn sine(freq: f32, len: usize, amp: f32) -> Vec<f32> {
     (0..len)
-        .map(|i| (2.0 * core::f64::consts::PI * freq as f64 * (i as f64 / SR as f64)).sin() as f32 * amp)
+        .map(|i| {
+            (2.0 * core::f64::consts::PI * freq as f64 * (i as f64 / SR as f64)).sin() as f32 * amp
+        })
         .collect()
 }
 
@@ -43,10 +45,20 @@ fn clip_gain_scales_the_mixdown_linearly() {
     assert!(r1 > 0.1, "unity mixdown must be audible, rms {}", r1);
     let lo = 2.0 * r1 * 0.97;
     let hi = 2.0 * r1 * 1.03;
-    assert!((r2 > lo) && (r2 < hi), "gain 2 must double the rms: {} vs {}*2", r2, r1);
+    assert!(
+        (r2 > lo) && (r2 < hi),
+        "gain 2 must double the rms: {} vs {}*2",
+        r2,
+        r1
+    );
     let lo = 0.5 * r1 * 0.97;
     let hi = 0.5 * r1 * 1.03;
-    assert!((r_half > lo) && (r_half < hi), "gain 0.5 must halve the rms: {} vs {}*0.5", r_half, r1);
+    assert!(
+        (r_half > lo) && (r_half < hi),
+        "gain 0.5 must halve the rms: {} vs {}*0.5",
+        r_half,
+        r1
+    );
 }
 
 /// Track gain and clip gain multiply: clip 0.5 × track 0.8 = 0.4 × unity.
@@ -118,7 +130,10 @@ fn overlapping_clips_sum_with_their_own_gains() {
         e.set_project_len(timeline.len() as u64);
         e
     };
-    let (m_flat, m_clips) = (build_flat().mixdown_timeline(), build_clips().mixdown_timeline());
+    let (m_flat, m_clips) = (
+        build_flat().mixdown_timeline(),
+        build_clips().mixdown_timeline(),
+    );
     assert_eq!(m_flat.len(), m_clips.len());
     for (i, (x, y)) in m_flat.iter().zip(m_clips.iter()).enumerate() {
         assert!((x - y).abs() < 1e-4, "sample {} differs: {} vs {}", i, x, y);
@@ -143,7 +158,12 @@ fn clear_track_pcm_resets_accumulation() {
     };
     let once = rms(&build(false).mixdown_timeline());
     let twice = rms(&build(true).mixdown_timeline());
-    assert!(twice < once * 1.03, "clear+re-add must not double: {} vs {}", twice, once);
+    assert!(
+        twice < once * 1.03,
+        "clear+re-add must not double: {} vs {}",
+        twice,
+        once
+    );
 }
 
 /// Out-of-range gains clamp to the model domain (0..=2) instead of blowing
@@ -161,8 +181,17 @@ fn clip_gain_clamps_to_the_model_domain() {
     let at_max = rms(&mixdown_with(2.0));
     let over = rms(&mixdown_with(50.0));
     let under = rms(&mixdown_with(-3.0));
-    assert!(over < at_max * 1.03, "gain > 2 must clamp to 2: {} vs {}", over, at_max);
-    assert!(under < 1e-4, "negative gain must clamp to 0 (silent), got {}", under);
+    assert!(
+        over < at_max * 1.03,
+        "gain > 2 must clamp to 2: {} vs {}",
+        over,
+        at_max
+    );
+    assert!(
+        under < 1e-4,
+        "negative gain must clamp to 0 (silent), got {}",
+        under
+    );
 }
 
 /// Realtime parity: the same clip-gain state is audible through

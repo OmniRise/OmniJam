@@ -7,8 +7,27 @@ description = "OmniJam DSP engine: deterministic block-based mix graph, WAV io, 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Native desktop audio host (cpal). Default on desktop builds; the module is
+# cfg'd out for wasm32 and cpal is a target-gated dependency, so wasm-pack
+# builds never fetch or compile it.
+default = ["native"]
+native = []
+# Opt-in: opens REAL device streams (measurement, manual checks). CI runners
+# have no audio hardware — nothing behind this feature may run there.
+live-audio = ["native"]
+
 [dependencies]
 wasm-bindgen = "0.2"
+
+# Native audio host API. cpal 0.15 has NO feature flags: the platform backends
+# (ALSA on Linux, WASAPI on Windows, CoreAudio on macOS) are unconditional
+# target-scoped dependencies inside the crate itself; the optional extras
+# (asio, jack) stay off. `default-features = false` is therefore the lean,
+# per-platform-correct choice — and the whole section is cfg'd out on wasm32,
+# so wasm-pack builds never fetch or compile cpal.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cpal = { version = "0.15.3", default-features = false }
 
 [profile.release]
 opt-level = 3
