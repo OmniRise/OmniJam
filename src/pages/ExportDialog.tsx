@@ -16,6 +16,7 @@ import {
   type ExportSource,
 } from '../io/export.js';
 import { projectLength, type Project } from '../state/project.js';
+import { Segmented } from '../ui/Segmented.js';
 
 const LS_KEY = 'omnijam-export-settings';
 
@@ -39,38 +40,6 @@ const loadSaved = (): ExportOptions => {
 
 const fmtBytes = (n: number): string =>
   n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
-
-interface SegOption<T> {
-  value: T;
-  label: string;
-  hint?: string;
-  disabled?: boolean;
-}
-
-function Seg<T extends string>(props: {
-  value: T;
-  onChange: (v: T) => void;
-  options: SegOption<T>[];
-}): ReactElement {
-  return (
-    <div className="oj-seg" role="radiogroup">
-      {props.options.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          role="radio"
-          aria-checked={props.value === o.value}
-          className={`oj-seg-btn${props.value === o.value ? ' is-on' : ''}`}
-          disabled={o.disabled}
-          title={o.hint}
-          onClick={() => props.onChange(o.value)}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
-}
 
 export function ExportDialog(props: {
   open: boolean;
@@ -156,7 +125,8 @@ export function ExportDialog(props: {
         </div>
 
         <div className="oj-sec">Source</div>
-        <Seg<ExportSource>
+        <Segmented<ExportSource>
+          ariaLabel="Export source"
           value={opts.source}
           onChange={(v) => set({ source: v })}
           options={[
@@ -166,7 +136,8 @@ export function ExportDialog(props: {
         />
 
         <div className="oj-sec">Time range</div>
-        <Seg<ExportRange>
+        <Segmented<ExportRange>
+          ariaLabel="Export time range"
           value={opts.range === 'loop' && !loopUsable ? 'all' : opts.range}
           onChange={(v) => set({ range: v })}
           options={[
@@ -181,7 +152,8 @@ export function ExportDialog(props: {
         />
 
         <div className="oj-sec">Format</div>
-        <Seg<DialogFormat>
+        <Segmented<DialogFormat>
+          ariaLabel="Export format"
           value={opts.format}
           onChange={(v) => set({ format: v })}
           options={[
@@ -196,7 +168,8 @@ export function ExportDialog(props: {
         />
 
         <div className="oj-sec">Channels</div>
-        <Seg<ExportChannels>
+        <Segmented<ExportChannels>
+          ariaLabel="Export channels"
           value={opts.channels}
           onChange={(v) => set({ channels: v })}
           options={[

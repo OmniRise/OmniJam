@@ -112,6 +112,15 @@ export interface Track {
   armed: boolean;
   fx: FxParams;
   clips: Clip[];
+  /**
+   * Comping pool: every take recorded on this track, oldest first. A take IS
+   * a full recorded clip (own PCM, own window fields). The ACTIVE take is the
+   * pool member whose clip currently sits in `clips` — derived by id, never
+   * stored, so it cannot go stale (see activeTakeOf). Invariant: at most ONE
+   * pooled clip is in `clips` at any time; inactive takes live ONLY here and
+   * never feed playback/export (engineClipsOf reads `clips` alone).
+   */
+  takes: Clip[];
 }
 
 export interface LoopRegion {
@@ -122,7 +131,8 @@ export interface LoopRegion {
 
 export interface Project {
   tempo: number;
-  snap: boolean;
+  /** Where edits land: free placement, or the tempo grid (beats / bars, 4/4). */
+  snap: SnapMode;
   click: boolean;
   countIn: boolean;
   loop: LoopRegion;
@@ -132,9 +142,20 @@ export interface Project {
 
 let clipSeq = 0;
 let trackSeq = 0;
+/** Global take counter — take NAMES stay unique across takes, tracks,
+ * deletes and lane re-promotes (pool POSITION labels T1/T2 in the lane are
+ * derived at render time and may shift on delete; names never do). */
+let takeSeq = 0;
 
 export const newClipId = (): string => `clip-${++clipSeq}`;
 export const newTrackId = (): string => `track-${++trackSeq}`;
+export const nextTakeName = (): string => `Take ${++takeSeq}`;
+/** Test-only: reset the module counters. */
+export const __resetSequencesForTests = (): void => {
+  clipSeq = 0;
+  trackSeq = 0;
+  takeSeq = 0;
+};
 
 export const makeTrack = (name: string): Track => ({
   id: newTrackId(),
@@ -146,11 +167,12 @@ export const makeTrack = (name: string): Track => ({
   armed: false,
   fx: defaultFxParams(),
   clips: [],
+  takes: [],
 });
 
 export const makeInitialProject = (): Project => ({
   tempo: 120,
-  snap: true,
+  snap: 'beat',
   click: false,
   countIn: true,
   loop: { enabled: false, start: 0, end: 0 },
@@ -165,11 +187,27 @@ export const samplesPerBeat = (tempo: number): number =>
 /** Samples per bar at the given tempo (4/4). */
 export const samplesPerBar = (tempo: number): number => samplesPerBeat(tempo) * BEATS_PER_BAR;
 
-/** Snap a sample position to the beat grid (nearest boundary). */
-export const snapToGrid = (pos: number, tempo: number, enabled: boolean): number => {
-  if (!enabled) return Math.max(0, Math.round(pos));
-  const beat = samplesPerBeat(tempo);
-  return Math.max(0, Math.round(Math.max(0, pos) / beat) * beat);
+/** Where edits land: free placement, or the tempo grid (beats / bars, 4/4). */
+export type SnapMode = 'off' | 'beat' | 'bar';
+
+/** Migrate a persisted snap value to a SnapMode. Old files/slots store a
+ * boolean (true = snap to beats); anything unrecognized reads as the
+ * 'beat' default. ONE migration point for both .omnijam files and storage. */
+export const snapModeFrom = (v: unknown): SnapMode =>
+  v === 'off' || v === 'beat' || v === 'bar' ? v : v === false ? 'off' : 'beat';
+
+/**
+ * Snap a sample position to the project's grid: 'beat' = nearest beat
+ * boundary, 'bar' = nearest bar boundary (4/4), 'off' = free placement
+ * (rounded to whole samples, clamped at 0). THE one px→grid helper —
+ * drop placement, clip drag, trim edges and the split point all go
+ * through it; playhead seek deliberately does not.
+ */
+export const snapToGrid = (pos: number, tempo: number, mode: SnapMode): number => {
+  const p = Math.max(0, Math.round(pos));
+  if (mode === 'off') return p;
+  const grid = mode === 'bar' ? samplesPerBar(tempo) : samplesPerBeat(tempo);
+  return Math.max(0, Math.round(p / grid) * grid);
 };
 
 /** End sample of a track's content (0 for an empty track). */
@@ -195,6 +233,159 @@ export const sameClipList = (a: Clip[], b: Clip[]): boolean => {
     if (a[i] !== b[i]) return false;
   }
   return true;
+};
+
+/**
+ * ============================================================================
+ * TAKES / COMPING (v0.2)
+ * ============================================================================
+ * A take is a full recorded clip with its own PCM. Every take recorded on a
+ * track joins that track's `takes` pool; the ACTIVE take is the pool member
+ * whose clip currently sits in `clips` — derived by id, never stored, so the
+ * state cannot lie. Rules that keep the invariant ("at most one pooled clip
+ * in clips") true by construction:
+ *
+ *  - landRecording: the new take joins the pool. When the recording overlaps
+ *    at least one pooled take's window, the previous active take's clip
+ *    leaves `clips` and the new take's clip enters (stacking). The very
+ *    first take also lands its clip (nothing to demote). A recording that
+ *    overlaps NO pooled take is plain arrangement material: it enters
+ *    `clips` but NOT the pool.
+ *  - promoteTake: swaps which pooled clip sits in `clips` (one undo step).
+ *  - deleteTake: removes a take from the pool (and its clip, if it was the
+ *    active one) — PCM dropped, undoable.
+ *  - Timeline edits of the ACTIVE take's clip (trim/fade/gain/move) keep the
+ *    pool entry in sync via reconcileTakes, so a re-promote restores exactly
+ *    what was on the timeline. Splitting a pooled take EVICTS it from the
+ *    pool (evictTakeByClipId, called by the split path): the halves become
+ *    arrangement clips, so promoting the take again can never resurrect a
+ *    pre-split version over its own halves.
+ *  - Timeline-deleting the active take's clip KEEPS the pool entry (the lane
+ *    is the archive; promote brings it back).
+ *
+ * AUDIO TRUTH: inactive takes never enter `clips`, and engineClipsOf reads
+ * `clips` alone — so only the active take feeds realtime playback AND every
+ * export format. The Rust engine never sees the word "take".
+ */
+
+/** The active take: the pool member whose clip is currently in `clips`
+ * (at most one by construction), or null when no take is live. */
+export const activeTakeOf = (t: Track): Clip | null => {
+  if (t.takes.length === 0) return null;
+  const ids = new Set(t.clips.map((c) => c.id));
+  return t.takes.find((k) => ids.has(k.id)) ?? null;
+};
+
+/** True when the clip's trim window overlaps the timeline span [start, end).
+ * Pure predicate for the stacking trigger; touches at a boundary do not
+ * count (strict inequalities on both sides). */
+export const clipOverlapsSpan = (c: Clip, start: number, end: number): boolean =>
+  start < clipEnd(c) && c.start < end;
+
+/**
+ * Land a freshly recorded take on a track (pure; the single recording-lane
+ * rule). `clip` is the complete recorded clip (latency/trim already
+ * applied by the caller). Returns the new track — pool and clips updated:
+ *
+ *  - overlapping a pooled take  -> stacking: take joins the pool, previous
+ *    active leaves clips, the new take's clip enters clips (last take wins;
+ *    the lane picker decides from here).
+ *  - pool empty                 -> first take: joins pool AND clips.
+ *  - otherwise (no overlap)     -> plain clip in clips only (arrangement).
+ */
+export const landRecording = (t: Track, clip: Clip): Track => {
+  const stacks = t.takes.some((k) => clipOverlapsSpan(k, clip.start, clip.start + clipLength(clip)));
+  if (stacks) {
+    const active = activeTakeOf(t);
+    return {
+      ...t,
+      takes: [...t.takes, clip],
+      clips: [...t.clips.filter((c) => c.id !== active?.id), clip],
+    };
+  }
+  if (t.takes.length === 0) {
+    return { ...t, takes: [clip], clips: [...t.clips, clip] };
+  }
+  return { ...t, clips: [...t.clips, clip] };
+};
+
+/**
+ * Make `takeId` the active take: its clip replaces the currently active
+ * pooled clip in `clips` (inactive takes are never in `clips`, so at most
+ * one swap). Returns null when `takeId` is not in the pool or is already
+ * the active take (no-op guard for double clicks).
+ */
+export const promoteTake = (t: Track, takeId: string): Track | null => {
+  const take = t.takes.find((k) => k.id === takeId);
+  if (!take) return null;
+  const active = activeTakeOf(t);
+  if (active?.id === takeId) return null;
+  return {
+    ...t,
+    clips: [...t.clips.filter((c) => c.id !== active?.id), take],
+  };
+};
+
+/**
+ * Delete a take from the pool: PCM reference dropped (undo restores it from
+ * the history snapshot). If it was the active take, its clip leaves `clips`
+ * too. Returns null when `takeId` is not in the pool.
+ */
+export const deleteTake = (t: Track, takeId: string): Track | null => {
+  if (!t.takes.some((k) => k.id === takeId)) return null;
+  return {
+    ...t,
+    takes: t.takes.filter((k) => k.id !== takeId),
+    clips: t.clips.filter((c) => c.id !== takeId),
+  };
+};
+
+/**
+ * Remove the pool entry whose clip id is `clipId` (used by the SPLIT path:
+ * splitting a take's clip graduates it to arrangement material). Returns
+ * the SAME track reference when nothing matched — cheap for the common case.
+ */
+export const evictTakeByClipId = (t: Track, clipId: string): Track => {
+  if (!t.takes.some((k) => k.id === clipId)) return t;
+  return { ...t, takes: t.takes.filter((k) => k.id !== clipId) };
+};
+
+/**
+ * Keep every pool entry pointing at the SAME object as the timeline clip of
+ * that id (per track), so edits made to the active take on the timeline are
+ * what a re-promote restores. Runs on EVERY mutateProject — must be a no-op
+ * returning identical references when nothing changed (the common case), so
+ * the engine push memo and React identity stay quiet. Pure + idempotent:
+ * StrictMode may double-invoke the updater, the result is the same.
+ *
+ * A pool entry whose clip moved to a DIFFERENT track deliberately stays as
+ * it was on this track: the pool archives what was recorded here.
+ */
+export const reconcileTakes = (p: Project): Project => {
+  let changed = false;
+  const tracks = p.tracks.map((t) => {
+    if (t.takes.length === 0) return t;
+    const byId = new Map(t.clips.map((c) => [c.id, c]));
+    let trackChanged = false;
+    const takes = t.takes.map((k) => {
+      const live = byId.get(k.id);
+      if (live === undefined || live === k) return k;
+      trackChanged = true;
+      return live;
+    });
+    if (!trackChanged) return t;
+    changed = true;
+    return { ...t, takes };
+  });
+  return changed ? { ...p, tracks } : p;
+};
+
+/** Position label of a pooled take in its track's lane (T1, T2, …).
+ * An id outside the pool reads "T?" — the lane only renders pooled ids,
+ * so this is a visible canary, never a plausible wrong number. */
+export const takeLaneLabel = (t: Track, takeId: string): string => {
+  const idx = t.takes.findIndex((k) => k.id === takeId);
+  return idx >= 0 ? `T${idx + 1}` : 'T?';
 };
 
 /**

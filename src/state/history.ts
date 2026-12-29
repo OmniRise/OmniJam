@@ -22,8 +22,18 @@
  *  - Record   src/pages/Studio.tsx stopRec → `pcm.slice(cut)` on the recorder
  *             mono mixdown, which is itself a fresh `new Float32Array(total)`
  *             assembled in src/audio/playback.ts stopRecording (:361).
- *  - Split    src/state/project.ts splitClipAt (:158,164): both halves are
- *             `clip.pcm.slice(...)` — new arrays, source untouched.
+ *             The landed clip is shared between `clips` and the track's
+ *             takes pool (state/project.ts landRecording) — both hold the
+ *             SAME fresh array by reference; nothing mutates it in place.
+ *  - Split    src/state/project.ts splitClipAt: both halves are `{...clip}`
+ *             spreads that KEEP the SAME pcm array by reference (trim
+ *             windows carve the halves) — source untouched, nothing copied,
+ *             nothing written in place.
+ *  - Takes    src/state/project.ts deleteTake drops the pool entry's
+ *             REFERENCE (undo restores it from the snapshot); promoteTake /
+ *             reconcileTakes only re-point references. landRecording shares
+ *             the fresh recorded array between `clips` and the pool. No
+ *             takes path writes pcm in place.
  *  - Grep for in-place writes against clip pcm (`pcm[i] =`, `.fill(`,
  *    `copyWithin`, `.set(`) across src/**: ZERO hits.
  *  - Read-only consumers (safe): timeline drawing via computePeaks,
@@ -65,9 +75,9 @@ let future: Project[] = [];
 
 /**
  * Clone a project for the history stacks: deep-copies the plain-data tree
- * (tracks, fx params, clips, loop region) but SHARES every clip's `pcm`
- * Float32Array by reference. A raw `structuredClone(project)` would copy the
- * audio buffers too — do not replace this with one.
+ * (tracks, fx params, clips, takes pool, loop region) but SHARES every
+ * clip's `pcm` Float32Array by reference. A raw `structuredClone(project)`
+ * would copy the audio buffers too — do not replace this with one.
  * Safe per the PCM SAFETY AUDIT above.
  */
 const cloneProject = (p: Project): Project => ({
@@ -77,6 +87,7 @@ const cloneProject = (p: Project): Project => ({
     ...t,
     fx: { ...t.fx },
     clips: t.clips.map((c: Clip) => ({ ...c, pcm: c.pcm })),
+    takes: t.takes.map((c: Clip) => ({ ...c, pcm: c.pcm })),
   })),
 });
 

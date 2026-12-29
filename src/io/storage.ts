@@ -10,7 +10,7 @@
  */
 
 import type { FxParams } from '../engine-bridge/types.js';
-import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, type LoopRegion, type Project } from '../state/project.js';
+import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, type Clip, type LoopRegion, type Project, type SnapMode } from '../state/project.js';
 
 export const DB_NAME = 'omnijam';
 export const STORE_NAME = 'projects';
@@ -40,7 +40,8 @@ export interface SerializedClip {
   fadeOutMs?: number;
 }
 
-/** Serialized track: mix parameters + FX + clips. */
+/** Serialized track: mix parameters + FX + clips + takes pool.
+ * `takes` is optional so records written before comping still load. */
 export interface SerializedTrack {
   id: string;
   name: string;
@@ -51,13 +52,15 @@ export interface SerializedTrack {
   armed: boolean;
   fx: FxParams;
   clips: SerializedClip[];
+  takes?: SerializedClip[];
 }
 
 /** The persisted project record (before the internal `slot` key is added). */
 export interface SerializedProject {
   name: string;
   tempo: number;
-  snap: boolean;
+  /** New slots write a SnapMode; old slots carry a boolean — accepted on read. */
+  snap: SnapMode | boolean;
   click: boolean;
   countIn: boolean;
   loop: LoopRegion;
@@ -143,6 +146,17 @@ export async function initStorage(): Promise<boolean> {
 /** Serialize an app project into the persisted shape (pure, testable). */
 export function serializeProject(p: Project, name = 'Untitled'): SerializedProject {
   const now = Date.now();
+  const serializeClip = (c: Clip): SerializedClip => ({
+    id: c.id,
+    name: c.name,
+    start: c.start,
+    pcm: c.pcm,
+    gain: c.gain,
+    trimStart: c.trimStart,
+    trimEnd: c.trimEnd,
+    fadeInMs: c.fadeInMs,
+    fadeOutMs: c.fadeOutMs,
+  });
   return {
     name,
     tempo: p.tempo,
@@ -160,17 +174,8 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
       solo: t.solo,
       armed: t.armed,
       fx: { ...t.fx },
-      clips: t.clips.map((c) => ({
-        id: c.id,
-        name: c.name,
-        start: c.start,
-        pcm: c.pcm,
-        gain: c.gain,
-        trimStart: c.trimStart,
-        trimEnd: c.trimEnd,
-        fadeInMs: c.fadeInMs,
-        fadeOutMs: c.fadeOutMs,
-      })),
+      clips: t.clips.map(serializeClip),
+      takes: t.takes.map(serializeClip),
     })),
     createdAt: now,
     updatedAt: now,
@@ -221,7 +226,13 @@ export async function listSlots(): Promise<SlotInfo[]> {
           name: (r.name as string) ?? 'Untitled',
           updatedAt: (r.updatedAt as number) ?? 0,
           clipCount: Array.isArray(r.tracks)
-            ? (r.tracks as SerializedTrack[]).reduce((n, t) => n + (Array.isArray(t.clips) ? t.clips.length : 0), 0)
+            ? (r.tracks as SerializedTrack[]).reduce(
+                (n, t) =>
+                  n +
+                  (Array.isArray(t.clips) ? t.clips.length : 0) +
+                  (Array.isArray(t.takes) ? t.takes.length : 0),
+                0,
+              )
             : 0,
         }))
         .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -254,7 +265,8 @@ export async function restoreProject(slot: string): Promise<Project | null> {
   if (!rec || !Array.isArray(rec.tracks)) return null;
   return {
     tempo: clampNum(rec.tempo, 120, 20, 300),
-    snap: typeof rec.snap === 'boolean' ? rec.snap : true,
+    // Boolean (legacy slots) → mode migration: true→'beat', false→'off'.
+    snap: snapModeFrom(rec.snap),
     click: typeof rec.click === 'boolean' ? rec.click : false,
     countIn: typeof rec.countIn === 'boolean' ? rec.countIn : true,
     loop: {
@@ -265,27 +277,33 @@ export async function restoreProject(slot: string): Promise<Project | null> {
     masterGain: clampNum(rec.masterGain, 1, 0, 4),
     tracks: rec.tracks
       .filter((t) => t && typeof t === 'object' && Array.isArray(t.clips))
-      .map((t) => ({
-        id: typeof t.id === 'string' ? t.id : `track-restored-${Math.random().toString(36).slice(2, 8)}`,
-        name: typeof t.name === 'string' ? t.name : 'Track',
-        gain: clampNum(t.gain, 1, 0, 4),
-        pan: clampNum(t.pan, 0, -1, 1),
-        mute: t.mute === true,
-        solo: t.solo === true,
-        armed: t.armed === true,
-        fx: { ...t.fx },
-        clips: t.clips
-          .filter((c) => c && typeof c === 'object' && c.pcm instanceof Float32Array)
-          .map((c) => ({
-            id: typeof c.id === 'string' ? c.id : `clip-restored-${Math.random().toString(36).slice(2, 8)}`,
-            name: typeof c.name === 'string' ? c.name : 'Clip',
-            start: clampNum(c.start, 0, 0, Number.MAX_SAFE_INTEGER),
-            pcm: c.pcm,
-            gain: clampNum(c.gain, 1, CLIP_GAIN_MIN, CLIP_GAIN_MAX),
-            // Trim clamps into the stored PCM (min window); fades clamp to 0–5000 ms.
-            ...sanitizeClipTiming(c, c.pcm.length),
-          })),
-      })),
+      .map((t) => {
+        const restoreClip = (c: SerializedClip): Clip => ({
+          id: typeof c.id === 'string' ? c.id : `clip-restored-${Math.random().toString(36).slice(2, 8)}`,
+          name: typeof c.name === 'string' ? c.name : 'Clip',
+          start: clampNum(c.start, 0, 0, Number.MAX_SAFE_INTEGER),
+          pcm: c.pcm,
+          gain: clampNum(c.gain, 1, CLIP_GAIN_MIN, CLIP_GAIN_MAX),
+          // Trim clamps into the stored PCM (min window); fades clamp to 0–5000 ms.
+          ...sanitizeClipTiming(c, c.pcm.length),
+        });
+        return {
+          id: typeof t.id === 'string' ? t.id : `track-restored-${Math.random().toString(36).slice(2, 8)}`,
+          name: typeof t.name === 'string' ? t.name : 'Track',
+          gain: clampNum(t.gain, 1, 0, 4),
+          pan: clampNum(t.pan, 0, -1, 1),
+          mute: t.mute === true,
+          solo: t.solo === true,
+          armed: t.armed === true,
+          fx: { ...t.fx },
+          clips: t.clips.filter((c) => c && typeof c === 'object' && c.pcm instanceof Float32Array).map(restoreClip),
+          // Takes pool: additive — legacy records have none. Entries missing
+          // their PCM are dropped (a take without audio cannot play or export).
+          takes: (Array.isArray(t.takes) ? t.takes : [])
+            .filter((c) => c && typeof c === 'object' && c.pcm instanceof Float32Array)
+            .map(restoreClip),
+        };
+      }),
   };
 }
 

@@ -357,6 +357,12 @@ export class EngineHost {
   private monitorSource: MediaStreamAudioSourceNode | null = null;
   private monitorGain: GainNode | null = null;
   private monitorOn = false;
+  /**
+   * Input level meter tap: an AnalyserNode fed from the mic source, alive
+   * only while a take is open. The meter UI polls RMS from it; a flat bar
+   * here means the device produces no samples — the mic path is dead.
+   */
+  private meterAnalyser: AnalyserNode | null = null;
   /** Output latency compensation applied to the take currently being placed. */
   private recOffsetSamples = 0;
 
@@ -420,13 +426,31 @@ export class EngineHost {
     return this.recOffsetSamples;
   }
 
-  /** Open the mic and arm the recorder worklet. Start transport right after. */
-  async startRecording(): Promise<void> {
+  /**
+   * The live input meter tap, or null when no take is open. The meter UI
+   * reads RMS here each animation frame; null means "meter not mounted".
+   */
+  get inputAnalyser(): AnalyserNode | null {
+    return this.meterAnalyser;
+  }
+
+  /** Open the mic (picked input) and arm the recorder worklet. Start transport right after. */
+  async startRecording(inputId = ''): Promise<{ fellBack: boolean }> {
     const audio = this.audio;
     if (!audio) throw new Error('no audio device — recording needs a working audio stack');
-    await startMicInput(audio);
+    const { fellBack } = await startMicInput(audio, inputId);
     this.recOffsetSamples = this.resolveLatencyOffset(audio);
     this.connectMonitor(audio);
+    // Meter tap: one analyser on the existing mic source, no extra stream.
+    // Torn down in stopRecording so nothing runs between takes.
+    try {
+      const analyser = audio.context.createAnalyser();
+      analyser.fftSize = 1024;
+      audio.micSource?.connect(analyser);
+      this.meterAnalyser = analyser;
+    } catch {
+      this.meterAnalyser = null; // meter is a diagnostic — never block the take
+    }
     this.recChunks = [];
     this.recHandler = (event: MessageEvent): void => {
       const msg = event.data as { type?: string; left?: Float32Array; right?: Float32Array };
@@ -440,6 +464,7 @@ export class EngineHost {
     // this the capture runs but the main thread receives zero chunks.
     audio.recorder.port.start();
     audio.recorder.port.postMessage({ type: 'arm' });
+    return { fellBack };
   }
 
   /** Disarm the recorder and return the captured take as mono PCM. */
@@ -449,6 +474,16 @@ export class EngineHost {
     audio.recorder.port.postMessage({ type: 'disarm' });
     // Recording is over: the monitor must not stay wired to the speakers.
     this.disconnectMonitor();
+    // Meter tap goes with the take — no analyser work while idle.
+    if (this.meterAnalyser) {
+      try {
+        audio.micSource?.disconnect(this.meterAnalyser);
+        this.meterAnalyser.disconnect();
+      } catch {
+        // Node or context already gone — nothing to tear down.
+      }
+      this.meterAnalyser = null;
+    }
     // Give the worklet a beat to flush its tail chunk before detaching.
     await new Promise((resolve) => setTimeout(resolve, 60));
     if (this.recHandler) {
@@ -479,6 +514,8 @@ export class EngineHost {
     mic: boolean;
     monitorConnected: boolean;
     offsetSamples: number;
+    meter: boolean;
+    inputDeviceId: string;
   } {
     return {
       chunks: this.recChunks.length,
@@ -486,6 +523,8 @@ export class EngineHost {
       mic: !!this.audio?.micStream,
       monitorConnected: this.monitorGain !== null,
       offsetSamples: this.recOffsetSamples,
+      meter: this.meterAnalyser !== null,
+      inputDeviceId: this.audio?.micDeviceId ?? '',
     };
   }
 

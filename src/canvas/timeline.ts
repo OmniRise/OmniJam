@@ -1,7 +1,7 @@
 /**
  * Timeline renderer: a single <canvas> drawing the grid, loop region, clips
  * with waveform envelopes and the playhead. Owns pointer interactions
- * (click = seek, drag clip = move with optional snap, drag edges = trim,
+ * (click = seek — always free, drag clip = move with grid snap, drag edges = trim,
  * drag top-corner handles = fades) and hit-testing.
  * Pure rendering + interaction — no React state inside.
  *
@@ -11,8 +11,10 @@
  * Fades: translucent teal triangles over the waveform plus small square
  * handles on the top edge at each fade boundary (selected clip); dragging a
  * handle horizontally sets the fade length in ms (0–5000, clamped to the
- * window). Trim edges snap to the beat grid like clip moves; fades stay in
- * ms (no snap — fades are a length, not a position).
+ * window). Trim edges snap to the selected grid (off/beat/bar) like clip
+ * moves and drops; fades stay in ms (no snap — fades are a length, not a
+ * position). The playhead is NOT part of snap: click-to-seek is always a
+ * direct X placement (the founder relies on precise seeks).
  */
 
 import {
@@ -29,6 +31,7 @@ import {
   samplesToMs,
   snapToGrid,
   type Clip,
+  type SnapMode,
   type Track,
 } from '../state/project.js';
 
@@ -83,7 +86,7 @@ export class TimelineView {
   private cb: TimelineCallbacks;
   private tracks: Track[] = [];
   private tempo = 120;
-  private snap = true;
+  private snap: SnapMode = 'beat';
   private loop: { enabled: boolean; start: number; end: number } = { enabled: false, start: 0, end: 0 };
   private position = 0;
   private playing = false;
@@ -138,7 +141,7 @@ export class TimelineView {
   update(
     tracks: Track[],
     tempo: number,
-    snap: boolean,
+    snap: SnapMode,
     loop: { enabled: boolean; start: number; end: number },
   ): void {
     this.tracks = tracks;
@@ -578,7 +581,9 @@ export class TimelineView {
     } else {
       this.selectedClipId = null;
       this.cb.onSelect(null);
-      this.cb.onSeek(snapToGrid(this.xToSample(x), this.tempo, this.snap));
+      // Seek is ALWAYS free — direct X placement, never snapped to the
+      // grid (snap modes apply to edits: drops, drags, trims, splits).
+      this.cb.onSeek(Math.max(0, Math.round(this.xToSample(x))));
     }
   };
 

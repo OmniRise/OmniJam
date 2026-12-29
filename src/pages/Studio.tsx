@@ -1,24 +1,35 @@
 import { useEffect, useRef, useState } from 'react';
-import type { JSX } from 'react';
+import type { JSX, RefObject } from 'react';
 import {
+  activeTakeOf,
   clampFadeMs,
+  clipLength,
+  clipOverlapsSpan,
   clampTrim,
+  deleteTake,
   engineClipsOf,
+  evictTakeByClipId,
   formatPosition,
+  landRecording,
   makeTrack,
   makeInitialProject,
   MAX_TRACKS,
+  nextTakeName,
   projectLength,
+  promoteTake,
+  reconcileTakes,
   SAMPLE_RATE,
   samplesPerBar,
   sameClipList,
   snapToGrid,
   splitClipAt,
+  takeLaneLabel,
   type Clip,
   type Project,
   type Track,
 } from '../state/project.js';
 import { TimelineView, TRACK_HEIGHT } from '../canvas/timeline.js';
+import { Segmented } from '../ui/Segmented.js';
 import { EngineHost } from '../audio/playback.js';
 import {
   applySink,
@@ -31,6 +42,15 @@ import {
   saveSinkId,
   type OutputDevice,
 } from '../audio/sink.js';
+import {
+  isMicDeniedError,
+  listAudioInputs,
+  loadStoredInputId,
+  resolveStoredInputId,
+  saveInputId,
+  subscribeMicPermission,
+  type InputDevice,
+} from '../audio/input.js';
 import { downmix, isAudioFile } from '../io/import.js';
 import { ExportDialog } from './ExportDialog.js';
 import {
@@ -62,6 +82,66 @@ import type { FxParams } from '../engine-bridge/types.js';
 /** The Autosaved note yields the status line to action feedback for this long. */
 const AUTOSAVE_STATUS_YIELD_MS = 4500;
 
+/** ----- input picker (In) ----- Denied-mic guidance: tooltip AND status line. */
+const MIC_DENIED_MSG = 'Microphone blocked — allow mic for this site in the address-bar lock icon settings';
+
+/**
+ * Live input level meter: 4 teal segments driven by RMS from the host's
+ * mic-source analyser. The component mounts only while a take is open and
+ * unmounts on disarm — idle cost is zero (no rAF, no analyser work). A flat
+ * bar while the take rolls IS the diagnostic: the device produces no
+ * samples, so the mic path is dead. Levels write straight to the DOM
+ * (data-level + aria-valuenow + segment classes) — no per-frame React
+ * render.
+ */
+function InputMeter({ hostRef }: { hostRef: RefObject<EngineHost | null> }): JSX.Element {
+  const meterRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    let raf = 0;
+    let buf: Float32Array<ArrayBuffer> | null = null;
+    const tick = (): void => {
+      const el = meterRef.current;
+      const analyser = hostRef.current?.inputAnalyser ?? null;
+      if (el && analyser) {
+        if (buf === null || buf.length !== analyser.fftSize) {
+          buf = new Float32Array(analyser.fftSize);
+        }
+        analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+        const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9);
+        // 4 segments at -60 / -36 / -24 / -12 dB RMS — speech sits in 2-3,
+        // a hot take hits 4, silence (or a dead path) stays at 0.
+        const level = db > -12 ? 4 : db > -24 ? 3 : db > -36 ? 2 : db > -60 ? 1 : 0;
+        el.dataset.level = String(level);
+        el.setAttribute('aria-valuenow', String(level));
+        const segs = el.children;
+        for (let i = 0; i < segs.length; i++) segs[i].classList.toggle('on', i < level);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [hostRef]);
+  return (
+    <div
+      ref={meterRef}
+      className="oj-meter"
+      role="meter"
+      aria-label="input level"
+      aria-valuemin={0}
+      aria-valuemax={4}
+      aria-valuenow={0}
+      data-level="0"
+    >
+      <i />
+      <i />
+      <i />
+      <i />
+    </div>
+  );
+}
+
 /** OmniJam Studio — the DAW screen. Phase P2: playback, timeline, import, export, mixer, FX. */
 export default function Studio() {
   const [project, setProject] = useState<Project>(() => makeInitialProject());
@@ -86,17 +166,38 @@ export default function Studio() {
   const [sinkState, setSinkState] = useState<'supported' | 'unsupported' | 'hidden'>('hidden');
   const [outputs, setOutputs] = useState<OutputDevice[]>([{ deviceId: '', label: 'System default' }]);
   const [sinkValue, setSinkValue] = useState('');
+  // ----- input picker (In) -----
+  // Input device picker + mic permission truth. inputState: 'silent' = no
+  // audio stack (select visible but disabled, honest tooltip), 'denied' =
+  // permission blocked (tooltip + status note on the record attempt), 'ok'
+  // covers granted AND prompt (the record attempt triggers the prompt).
+  // inputValue is the id the NEXT take opens — applied lazily by
+  // getUserMedia at record start, so unlike the Out picker there is no
+  // live-apply step and a change can never fail mid-session.
+  const [inputState, setInputState] = useState<'ok' | 'denied' | 'silent'>('ok');
+  const [inputs, setInputs] = useState<InputDevice[]>([{ deviceId: '', label: 'System default' }]);
+  const [inputValue, setInputValue] = useState('');
+  /** Mirrors for the __oj probe hook (effect with [] deps must stay fresh). */
+  const inputValueRef = useRef(inputValue);
+  const inputStateRef = useRef(inputState);
   /** Boot-restore pending: the persisted id awaiting a gesture-gated retry.
    * The select keeps showing this value until the apply succeeds or is
    * abandoned; a manual picker change clears it and detaches the retry. */
   const sinkPendingRef = useRef<string | null>(null);
   /** Detach fn for the boot gesture retry; null once detached for good. */
   const sinkRetryDetachRef = useRef<(() => void) | null>(null);
+  /** ----- input picker (In) ----- Detach fn for the mic permission listener. */
+  const micPermissionDetachRef = useRef<(() => void) | null>(null);
+  /** ----- input picker (In) ----- True once boot declares no audio stack: the
+   * permission subscription must not then flip the state back to 'ok'. */
+  const inputSilentRef = useRef(false);
   /** Mirrors for the __oj probe hook (effect with [] deps must stay fresh). */
   const sinkValueRef = useRef(sinkValue);
   const sinkStateRef = useRef(sinkState);
   /** Which topbar slot menu is open, if any. */
   const [menu, setMenu] = useState<MenuMode | null>(null);
+  /** Track index whose comping lane popover is open (null = none open). */
+  const [takesOpenIdx, setTakesOpenIdx] = useState<number | null>(null);
   /** Slot summaries for the menus, refreshed on every open. */
   const [slots, setSlots] = useState<SlotInfo[]>([]);
   /** True while the boot-time "Autosave found" banner is on the status line. */
@@ -141,6 +242,8 @@ export default function Studio() {
   exportOpenRef.current = exportOpen;
   sinkValueRef.current = sinkValue;
   sinkStateRef.current = sinkState;
+  inputValueRef.current = inputValue;
+  inputStateRef.current = inputState;
 
   // Boot the audio host once.
   useEffect(() => {
@@ -180,6 +283,11 @@ export default function Studio() {
           const ctx = host.audioContext;
           if (mode === 'silent' || !ctx) {
             setSinkState('hidden');
+            // ----- input picker (In) -----
+            // No audio stack: the In picker stays visible but disabled with
+            // an honest tooltip (same committed behavior as the Out picker).
+            inputSilentRef.current = true; // permission events must not un-silence this
+            setInputState('silent');
           } else if (isSinkSupported(ctx)) {
             setSinkState('supported');
             // Enumeration must settle BEFORE the restore: the staleness
@@ -237,14 +345,51 @@ export default function Studio() {
           } else {
             setSinkState('unsupported');
           }
+          // ----- input picker (In) -----
+          // Enumerate inputs + subscribe to permission changes whenever an
+          // audio stack exists — independent of the sink probe (the input
+          // path needs no setSinkId). Enumeration settles BEFORE the
+          // restore: the staleness check compares the stored id against
+          // the real list, and the select needs its options first.
+          const detachMicPermission = subscribeMicPermission((state) => {
+            // No audio stack: permission is meaningless — keep the honest
+            // 'silent' truth (select disabled) no matter what fires here.
+            if (disposed || inputSilentRef.current) return;
+            setInputState(state === 'denied' ? 'denied' : 'ok');
+            if (state === 'granted') {
+              // Labels unlock at grant: fill real names into the open select
+              // (the browser rule — pre-grant enumeration hides them).
+              void listAudioInputs()
+                .then((list) => {
+                  if (!disposed) setInputs(list);
+                })
+                .catch(() => undefined);
+            }
+          });
+          void listAudioInputs()
+            .catch(() => [{ deviceId: '', label: 'System default' }]) // default-only fallback
+            .then((list) => {
+              if (disposed) return;
+              setInputs(list);
+              // Boot restore, select-only: a stored id the list no longer
+              // knows degrades the SELECT to System default; the stored
+              // value is never deleted (the device may come back).
+              // getUserMedia re-validates the id at record start, with the
+              // one-shot fallback naming the degradation if it is dead.
+              setInputValue(resolveStoredInputId(loadStoredInputId(), list));
+            });
+          micPermissionDetachRef.current = detachMicPermission;
         }
       })
       .catch((e: unknown) => {
         setStatus(`Engine failed: ${String(e)}`);
         setSinkState('hidden'); // no working host → nothing to retarget
+        setInputState('silent'); // no working host → no mic path either
       });
     return () => {
       disposed = true;
+      micPermissionDetachRef.current?.(); // never leave the permission listener attached
+      micPermissionDetachRef.current = null;
       sinkRetryDetachRef.current?.(); // never leave the pointerdown retry armed
       sinkRetryDetachRef.current = null;
       sinkPendingRef.current = null;
@@ -418,6 +563,7 @@ export default function Studio() {
       recState: () => hostRef.current?.recorderState() ?? null,
       history: () => ({ pastLength: pastLength(), futureLength: futureLength() }),
       sink: () => ({ state: sinkStateRef.current, value: sinkValueRef.current, pending: sinkPendingRef.current }),
+      input: () => ({ state: inputStateRef.current, value: inputValueRef.current }),
       storage: { list: () => listSlots(), load: (slot: string) => loadProject(slot), restore: (slot: string) => restoreProject(slot) },
       perf: () => ({
         push: { ...pushPerfRef.current },
@@ -437,10 +583,16 @@ export default function Studio() {
    * StrictMode double-invokes updaters in dev, which would push twice.
    * Handlers read projectRef.current (kept fresh on every render), so
    * imports/record pushes land exactly once, at completion.
+   *
+   * reconcileTakes rides every mutation (takes comping): pool entries track
+   * the active take's timeline edits (trim/fade/gain/move) by object
+   * identity, so a re-promote restores exactly what was on the timeline.
+   * It is a no-op returning identical references when already consistent —
+   * the engine push memo and React identity stay quiet.
    */
   const mutateProject = (fn: (p: Project) => Project, actionKey?: string): void => {
     pushHistory(projectRef.current, actionKey);
-    setProject((p) => fn(p));
+    setProject((p) => reconcileTakes(fn(p)));
   };
 
   /**
@@ -588,6 +740,19 @@ export default function Studio() {
     document.addEventListener('mousedown', onDoc);
     return () => document.removeEventListener('mousedown', onDoc);
   }, [menu]);
+
+  // Click outside the takes lane (or its badge) closes it. Badge keeps its
+  // own stopPropagation on click, so this never re-toggles in one gesture.
+  useEffect(() => {
+    if (takesOpenIdx === null) return;
+    const onDoc = (e: MouseEvent): void => {
+      const el = e.target instanceof Element ? e.target : null;
+      if (el && (el.closest('.oj-takes-pop') || el.closest('.oj-takes-badge'))) return;
+      setTakesOpenIdx(null);
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, [takesOpenIdx]);
 
   /** Replace the whole live project with a restored one (slot or file). */
   const applyRestoredProject = (p: Project, label: string): void => {
@@ -765,6 +930,29 @@ export default function Studio() {
     setSelectedClipId(null);
   };
 
+  // ---- takes comping: lane actions (each = ONE undo step) ----------------
+  // Timeline-deleting the ACTIVE take's clip deliberately keeps the pool
+  // entry (deleteSelectedClip above) — the lane is the archive; promote
+  // brings the take back. Only the lane's × removes a take for real.
+
+  const promoteTakeAction = (idx: number, takeId: string): void => {
+    const t = projectRef.current.tracks[idx];
+    if (!t || activeTakeOf(t)?.id === takeId) return; // already live — no step
+    const label = takeLaneLabel(t, takeId);
+    const name = t.takes.find((k) => k.id === takeId)?.name ?? 'take';
+    mutateTrack(idx, (tr) => promoteTake(tr, takeId) ?? tr, 'take-promote');
+    setStatus(`${label} (${name}) is live on ${t.name} — whole-take switch`);
+  };
+
+  const deleteTakeAction = (idx: number, takeId: string): void => {
+    const t = projectRef.current.tracks[idx];
+    if (!t) return;
+    const label = takeLaneLabel(t, takeId);
+    const name = t.takes.find((k) => k.id === takeId)?.name ?? 'take';
+    mutateTrack(idx, (tr) => deleteTake(tr, takeId) ?? tr, 'take-delete');
+    setStatus(`${label} (${name}) deleted — Ctrl+Z brings it back`);
+  };
+
   // Output device swap on the LIVE context. applySink never throws — every
   // rejection lands in the status line and the select reverts to the device
   // actually in effect. The transport is never stopped: setSinkId reroutes
@@ -791,13 +979,25 @@ export default function Studio() {
     });
   };
 
+  // ----- input picker (In) -----
+  // No live apply (getUserMedia reads the id at record start), so the pick
+  // cannot fail mid-session: persist immediately, '' written explicitly for
+  // System default, stored value never deleted. The next take opens the
+  // picked device; if it turns out dead, the record path names it.
+  const changeInput = (e: ChangeEvent<HTMLSelectElement>): void => {
+    setInputValue(e.target.value);
+    saveInputId(e.target.value);
+  };
+
   const splitSelectedClip = (): void => {
     const clipId = selectedClipRef.current;
     if (!clipId) {
       setStatus('Select a clip first, then split at the playhead');
       return;
     }
-    const at = posRef.current;
+    // Split lands on the snap grid ('off' = exactly at the playhead, rounded
+    // to whole samples). Seek itself is free; the split POINT is an edit.
+    const at = snapToGrid(posRef.current, projectRef.current.tempo, projectRef.current.snap);
     const hostTrack = projectRef.current.tracks.find((t) => t.clips.some((c) => c.id === clipId));
     const clip = hostTrack?.clips.find((c) => c.id === clipId);
     const parts = clip ? splitClipAt(clip, at) : null;
@@ -806,12 +1006,15 @@ export default function Studio() {
       return;
     }
     const trackId = hostTrack.id;
+    // Splitting a pooled take GRADUATES it: the pool entry leaves so a later
+    // re-promote can never resurrect the un-split take over its own halves.
+    const wasTake = hostTrack.takes.some((k) => k.id === clip.id);
     mutateProject(
       (p) => ({
         ...p,
         tracks: p.tracks.map((t) =>
           t.id === trackId
-            ? { ...t, clips: [...t.clips.filter((c) => c.id !== clip.id), ...parts] }
+            ? { ...evictTakeByClipId(t, clip.id), clips: [...t.clips.filter((c) => c.id !== clip.id), ...parts] }
             : t,
         ),
       }),
@@ -820,7 +1023,7 @@ export default function Studio() {
     // The old clip id no longer exists — drop the stale selection.
     timelineRef.current?.selectClip(null);
     setSelectedClipId(null);
-    setStatus(`Split ${clip.name} at playhead`);
+    setStatus(wasTake ? `Split ${clip.name} at playhead — it leaves the takes pool (halves are clips now)` : `Split ${clip.name} at playhead`);
   };
 
   const togglePlay = (): void => {
@@ -849,21 +1052,53 @@ export default function Studio() {
     setRecording(true);
     setStatus(trim > 0 ? 'Recording (count-in click)…' : 'Recording…');
     host.setSuppressAutoStop(true);
+    // ----- input picker (In) -----
+    // The picked device travels with the take. getUserMedia applies it
+    // lazily (exact constraint), with ONE fallback to the default
+    // constraints when the browser cannot open the request — the status
+    // line then names the degradation instead of failing the take.
+    const requestedId = inputValueRef.current;
+    const requestedLabel = requestedId !== '' ? (inputs.find((d) => d.deviceId === requestedId)?.label ?? '') : '';
     try {
       // Arm the mic BEFORE the transport starts, so the permission prompt
       // (first take only) can never eat into the count-in.
-      await host.startRecording();
+      const { fellBack } = await host.startRecording(requestedId);
+      if (fellBack) {
+        // Honest select: this take (and the next) runs on the default.
+        // The stored request stays in localStorage — the device may come
+        // back, and the user's choice must survive reloads.
+        setInputValue('');
+      }
+      // Permission settled: real labels are now enumerable — fill real
+      // names into the option list in place (placeholders → labels).
+      void listAudioInputs()
+        .then((list) => {
+          if (list.length > 0) setInputs(list);
+        })
+        .catch(() => undefined);
+      // The engine resolved the offset at startRecording() — report it now
+      // that it is applied. ms via the live SAMPLE_RATE binding (= ctx.sampleRate).
+      const latMs = Math.round((host.latencyOffsetSamples / SAMPLE_RATE) * 1000);
+      const latLabel = latencyMs === 'auto' ? `auto (${latMs}ms)` : `${latencyMs}ms`;
+      const recStatus = trim > 0 ? 'Recording (count-in click)…' : 'Recording…';
+      const fallbackNote = fellBack ? ' · Requested mic unavailable — using System default' : '';
+      setStatus(`${recStatus}${fallbackNote} · latency offset: ${latLabel}`);
     } catch (e: unknown) {
       host.setSuppressAutoStop(false);
       setRecording(false);
-      setStatus(`Mic failed: ${String(e)}`);
+      if (isMicDeniedError(e)) {
+        // The attempt is the truth: the browser refused the mic. Show the
+        // fix (address-bar lock icon), in the status line and the tooltip.
+        setInputState('denied');
+        setStatus(MIC_DENIED_MSG);
+      } else {
+        // Name the step AND the device — "Mic failed" with no context is
+        // exactly the report the founder could not act on.
+        const device = requestedId !== '' && requestedLabel !== '' ? ` (${requestedLabel})` : '';
+        setStatus(`Mic failed${device}: ${String(e)}`);
+      }
       return;
     }
-    // The engine resolved the offset at startRecording() — report it now that
-    // it is applied. ms via the live SAMPLE_RATE binding (= ctx.sampleRate).
-    const latMs = Math.round((host.latencyOffsetSamples / SAMPLE_RATE) * 1000);
-    const latLabel = latencyMs === 'auto' ? `auto (${latMs}ms)` : `${latencyMs}ms`;
-    setStatus(`${trim > 0 ? 'Recording (count-in click)…' : 'Recording…'} · latency offset: ${latLabel}`);
     host.setClick(true, 0.7);
     host.play(startPos);
   };
@@ -889,28 +1124,28 @@ export default function Studio() {
       setStatus(`Take too short (${(pcm.length / SAMPLE_RATE).toFixed(2)}s captured, ${(take.length / SAMPLE_RATE).toFixed(2)}s after count-in), discarded`);
       return;
     }
-    mutateTrack(
-      info.idx,
-      (t) => ({
-        ...t,
-        clips: [
-          ...t.clips,
-          {
-            id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            name: `Take ${t.clips.length + 1}`,
-            start,
-            pcm: take,
-            gain: 1,
-            trimStart: 0,
-            trimEnd: 0,
-            fadeInMs: 0,
-            fadeOutMs: 0,
-          },
-        ],
-      }),
-      'record-take',
+    // Landing rule (takes comping v1, pure helper in project.ts): the take
+    // always joins the track's pool; when it overlaps a pooled take the
+    // previous active is demoted and this take becomes the one that plays.
+    // Latency/trim math above is untouched — P11 offset assertions hold.
+    const prevTakes = projectRef.current.tracks[info.idx]?.takes ?? [];
+    const willStack = prevTakes.some((k) => clipOverlapsSpan(k, start, start + take.length));
+    const takeClip: Clip = {
+      id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name: nextTakeName(),
+      start,
+      pcm: take,
+      gain: 1,
+      trimStart: 0,
+      trimEnd: 0,
+      fadeInMs: 0,
+      fadeOutMs: 0,
+    };
+    mutateTrack(info.idx, (t) => landRecording(t, takeClip), 'record-take');
+    setStatus(
+      `Take on ${projectRef.current.tracks[info.idx]?.name ?? 'track'}: ${(take.length / SAMPLE_RATE).toFixed(1)}s` +
+        (willStack ? ` — take ${prevTakes.length + 1} stacked (pick it in the lane)` : ''),
     );
-    setStatus(`Take on ${projectRef.current.tracks[info.idx]?.name ?? 'track'}: ${(take.length / SAMPLE_RATE).toFixed(1)}s`);
   };
 
   const seekTo = (sample: number): void => {
@@ -1083,8 +1318,11 @@ export default function Studio() {
           </button>
           <input
             ref={fileRef}
+            id="oj-import-file"
+            name="oj-import-file"
             type="file"
             accept="audio/*"
+            aria-label="Import audio file"
             hidden
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -1122,12 +1360,12 @@ export default function Studio() {
       <div className="oj-body">
         <aside className="oj-track-col">
           {project.tracks.map((t, i) => (
-            <div
-              key={t.id}
-              className={`oj-track-head${i === selTrack ? ' is-selected' : ''}`}
-              style={{ height: TRACK_HEIGHT }}
-              onClick={() => setSelTrack(i)}
-            >
+            <div key={t.id} className="oj-track-head-wrap">
+              <div
+                className={`oj-track-head${i === selTrack ? ' is-selected' : ''}`}
+                style={{ height: TRACK_HEIGHT }}
+                onClick={() => setSelTrack(i)}
+              >
               <div className="oj-track-title">
                 <span className="oj-track-name">{t.name}</span>
                 <button className="oj-x" title="Remove track" onClick={(e) => { e.stopPropagation(); removeTrack(i); }}>
@@ -1206,7 +1444,53 @@ export default function Studio() {
                 >
                   FX
                 </button>
+                {t.takes.length > 0 && (
+                  <button
+                    className={`oj-mini oj-takes-badge${takesOpenIdx === i ? ' is-on' : ''}`}
+                    title={`${t.takes.length} recorded take${t.takes.length === 1 ? '' : 's'} — open the comping lane`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setTakesOpenIdx((cur) => (cur === i ? null : i));
+                    }}
+                  >
+                    T{t.takes.length}
+                  </button>
+                )}
               </div>
+            </div>
+              {takesOpenIdx === i && t.takes.length > 0 && (
+                <div className="oj-takes-pop" onClick={(e) => e.stopPropagation()}>
+                  <div className="oj-takes-head">Takes · {t.name}</div>
+                  {t.takes.map((k) => {
+                    const isActive = activeTakeOf(t)?.id === k.id;
+                    return (
+                      <div key={k.id} className={`oj-takes-row${isActive ? ' is-active' : ' is-inactive'}`}>
+                        <button
+                          className="oj-takes-pick"
+                          title={
+                            isActive
+                              ? 'This take is live — it plays and exports'
+                              : `Switch to ${k.name} — the whole take replaces the live one`
+                          }
+                          onClick={() => promoteTakeAction(i, k.id)}
+                        >
+                          <span className="oj-takes-label">{takeLaneLabel(t, k.id)}</span>
+                          <span className="oj-takes-name">{k.name}</span>
+                          <span className="oj-takes-len">{(clipLength(k) / SAMPLE_RATE).toFixed(1)}s</span>
+                        </button>
+                        <button
+                          className="oj-takes-del"
+                          title={`Delete ${k.name} from the pool (undoable)`}
+                          onClick={() => deleteTakeAction(i, k.id)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                  <div className="oj-takes-note">v1 switches whole takes — per-section comping comes later.</div>
+                </div>
+              )}
             </div>
           ))}
           <button className="oj-btn oj-add-track" onClick={addTrack} disabled={project.tracks.length >= MAX_TRACKS}>
@@ -1309,25 +1593,31 @@ export default function Studio() {
           Delete
         </button>
         <span className="oj-pos" ref={posLabelRef}>0:00.0</span>
-        <label className="oj-check">
+        <label className="oj-check" htmlFor="oj-click">
           <input
+            id="oj-click"
+            name="oj-click"
             type="checkbox"
             checked={project.click}
             onChange={(e) => mutateProject((p) => ({ ...p, click: e.target.checked }), 'click')}
           />
           click
         </label>
-        <label className="oj-check">
+        <label className="oj-check" htmlFor="oj-count-in">
           <input
+            id="oj-count-in"
+            name="oj-count-in"
             type="checkbox"
             checked={project.countIn}
             onChange={(e) => mutateProject((p) => ({ ...p, countIn: e.target.checked }), 'count-in')}
           />
           count-in
         </label>
-        <label className="oj-check oj-latency" title="Recording latency compensation — shifts the take earlier by the output round-trip. Applies to the NEXT take.">
+        <label className="oj-check oj-latency" htmlFor="oj-latency" title="Recording latency compensation — shifts the take earlier by the output round-trip. Applies to the NEXT take.">
           <span>Latency</span>
           <select
+            id="oj-latency"
+            name="oj-latency"
             value={latencyMs}
             onChange={(e) => {
               setLatencyMs(e.target.value);
@@ -1346,25 +1636,47 @@ export default function Studio() {
             ))}
           </select>
         </label>
-        <label className="oj-check">
-          <input
-            type="checkbox"
-            checked={project.snap}
-            onChange={(e) => mutateProject((p) => ({ ...p, snap: e.target.checked }), 'snap')}
+        <div className="oj-check oj-snap">
+          <span>snap</span>
+          <Segmented<'off' | 'beat' | 'bar'>
+            ariaLabel="Snap grid"
+            className="oj-snap-seg"
+            value={project.snap}
+            onChange={(v) => mutateProject((p) => ({ ...p, snap: v }), 'snap')}
+            options={[
+              {
+                value: 'off',
+                label: 'OFF',
+                hint: 'Free placement — drops, drags, trims and splits land exactly where you point.',
+              },
+              {
+                value: 'beat',
+                label: 'BEAT',
+                hint: 'Snap drops, drags, trims and splits (S) to beats. Playhead seek is always free.',
+              },
+              {
+                value: 'bar',
+                label: 'BAR',
+                hint: 'Snap drops, drags, trims and splits (S) to bars. Playhead seek is always free.',
+              },
+            ]}
           />
-          snap
-        </label>
-        <label className="oj-check">
+        </div>
+        <label className="oj-check" htmlFor="oj-loop">
           <input
+            id="oj-loop"
+            name="oj-loop"
             type="checkbox"
             checked={project.loop.enabled}
             onChange={(e) => mutateProject((p) => ({ ...p, loop: { ...p.loop, enabled: e.target.checked } }), 'loop')}
           />
           loop
         </label>
-        <label className="oj-slider oj-tempo">
+        <label className="oj-slider oj-tempo" htmlFor="oj-bpm">
           <span>bpm</span>
           <input
+            id="oj-bpm"
+            name="oj-bpm"
             type="number"
             min={20}
             max={300}
@@ -1374,9 +1686,11 @@ export default function Studio() {
             }
           />
         </label>
-        <label className="oj-slider">
+        <label className="oj-slider" htmlFor="oj-master">
           <span>master</span>
           <input
+            id="oj-master"
+            name="oj-master"
             type="range"
             min={0}
             max={1.5}
@@ -1385,8 +1699,37 @@ export default function Studio() {
             onChange={(e) => mutateProject((p) => ({ ...p, masterGain: Number(e.target.value) }), 'master-gain')}
           />
         </label>
+        {/* ----- input picker (In) ----- */}
+        <label
+          className="oj-slider oj-in"
+          htmlFor="oj-input-device"
+          title={
+            inputState === 'silent'
+              ? 'no audio device — input picker unavailable'
+              : inputState === 'denied'
+                ? MIC_DENIED_MSG
+                : undefined
+          }
+        >
+          <span>In</span>
+          <select
+            id="oj-input-device"
+            name="oj-input-device"
+            value={inputValue}
+            disabled={inputState === 'silent'}
+            onChange={changeInput}
+          >
+            {inputs.map((d) => (
+              <option key={d.deviceId === '' ? 'system-default' : d.deviceId} value={d.deviceId}>
+                {d.label}
+              </option>
+            ))}
+          </select>
+          {recording && <InputMeter hostRef={hostRef} />}
+        </label>
         <label
           className="oj-slider oj-out"
+          htmlFor="oj-output-device"
           title={
             sinkState === 'unsupported'
               ? 'not supported in this browser'
@@ -1397,6 +1740,8 @@ export default function Studio() {
         >
           <span>Out</span>
           <select
+            id="oj-output-device"
+            name="oj-output-device"
             value={sinkValue}
             disabled={sinkState !== 'supported'}
             onChange={changeOutput}

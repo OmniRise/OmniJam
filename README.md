@@ -21,7 +21,7 @@
 |---|---|
 | 🎛️ **Multi-track timeline** | Drag, move, split and arrange clips on a canvas timeline with snap-to-grid and loop regions |
 | 🎚️ **Per-track FX chain** | 3-band EQ, compressor, delay and reverb on every track, plus a master limiter |
-| 🎙️ **Built for recording** | Metronome, count-in and sample-accurate transport (recording lands in v0.2) |
+| 🎙️ **Built for recording** | Metronome, count-in, latency-compensated takes — record multiple passes and comp them: stacked takes per track with a whole-take picker (v0.2) |
 | 🦀 **Rust audio core** | The DSP engine compiles to WebAssembly with bit-identical renders, verified by deterministic tests |
 | 💾 **Local first** | Projects live on your disk. WAV import, WAV export. Zero telemetry |
 | 🌐 **Web platform (next)** | The same engine in the browser, with a real feed, artist profiles and collaboration |

@@ -95,15 +95,15 @@ describe('splitClipAt', () => {
 });
 
 describe('snapToGrid', () => {
-  it('snaps to the nearest beat when enabled', () => {
+  it('snaps to the nearest beat in beat mode', () => {
     const beat = samplesPerBeat(120);
-    expect(snapToGrid(beat * 1.6, 120, true)).toBe(beat * 2);
-    expect(snapToGrid(beat * 1.4, 120, true)).toBe(beat * 1);
+    expect(snapToGrid(beat * 1.6, 120, 'beat')).toBe(beat * 2);
+    expect(snapToGrid(beat * 1.4, 120, 'beat')).toBe(beat * 1);
   });
 
-  it('passes through (rounded, non-negative) when disabled', () => {
-    expect(snapToGrid(1234.7, 120, false)).toBe(1235);
-    expect(snapToGrid(-50, 120, false)).toBe(0);
+  it("passes through (rounded, non-negative) in 'off' mode", () => {
+    expect(snapToGrid(1234.7, 120, 'off')).toBe(1235);
+    expect(snapToGrid(-50, 120, 'off')).toBe(0);
   });
 });
 

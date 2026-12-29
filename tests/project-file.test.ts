@@ -46,7 +46,7 @@ function sampleProject(): Project {
   ];
   return {
     tempo: 96,
-    snap: false,
+    snap: 'off',
     click: true,
     countIn: false,
     masterGain: 0.8,
@@ -264,5 +264,163 @@ describe('writeProjectFile download', () => {
   it('projectFileBlob yields parseable JSON of the serialized file', () => {
     const blob = projectFileBlob(sampleProject());
     expect(blob.type).toBe('application/json');
+  });
+});
+
+describe('snap mode on disk (v2) + boolean migration (v1)', () => {
+  it('round-trips every SnapMode', () => {
+    for (const mode of ['off', 'beat', 'bar'] as const) {
+      const p = sampleProject();
+      p.snap = mode;
+      const res = parseProjectFileText(JSON.stringify(serializeProject(p)));
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.project.snap).toBe(mode);
+    }
+  });
+
+  it('migrates v1 booleans: true→beat, false→off', () => {
+    for (const [old, want] of [
+      [true, 'beat'],
+      [false, 'off'],
+    ] as const) {
+      const file = JSON.parse(JSON.stringify(serializeProject(sampleProject()))) as { project: { snap: unknown } };
+      file.project.snap = old;
+      const res = parseProjectFileText(JSON.stringify(file));
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.project.snap).toBe(want);
+    }
+  });
+
+  it('migrates the real v1 fixture shape (stringified booleans, no mode fields)', () => {
+    const file = JSON.parse(JSON.stringify(serializeProject(sampleProject()))) as unknown as {
+      version: number;
+      project: { snap: unknown; tracks: Array<{ clips: Array<Record<string, unknown>> }> };
+    };
+    // Strip everything the v1 format did not know about.
+    file.version = 1;
+    file.project.snap = true;
+    for (const t of file.project.tracks) {
+      for (const c of t.clips) {
+        delete c.gain;
+        delete c.trimStart;
+        delete c.trimEnd;
+        delete c.fadeInMs;
+        delete c.fadeOutMs;
+      }
+    }
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.project.snap).toBe('beat');
+      expect(res.project.tracks[0]!.clips[0]!.gain).toBe(1);
+    }
+  });
+
+  it('rejects a corrupt snap value (neither boolean nor mode)', () => {
+    const file = JSON.parse(JSON.stringify(serializeProject(sampleProject()))) as { project: { snap: unknown } };
+    file.project.snap = 42;
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe('shape');
+  });
+});
+
+describe('takes pool on disk (additive round trip)', () => {
+  // Self-contained fixture: a track with two timeline clips (one of which is
+  // the active take) plus two inactive pool takes sharing PCM ids.
+  const pcmA = new Float32Array([0.1, -0.2, 0.3, -0.4]);
+  const pcmB = new Float32Array([0.9, -0.9, 0.5]);
+  const clipA = { id: 'clip-a', name: 'Take 1', start: 0, pcm: pcmA, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 };
+  const clipB = { id: 'clip-b', name: 'riff', start: 96_000, pcm: pcmB, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 };
+  const poolT3 = { id: 'take-3', name: 'Take 3', start: 10, pcm: pcmB, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 40, fadeOutMs: 0 };
+  const poolT2 = { id: 'take-2', name: 'Take 2', start: 20, pcm: pcmA, gain: 0.5, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 };
+
+  const projectWithTakes = (): Project => {
+    const t = makeTrack('Voice');
+    t.clips = [clipA, clipB];
+    t.takes = [clipA, poolT2, poolT3]; // active take first, pool holds all
+    return {
+      tempo: 120,
+      snap: 'beat',
+      click: false,
+      countIn: false,
+      loop: { enabled: false, start: 0, end: 0 },
+      masterGain: 1,
+      tracks: [t],
+    };
+  };
+
+  it('round-trips the pool: takes survive serialize -> parse with PCM', () => {
+    const text = JSON.stringify(serializeProject(projectWithTakes()));
+    const res = parseProjectFileText(text);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const t = res.project.tracks[0]!;
+    expect(t.takes).toHaveLength(3);
+    expect(t.clips).toHaveLength(2);
+    const t3 = t.takes.find((k) => k.id === 'take-3')!;
+    expect(t3.name).toBe('Take 3');
+    expect(t3.start).toBe(10);
+    expect(Array.from(t3.pcm)).toEqual(Array.from(pcmB));
+    expect(t3.fadeInMs).toBe(40); // sanitize keeps valid fades
+    const t2 = t.takes.find((k) => k.id === 'take-2')!;
+    expect(t2.gain).toBe(0.5);
+  });
+
+  it('emits the active take audio ONCE (shared id, not duplicated)', () => {
+    const file = serializeProject(projectWithTakes());
+    const ids = file.audio.map((a) => a.clipId);
+    // clip-a, clip-b, take-2, take-3 — clip-a appears once (active take shared).
+    expect(ids).toHaveLength(4);
+    expect(new Set(ids).size).toBe(ids.length); // no duplicate ids at all
+    expect(ids.filter((id) => id === 'clip-a')).toHaveLength(1);
+  });
+
+  it('legacy file without takes loads with an empty pool', () => {
+    const file = JSON.parse(JSON.stringify(serializeProject(projectWithTakes()))) as {
+      project: { tracks: Array<{ takes?: unknown }> };
+    };
+    delete file.project.tracks[0]!.takes;
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.project.tracks[0]!.takes).toEqual([]);
+    expect(res.project.tracks[0]!.clips).toHaveLength(2); // clips unaffected
+  });
+
+  it('a take without an audio entry is a corrupt file (audio code)', () => {
+    const file = serializeProject(projectWithTakes()) as unknown as {
+      audio: Array<{ clipId: string }>;
+      project: { tracks: Array<{ takes: Array<{ id: string }> }> };
+    };
+    file.audio = file.audio.filter((a) => a.clipId !== 'take-2');
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe('audio');
+  });
+
+  it('a non-array takes pool is rejected (shape)', () => {
+    const file = serializeProject(projectWithTakes()) as unknown as {
+      project: { tracks: Array<{ takes: unknown }> };
+    };
+    file.project.tracks[0]!.takes = 'nope';
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe('shape');
+  });
+
+  it('hostile take values clamp (gain domain, trim window)', () => {
+    const file = serializeProject(projectWithTakes()) as unknown as {
+      project: { tracks: Array<{ takes: Array<Record<string, unknown>> }> };
+    };
+    const t3 = file.project.tracks[0]!.takes.find((k) => k.id === 'take-3')!;
+    t3.gain = 99;
+    t3.trimStart = 999_999; // beyond the PCM -> clamps to min window
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const t3Out = res.project.tracks[0]!.takes.find((k) => k.id === 'take-3')!;
+    expect(t3Out.gain).toBe(2); // CLIP_GAIN_MAX
+    expect(t3Out.trimStart).toBeLessThan(pcmB.length);
   });
 });

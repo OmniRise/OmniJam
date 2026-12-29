@@ -163,7 +163,7 @@ describe('saveProject / loadProject', () => {
     expect(loaded!.name).toBe('Untitled');
     expect(loaded!.tempo).toBe(96);
     expect(loaded!.masterGain).toBe(0.8);
-    expect(loaded!.snap).toBe(true);
+    expect(loaded!.snap).toBe('beat');
     expect(loaded!.countIn).toBe(true);
     expect(loaded!.loop).toEqual({ enabled: false, start: 0, end: 0 });
 
@@ -286,6 +286,20 @@ describe('restoreProject', () => {
   it('returns null for an absent slot', async () => {
     expect(await restoreProject('slot-1')).toBeNull();
   });
+
+  it('migrates legacy boolean snap slots: true→beat, false→off; modes pass through', async () => {
+    await saveProject(AUTOSAVE_SLOT, projectWithClips());
+    const rec = currentRows!.get(AUTOSAVE_SLOT) as unknown as { snap: unknown };
+    rec.snap = true;
+    expect((await restoreProject(AUTOSAVE_SLOT))!.snap).toBe('beat');
+    rec.snap = false;
+    expect((await restoreProject(AUTOSAVE_SLOT))!.snap).toBe('off');
+    rec.snap = 'bar';
+    expect((await restoreProject(AUTOSAVE_SLOT))!.snap).toBe('bar');
+    // Junk reads as the 'beat' default, matching new-project default.
+    rec.snap = 'nope';
+    expect((await restoreProject(AUTOSAVE_SLOT))!.snap).toBe('beat');
+  });
 });
 
 describe('serializeProject (pure)', () => {
@@ -342,5 +356,74 @@ describe('degradation', () => {
     await initStorage();
     failMode = 'read';
     expect(await listSlots()).toHaveLength(0);
+  });
+});
+
+describe('takes pool round trip (IndexedDB, additive)', () => {
+  const pcmA = new Float32Array([0.1, -0.2, 0.3, -0.4]);
+  const pcmB = new Float32Array([0.9, -0.9]);
+  const projectWithTakes = (): Project => {
+    const t = makeTrack('Voice');
+    const active = { id: 'clip-a', name: 'Take 1', start: 0, pcm: pcmA, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 };
+    const alt = { id: 'take-2', name: 'Take 2', start: 20, pcm: pcmB, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 30, fadeOutMs: 0 };
+    t.clips = [active];
+    t.takes = [active, alt];
+    return {
+      tempo: 120,
+      snap: 'beat',
+      click: false,
+      countIn: false,
+      loop: { enabled: false, start: 0, end: 0 },
+      masterGain: 1,
+      tracks: [t],
+    };
+  };
+
+  it('saveProject -> restoreProject keeps the pool with PCM and fields', async () => {
+    await initStorage();
+    await saveProject('slot-1', projectWithTakes(), 'Takes');
+    const restored = await restoreProject('slot-1');
+    expect(restored).not.toBeNull();
+    const t = restored!.tracks[0]!;
+    expect(t.takes).toHaveLength(2);
+    expect(t.takes[0]!.id).toBe('clip-a');
+    expect(Array.from(t.takes[1]!.pcm)).toEqual(Array.from(pcmB));
+    expect(t.takes[1]!.fadeInMs).toBe(30);
+    expect(t.clips).toHaveLength(1);
+  });
+
+  it('legacy autosave without takes restores with an empty pool', async () => {
+    await initStorage();
+    await saveProject('slot-2', projectWithTakes(), 'Legacy');
+    // The fake IDB stores records by reference, so mutating the loaded
+    // record strips the stored copy — exactly the legacy shape (no takes).
+    const rec = await loadProject('slot-2');
+    (rec as unknown as { tracks: Array<{ takes?: unknown }> }).tracks[0]!.takes = undefined;
+    const restored = await restoreProject('slot-2');
+    expect(restored).not.toBeNull();
+    expect(restored!.tracks[0]!.takes).toEqual([]); // additive default
+    expect(restored!.tracks[0]!.clips).toHaveLength(1); // clips unaffected
+  });
+
+  it('a take entry missing its PCM is dropped at restore, clips unaffected', async () => {
+    await initStorage();
+    await saveProject('slot-1', projectWithTakes(), 'Takes');
+    // Same shared-reference trick: remove the stored take's PCM, then
+    // restore — the pcm-less take must be dropped, never crash.
+    const rec = await loadProject('slot-1');
+    const damaged = rec as unknown as { tracks: Array<{ takes: Array<Record<string, unknown>> }> };
+    const take2 = damaged.tracks[0]!.takes.find((k) => k.id === 'take-2')!;
+    delete take2.pcm;
+    const restored = await restoreProject('slot-1');
+    expect(restored!.tracks[0]!.takes.map((k) => k.id)).toEqual(['clip-a']);
+    expect(restored!.tracks[0]!.clips.map((c) => c.id)).toEqual(['clip-a']);
+  });
+
+  it('listSlots clipCount includes pool takes', async () => {
+    await initStorage();
+    await saveProject('slot-1', projectWithTakes(), 'Takes');
+    const rows = await listSlots();
+    const row = rows.find((r) => r.slot === 'slot-1')!;
+    expect(row.clipCount).toBe(3); // 1 clip + 2 takes
   });
 });

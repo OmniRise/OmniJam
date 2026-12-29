@@ -7,7 +7,11 @@
  * {
  *   version: 1,
  *   meta: { app: 'OmniJam', savedAt: <ISO date> },
- *   project: { tempo, snap, click, countIn, masterGain, loop, tracks: [...] },
+ *   project: {
+ *     tempo, snap ('off'|'beat'|'bar'; v1 files store a boolean — migrated
+ *     true→'beat', false→'off'), click, countIn, masterGain, loop,
+ *     tracks: [{ ..., clips: [...], takes?: [...] }]   // takes = comping pool (additive)
+ *   },
  *   audio: [{ clipId, sampleRate, pcm: <base64 of little-endian Float32> }]
  * }
  */
@@ -17,9 +21,11 @@ import {
   CLIP_GAIN_MIN,
   SAMPLE_RATE,
   sanitizeClipTiming,
+  snapModeFrom,
   type Clip,
   type LoopRegion,
   type Project,
+  type SnapMode,
   type Track,
 } from '../state/project.js';
 import { defaultFxParams, type FxParams } from '../engine-bridge/types.js';
@@ -56,11 +62,14 @@ export interface SerializedTrack {
   armed: boolean;
   fx: FxParams;
   clips: SerializedClip[];
+  /** Comping pool. Absent on files written before takes (v1) — reads as none. */
+  takes?: SerializedClip[];
 }
 
 export interface SerializedProject {
   tempo: number;
-  snap: boolean;
+  /** v2+ writes a SnapMode; v1 files carry a boolean — accepted on read. */
+  snap: SnapMode | boolean;
   click: boolean;
   countIn: boolean;
   masterGain: number;
@@ -151,6 +160,32 @@ export function decodePcmBase64(b64: string): Float32Array | null {
 /** Strip the PCM out of a project into the plain-JSON file structure. */
 export function serializeProject(project: Project): OmnijamFile {
   const audio: OmnijamAudioEntry[] = [];
+  const emittedIds = new Set<string>();
+  const pushAudio = (c: Clip): void => {
+    // The active take sits in BOTH `clips` and the pool (same clip) — its
+    // audio entry is emitted once, keyed by id; the parser fills both roles
+    // from the same table.
+    if (emittedIds.has(c.id)) return;
+    emittedIds.add(c.id);
+    audio.push({
+      clipId: c.id,
+      sampleRate: SAMPLE_RATE,
+      pcm: encodePcmBase64(c.pcm),
+    });
+  };
+  const serializeClip = (c: Clip): SerializedClip => {
+    pushAudio(c);
+    return {
+      id: c.id,
+      name: c.name,
+      start: c.start,
+      gain: c.gain,
+      trimStart: c.trimStart,
+      trimEnd: c.trimEnd,
+      fadeInMs: c.fadeInMs,
+      fadeOutMs: c.fadeOutMs,
+    };
+  };
   const tracks: SerializedTrack[] = project.tracks.map((t) => ({
     id: t.id,
     name: t.name,
@@ -160,23 +195,8 @@ export function serializeProject(project: Project): OmnijamFile {
     solo: t.solo,
     armed: t.armed,
     fx: { ...t.fx },
-    clips: t.clips.map((c) => {
-      audio.push({
-        clipId: c.id,
-        sampleRate: SAMPLE_RATE,
-        pcm: encodePcmBase64(c.pcm),
-      });
-      return {
-        id: c.id,
-        name: c.name,
-        start: c.start,
-        gain: c.gain,
-        trimStart: c.trimStart,
-        trimEnd: c.trimEnd,
-        fadeInMs: c.fadeInMs,
-        fadeOutMs: c.fadeOutMs,
-      };
-    }),
+    clips: t.clips.map(serializeClip),
+    takes: t.takes.map(serializeClip),
   }));
   return {
     version: OMNIJAM_FORMAT_VERSION,
@@ -237,6 +257,70 @@ const fail = (
   message: string,
 ): ProjectReadResult => ({ ok: false, error: { code, message } });
 
+/**
+ * Validate + rebuild one clip array (`clips` or the takes pool) from parsed
+ * JSON. Both roles share EXACTLY the same contract: required id/name/start,
+ * additive gain/trim/fade fields (absent = defaults), and a mandatory audio
+ * entry keyed by clip id. Returns either the rebuilt clips or a typed
+ * failure naming the role ("clip" / "take") for honest error lines.
+ */
+function parseClipEntries(
+  rawList: unknown[],
+  role: 'clip' | 'take',
+  label: string,
+  pcmById: Map<string, Float32Array>,
+): { ok: true; clips: Clip[] } | { ok: false; error: ProjectReadError } {
+  const bad = (message: string): { ok: false; error: ProjectReadError } => ({
+    ok: false,
+    error: { code: 'shape', message },
+  });
+  const clips: Clip[] = [];
+  for (const cRaw of rawList) {
+    if (typeof cRaw !== 'object' || cRaw === null) {
+      return bad(`Corrupt .omnijam file${label}: a ${role} entry is invalid.`);
+    }
+    const c = cRaw as Record<string, unknown>;
+    if (!isStr(c.id) || !isStr(c.name) || !isNum(c.start)) {
+      return bad(`Corrupt .omnijam file${label}: a ${role} entry is invalid.`);
+    }
+    // Clip gain is additive (v1 files predate it): absent = unity. Present
+    // but non-numeric is a corrupt entry, consistent with the other fields.
+    if (c.gain !== undefined && !isNum(c.gain)) {
+      return bad(`Corrupt .omnijam file${label}: a ${role} entry is invalid.`);
+    }
+    // Trim/fade fields are additive the same way (v1 files predate them):
+    // absent = untrimmed / no fade; present but non-numeric = corrupt.
+    if (
+      (c.trimStart !== undefined && !isNum(c.trimStart)) ||
+      (c.trimEnd !== undefined && !isNum(c.trimEnd)) ||
+      (c.fadeInMs !== undefined && !isNum(c.fadeInMs)) ||
+      (c.fadeOutMs !== undefined && !isNum(c.fadeOutMs))
+    ) {
+      return bad(`Corrupt .omnijam file${label}: a ${role} entry is invalid.`);
+    }
+    const pcm = pcmById.get(c.id);
+    if (pcm === undefined) {
+      return {
+        ok: false,
+        error: {
+          code: 'audio',
+          message: `Corrupt .omnijam file${label}: ${role} "${c.name}" (${c.id}) has no audio data.`,
+        },
+      };
+    }
+    clips.push({
+      id: c.id,
+      name: c.name,
+      start: c.start,
+      pcm,
+      gain: c.gain ?? 1,
+      // Trim clamps into the decoded PCM (min window); fades clamp to 0–5000 ms.
+      ...sanitizeClipTiming(c, pcm.length),
+    });
+  }
+  return { ok: true, clips };
+}
+
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
 const isStr = (v: unknown): v is string => typeof v === 'string';
@@ -286,7 +370,13 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
   if (!Array.isArray(proj.tracks)) {
     return fail('shape', `Corrupt .omnijam file${label}: no tracks.`);
   }
-  if (!isNum(proj.tempo) || !isBool(proj.snap) || !isBool(proj.click) || !isBool(proj.countIn) || !isNum(proj.masterGain)) {
+  if (
+    !isNum(proj.tempo) ||
+    !(typeof proj.snap === 'boolean' || proj.snap === 'off' || proj.snap === 'beat' || proj.snap === 'bar') ||
+    !isBool(proj.click) ||
+    !isBool(proj.countIn) ||
+    !isNum(proj.masterGain)
+  ) {
     return fail('shape', `Corrupt .omnijam file${label}: project settings are incomplete.`);
   }
   const loopRaw = proj.loop;
@@ -363,49 +453,23 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
         writable[key] = v;
       }
     }
-    const clips: Clip[] = [];
     if (t.clips.length > MAX_CLIPS_PER_TRACK) {
       return fail('shape', `Corrupt .omnijam file${label}: track "${t.name}" has too many clips.`);
     }
-    for (const cRaw of t.clips) {
-      if (typeof cRaw !== 'object' || cRaw === null) {
-        return fail('shape', `Corrupt .omnijam file${label}: a clip entry is invalid.`);
+    const parsedClips = parseClipEntries(t.clips, 'clip', label, pcmById);
+    if (!parsedClips.ok) return { ok: false, error: parsedClips.error };
+    // Takes pool: additive (v1 files predate it) — absent reads as none.
+    let takes: Clip[] = [];
+    if (t.takes !== undefined) {
+      if (!Array.isArray(t.takes)) {
+        return fail('shape', `Corrupt .omnijam file${label}: track "${t.name}" has an invalid takes pool.`);
       }
-      const c = cRaw as Record<string, unknown>;
-      if (!isStr(c.id) || !isStr(c.name) || !isNum(c.start)) {
-        return fail('shape', `Corrupt .omnijam file${label}: a clip entry is invalid.`);
+      if (t.takes.length > MAX_CLIPS_PER_TRACK) {
+        return fail('shape', `Corrupt .omnijam file${label}: track "${t.name}" has too many takes.`);
       }
-      // Clip gain is additive (v1 files predate it): absent = unity. Present
-      // but non-numeric is a corrupt entry, consistent with the other fields.
-      if (c.gain !== undefined && !isNum(c.gain)) {
-        return fail('shape', `Corrupt .omnijam file${label}: a clip entry is invalid.`);
-      }
-      // Trim/fade fields are additive the same way (v1 files predate them):
-      // absent = untrimmed / no fade; present but non-numeric = corrupt.
-      if (
-        (c.trimStart !== undefined && !isNum(c.trimStart)) ||
-        (c.trimEnd !== undefined && !isNum(c.trimEnd)) ||
-        (c.fadeInMs !== undefined && !isNum(c.fadeInMs)) ||
-        (c.fadeOutMs !== undefined && !isNum(c.fadeOutMs))
-      ) {
-        return fail('shape', `Corrupt .omnijam file${label}: a clip entry is invalid.`);
-      }
-      const pcm = pcmById.get(c.id);
-      if (pcm === undefined) {
-        return fail(
-          'audio',
-          `Corrupt .omnijam file${label}: clip "${c.name}" (${c.id}) has no audio data.`,
-        );
-      }
-      clips.push({
-        id: c.id,
-        name: c.name,
-        start: c.start,
-        pcm,
-        gain: c.gain ?? 1,
-        // Trim clamps into the decoded PCM (min window); fades clamp to 0–5000 ms.
-        ...sanitizeClipTiming(c, pcm.length),
-      });
+      const parsedTakes = parseClipEntries(t.takes, 'take', label, pcmById);
+      if (!parsedTakes.ok) return { ok: false, error: parsedTakes.error };
+      takes = parsedTakes.clips;
     }
     tracks.push({
       id: t.id,
@@ -416,7 +480,8 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       solo: t.solo,
       armed: t.armed,
       fx,
-      clips,
+      clips: parsedClips.clips,
+      takes,
     });
   }
 
@@ -424,7 +489,8 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
     ok: true,
     project: {
       tempo: clampNum(proj.tempo, 120, 20, 300),
-      snap: proj.snap,
+      // Boolean (v1) → mode migration; corrupt values already rejected above.
+      snap: snapModeFrom(proj.snap),
       click: proj.click,
       countIn: proj.countIn,
       masterGain: clampNum(proj.masterGain, 1, 0, 4),
@@ -438,6 +504,11 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
         gain: clampNum(t.gain, 1, 0, 4),
         pan: clampNum(t.pan, 0, -1, 1),
         clips: t.clips.map((c) => ({
+          ...c,
+          start: clampNum(c.start, 0, 0, Number.MAX_SAFE_INTEGER),
+          gain: clampNum(c.gain, 1, CLIP_GAIN_MIN, CLIP_GAIN_MAX),
+        })),
+        takes: t.takes.map((c) => ({
           ...c,
           start: clampNum(c.start, 0, 0, Number.MAX_SAFE_INTEGER),
           gain: clampNum(c.gain, 1, CLIP_GAIN_MIN, CLIP_GAIN_MAX),
