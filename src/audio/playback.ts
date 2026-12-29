@@ -17,8 +17,9 @@
 import { loadEngine, type Engine } from '../engine-bridge/loader.js';
 import type { EngineAudio } from './context.js';
 import { sendChunk, startMicInput } from './context.js';
+import type { SinkContext } from './sink.js';
 import { pacedTargetSamples } from './pacing.js';
-import { BLOCK_SIZE, MAX_TRACKS, SAMPLE_RATE } from '../state/project.js';
+import { setSampleRate, BLOCK_SIZE, MAX_TRACKS, SAMPLE_RATE } from '../state/project.js';
 import type { FxParams } from '../engine-bridge/types.js';
 
 const TARGET_FILL_FRAMES = 6144; // ~128 ms of queued audio (ring mode)
@@ -43,24 +44,44 @@ export class EngineHost {
   private loopActive = false;
   private suppressAutoStop = false;
 
-  /** After start(), the host is usable. */
+  /** After start(), the host is usable — with or without an audio sink. */
   async start(): Promise<void> {
     if (this.engine) return;
     const { startEngineAudio } = await import('./context.js');
-    // Engine first: loading it never needs a user gesture.
-    this.engine = await loadEngine({
-      sampleRate: SAMPLE_RATE,
-      numTracks: MAX_TRACKS,
-      blockSize: BLOCK_SIZE,
-    });
-    this.audio = await startEngineAudio();
+    // Audio graph first: its resolved rate defines the project domain. If
+    // the device refuses 48 kHz the context falls back to the native rate
+    // and the whole project re-domains to it (setSampleRate). If NO
+    // AudioContext can be created at all (broken browser audio stack — e.g.
+    // Comet), the studio still boots in silent mode: timeline, seek, editing
+    // and export work; playback runs without sound.
+    let audio: EngineAudio | null = null;
+    try {
+      audio = await startEngineAudio();
+    } catch {
+      audio = null; // silent mode
+    }
+    if (audio && audio.context.sampleRate !== SAMPLE_RATE) {
+      setSampleRate(audio.context.sampleRate);
+    }
+    try {
+      this.engine = await loadEngine({
+        sampleRate: SAMPLE_RATE,
+        numTracks: MAX_TRACKS,
+        blockSize: BLOCK_SIZE,
+      });
+    } catch (e) {
+      throw new Error(`engine wasm — ${String(e)}`);
+    }
+    this.audio = audio;
     this.resetAnchor();
     this.timer = setInterval(() => this.pump(), TIMER_MS);
-    // Autoplay policy: on a hosted page the AudioContext starts suspended
-    // and resume() only settles after a gesture. Never await it here, or
-    // the studio hangs on "Loading engine…" forever. Resume on the first
-    // pointer/key press instead.
-    void this.resumeWhenAllowed();
+    if (audio) {
+      // Autoplay policy: on a hosted page the AudioContext starts suspended
+      // and resume() only settles after a gesture. Never await it here, or
+      // the studio hangs on "Loading engine…" forever. Resume on the first
+      // pointer/key press instead.
+      void this.resumeWhenAllowed();
+    }
   }
 
   private async resumeWhenAllowed(): Promise<void> {
@@ -81,9 +102,19 @@ export class EngineHost {
   }
 
   /** How engine output reaches the speakers (diagnostics for bug reports). */
-  get audioMode(): 'sab' | 'chunk' | 'none' {
-    if (!this.audio) return 'none';
+  get audioMode(): 'sab' | 'chunk' | 'silent' | 'none' {
+    if (!this.engine) return 'none';
+    if (!this.audio) return 'silent';
     return this.audio.writer ? 'sab' : 'chunk';
+  }
+
+  /**
+   * The live AudioContext, or null in silent mode (no device was created).
+   * The output picker uses it for capability probing and setSinkId swaps —
+   * always on THIS context; never recreate it to change device.
+   */
+  get audioContext(): SinkContext | null {
+    return this.audio?.context ?? null;
   }
 
   /** Recording flows keep transport rolling past the project end. */
@@ -99,22 +130,25 @@ export class EngineHost {
   private pump(): void {
     const engine = this.engine;
     const audio = this.audio;
-    if (!engine || !audio || !engine.is_playing()) return;
+    if (!engine || !engine.is_playing()) return;
 
     // A suspended context cannot consume audio; rendering ahead would queue
     // silence and desync the clock from what the user hears. Re-anchor when
-    // it starts running so no stale backlog is rendered at once.
-    const state = audio.context.state;
-    if (state !== 'running') {
-      this.lastContextState = state;
-      return;
-    }
-    if (this.lastContextState !== 'running') {
-      this.lastContextState = 'running';
-      this.resetAnchor();
+    // it starts running so no stale backlog is rendered at once. (Silent
+    // mode has no context — the wall clock is the only clock.)
+    if (audio) {
+      const state = audio.context.state;
+      if (state !== 'running') {
+        this.lastContextState = state;
+        return;
+      }
+      if (this.lastContextState !== 'running') {
+        this.lastContextState = 'running';
+        this.resetAnchor();
+      }
     }
 
-    if (audio.writer) {
+    if (audio?.writer) {
       while (audio.ringHeader !== null) {
         const write = Atomics.load(audio.ringHeader, 0) >>> 0;
         const read = Atomics.load(audio.ringHeader, 1) >>> 0;
@@ -130,7 +164,7 @@ export class EngineHost {
         }
         if (audio.writer.write([l, r], frames) < frames) break; // ring full
       }
-    } else {
+    } else if (audio) {
       // Chunk mode: pace the cumulative rendered amount against the wall
       // clock so audio renders at 1x realtime (the old loop rendered ~6x and
       // the playhead raced off the timeline). The basis is cumulative
@@ -152,6 +186,17 @@ export class EngineHost {
           this.pendingFill = 0;
           sendChunk(audio, l, r);
         }
+      }
+    } else {
+      // Silent mode: no audio sink — pace the transport clock against the
+      // wall clock so playhead, seek and auto-stop keep working without
+      // sound. Blocks are rendered to advance the engine clock (loop wraps,
+      // metronome logic) and discarded.
+      const elapsedSamples = pacedTargetSamples(this.anchorWallMs, 0, performance.now(), SAMPLE_RATE);
+      const targetCumulative = elapsedSamples + TARGET_FILL_FRAMES;
+      while (this.cumRendered < targetCumulative) {
+        engine.render_play_block(this.outBlock);
+        this.cumRendered += BLOCK_SIZE;
       }
     }
     this.autoStopIfAtEnd();
@@ -287,12 +332,86 @@ export class EngineHost {
 
   private recChunks: Array<{ left: Float32Array; right: Float32Array }> = [];
   private recHandler: ((event: MessageEvent) => void) | null = null;
+  /**
+   * Input-monitor chain: a dedicated MediaStreamAudioSourceNode (separate
+   * from the recorder's source — disconnecting that would kill capture) fed
+   * through a gain into the speakers. Connected only while a recording is
+   * active, torn down on stop; a live monitor outside a recording would
+   * feed the mic back into playback.
+   */
+  private monitorSource: MediaStreamAudioSourceNode | null = null;
+  private monitorGain: GainNode | null = null;
+  private monitorOn = false;
+  /** Output latency compensation applied to the take currently being placed. */
+  private recOffsetSamples = 0;
+
+  /**
+   * Round-trip output latency in samples: what the engine plays now reaches
+   * the speakers (ctx.baseLatency + ctx.outputLatency) later, so recorded
+   * takes land offset late. `omnijam-latency-ms` overrides: 'auto' (or
+   * absent) uses the computed value; a number 0-500 pins it manually.
+   * Read at record start so a mid-session settings change applies to the
+   * NEXT take, never retroactively to a running one.
+   */
+  private resolveLatencyOffset(audio: EngineAudio): number {
+    const ctx = audio.context;
+    let offset = Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * ctx.sampleRate);
+    try {
+      const raw = localStorage.getItem('omnijam-latency-ms');
+      if (raw !== null && raw !== 'auto') {
+        const ms = Number(raw);
+        if (Number.isFinite(ms) && ms >= 0 && ms <= 500) {
+          offset = Math.round((ms / 1000) * ctx.sampleRate);
+        }
+      }
+    } catch {
+      // No localStorage (private mode, sandboxed frame) — keep the computed value.
+    }
+    return offset;
+  }
+
+  /** Wire the mic into the speakers through the monitor gain. */
+  private connectMonitor(audio: EngineAudio): void {
+    if (!audio.micStream || this.monitorGain) return;
+    const source = audio.context.createMediaStreamSource(audio.micStream);
+    const gain = audio.context.createGain();
+    gain.gain.value = this.monitorOn ? 1 : 0;
+    source.connect(gain);
+    gain.connect(audio.context.destination);
+    this.monitorSource = source; // referenced, or Chromium GCs it mid-recording
+    this.monitorGain = gain;
+  }
+
+  /** Tear the monitor chain down; never leave it live outside a recording. */
+  private disconnectMonitor(): void {
+    try {
+      this.monitorGain?.disconnect();
+      this.monitorSource?.disconnect();
+    } catch {
+      // Node or context already gone — nothing to tear down.
+    }
+    this.monitorGain = null;
+    this.monitorSource = null;
+  }
+
+  /** Enable/disable audible input monitoring; takes effect immediately. */
+  setMonitor(on: boolean): void {
+    this.monitorOn = on;
+    if (this.monitorGain) this.monitorGain.gain.value = on ? 1 : 0;
+  }
+
+  /** Latency offset (samples) resolved for the most recent record start. */
+  get latencyOffsetSamples(): number {
+    return this.recOffsetSamples;
+  }
 
   /** Open the mic and arm the recorder worklet. Start transport right after. */
   async startRecording(): Promise<void> {
     const audio = this.audio;
-    if (!audio) throw new Error('audio host not started');
+    if (!audio) throw new Error('no audio device — recording needs a working audio stack');
     await startMicInput(audio);
+    this.recOffsetSamples = this.resolveLatencyOffset(audio);
+    this.connectMonitor(audio);
     this.recChunks = [];
     this.recHandler = (event: MessageEvent): void => {
       const msg = event.data as { type?: string; left?: Float32Array; right?: Float32Array };
@@ -313,6 +432,8 @@ export class EngineHost {
     const audio = this.audio;
     if (!audio) return new Float32Array(0);
     audio.recorder.port.postMessage({ type: 'disarm' });
+    // Recording is over: the monitor must not stay wired to the speakers.
+    this.disconnectMonitor();
     // Give the worklet a beat to flush its tail chunk before detaching.
     await new Promise((resolve) => setTimeout(resolve, 60));
     if (this.recHandler) {
@@ -337,17 +458,26 @@ export class EngineHost {
   }
 
   /** Diagnostics for bug reports: is the mic wired and capturing? */
-  recorderState(): { chunks: number; ctxState: string; mic: boolean } {
+  recorderState(): {
+    chunks: number;
+    ctxState: string;
+    mic: boolean;
+    monitorConnected: boolean;
+    offsetSamples: number;
+  } {
     return {
       chunks: this.recChunks.length,
       ctxState: this.audio?.context.state ?? 'none',
       mic: !!this.audio?.micStream,
+      monitorConnected: this.monitorGain !== null,
+      offsetSamples: this.recOffsetSamples,
     };
   }
 
   dispose(): void {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
+    this.disconnectMonitor();
     this.engine = null;
   }
 }
