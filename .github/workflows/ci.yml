@@ -19,6 +19,9 @@ jobs:
         with:
           workspaces: engine
 
+      - name: ALSA dev headers (cpal native host)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
       - name: Engine tests (cargo)
         working-directory: engine
         run: cargo test --all-targets
