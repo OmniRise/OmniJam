@@ -51,6 +51,10 @@ cd engine && cargo test
 | **v0.5+** | Vocal tools, mastering presets, stem separation |
 | **Web** | Hosted OmniJam: accounts, sync, a real feed, artist profiles, collaboration. The engine is already WASM, so the studio code is the platform code |
 
+## 🔊 Audio notes
+
+- **Output device switching is a live swap.** `setSinkId` (Chromium 110+) reroutes playback on a running `AudioContext` — no transport restart, no context recreation. See `src/audio/sink.ts`.
+
 ## 📄 License
 
 [MIT](LICENSE). © 2026 Manak-hash / OmniRise
