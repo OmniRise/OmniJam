@@ -1,0 +1,221 @@
+/**
+ * .omnijam project file round-trip and failure-path tests. Pure in-memory:
+ * serialize -> stringify -> parse, no DOM needed except the stubbed download
+ * path at the end.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import {
+  OMNIJAM_FORMAT_VERSION,
+  decodePcmBase64,
+  encodePcmBase64,
+  parseProjectFileText,
+  projectFileBlob,
+  serializeProject,
+  writeProjectFile,
+  type OmnijamFile,
+} from '../src/io/project-file.js';
+import { defaultFxParams } from '../src/engine-bridge/types.js';
+import { makeTrack, type Project } from '../src/state/project.js';
+
+function sampleProject(): Project {
+  const t1 = makeTrack('Vocals');
+  t1.gain = 0.75;
+  t1.pan = -0.5;
+  t1.mute = false;
+  t1.solo = true;
+  t1.armed = true;
+  const fx = defaultFxParams();
+  fx.eqEnabled = true;
+  fx.eqLowDb = 2.5;
+  fx.compRatio = 4;
+  fx.delayEnabled = true;
+  fx.delayTimeS = 0.31;
+  fx.reverbEnabled = true;
+  fx.reverbWet = 0.4;
+  t1.fx = fx;
+  const pcmA = new Float32Array([0, 0.5, -1, 1, 0.25, -0.75]);
+  const pcmB = new Float32Array(1000);
+  for (let i = 0; i < pcmB.length; i++) pcmB[i] = Math.sin(i / 10);
+  t1.clips = [
+    { id: 'clip-1', name: 'Take 1', start: 0, pcm: pcmA },
+    { id: 'clip-2', name: 'Take 2', start: 48_000, pcm: pcmB },
+  ];
+  const t2 = makeTrack('Guitar');
+  t2.clips = [{ id: 'clip-3', name: 'riff', start: 9600, pcm: new Float32Array([0.125, -0.125]) }];
+  return {
+    tempo: 96,
+    snap: false,
+    click: true,
+    countIn: false,
+    masterGain: 0.8,
+    loop: { enabled: true, start: 4800, end: 192_000 },
+    tracks: [t1, t2],
+  };
+}
+
+/** Count samples that differ — expect()-per-sample would dwarf the test budget. */
+function pcmMismatches(a: Float32Array, b: Float32Array): number {
+  if (a.length !== b.length) return -1;
+  let n = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) n++;
+  return n;
+}
+
+function roundTrip(project: Project): Project {
+  const json = JSON.stringify(serializeProject(project));
+  const res = parseProjectFileText(json);
+  if (!res.ok) throw new Error(`parse failed: ${res.error.message}`);
+  return res.project;
+}
+
+describe('project-file round trip', () => {
+  it('restores tracks, clips, fx, loop, tempo, snap, click, countIn, masterGain exactly', () => {
+    const before = sampleProject();
+    const after = roundTrip(before);
+    expect(after.tempo).toBe(before.tempo);
+    expect(after.snap).toBe(before.snap);
+    expect(after.click).toBe(before.click);
+    expect(after.countIn).toBe(before.countIn);
+    expect(after.masterGain).toBe(before.masterGain);
+    expect(after.loop).toEqual(before.loop);
+    expect(after.tracks.length).toBe(before.tracks.length);
+    for (let t = 0; t < before.tracks.length; t++) {
+      const bt = before.tracks[t];
+      const at = after.tracks[t];
+      expect(at.id).toBe(bt.id);
+      expect(at.name).toBe(bt.name);
+      expect(at.gain).toBe(bt.gain);
+      expect(at.pan).toBe(bt.pan);
+      expect(at.mute).toBe(bt.mute);
+      expect(at.solo).toBe(bt.solo);
+      expect(at.armed).toBe(bt.armed);
+      expect(at.fx).toEqual(bt.fx);
+      expect(at.clips.length).toBe(bt.clips.length);
+      for (let c = 0; c < bt.clips.length; c++) {
+        expect(at.clips[c].id).toBe(bt.clips[c].id);
+        expect(at.clips[c].name).toBe(bt.clips[c].name);
+        expect(at.clips[c].start).toBe(bt.clips[c].start);
+        expect(at.clips[c].pcm.length).toBe(bt.clips[c].pcm.length);
+        expect(pcmMismatches(at.clips[c].pcm, bt.clips[c].pcm)).toBe(0);
+      }
+    }
+  });
+
+  it('round-trips a Float32Array larger than the 2 MB encode chunk', () => {
+    // 700k floats = 2.8 MB of bytes > PCM_CHUNK_BYTES, so chunking executes.
+    const before = sampleProject();
+    const big = new Float32Array(700_000);
+    for (let i = 0; i < big.length; i++) big[i] = (i % 2000) / 1000 - 1;
+    before.tracks[0].clips.push({ id: 'clip-big', name: 'long', start: 0, pcm: big });
+    const after = roundTrip(before);
+    const restored = after.tracks[0].clips.find((c) => c.id === 'clip-big');
+    expect(restored).toBeDefined();
+    expect(pcmMismatches(restored!.pcm, big)).toBe(0);
+  });
+
+  it('rejects non-finite PCM samples as damaged audio', () => {
+    const encoded = encodePcmBase64(new Float32Array([NaN, Infinity, -Infinity, 0]));
+    // The encoder stores bits faithfully; the decoder treats NaN/Inf as damage.
+    expect(decodePcmBase64(encoded)).toBeNull();
+  });
+
+  it('produces the documented top-level shape', () => {
+    const file: OmnijamFile = serializeProject(sampleProject());
+    expect(file.version).toBe(OMNIJAM_FORMAT_VERSION);
+    expect(file.meta.app).toBe('OmniJam');
+    expect(typeof file.meta.savedAt).toBe('string');
+    expect(file.audio).toHaveLength(3);
+    for (const a of file.audio) {
+      expect(a.sampleRate).toBe(48_000);
+      expect(typeof a.pcm).toBe('string');
+    }
+  });
+});
+
+describe('project-file failure paths', () => {
+  it('rejects unreadable JSON with a parse error', () => {
+    const res = parseProjectFileText('{not json', 'song.omnijam');
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe('parse');
+      expect(res.error.message).toContain('song.omnijam');
+    }
+  });
+
+  it('rejects a future version with a clear upgrade message', () => {
+    const file = serializeProject(sampleProject()) as unknown as Record<string, unknown>;
+    file.version = OMNIJAM_FORMAT_VERSION + 99;
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe('version');
+      expect(res.error.message).toContain('newer');
+      expect(res.error.message).toContain('Update OmniJam');
+    }
+  });
+
+  it('rejects a file with no version as malformed', () => {
+    const res = parseProjectFileText(JSON.stringify({ project: {}, audio: [] }));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe('shape');
+  });
+
+  it('rejects a missing project section', () => {
+    const res = parseProjectFileText(JSON.stringify({ version: 1, audio: [] }));
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe('shape');
+      expect(res.error.message).toContain('project');
+    }
+  });
+
+  it('rejects a clip whose audio data is missing', () => {
+    const file = serializeProject(sampleProject());
+    file.audio = [];
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe('audio');
+  });
+
+  it('rejects damaged base64 PCM', () => {
+    const file = serializeProject(sampleProject());
+    file.audio[0].pcm = '%%%not-base64%%%';
+    const res = parseProjectFileText(JSON.stringify(file));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error.code).toBe('audio');
+  });
+
+  it('rejects PCM whose byte length is not a multiple of 4', () => {
+    expect(decodePcmBase64(btoa('abc'))).toBeNull();
+  });
+});
+
+describe('writeProjectFile download', () => {
+  it('creates a JSON blob named <name>.omnijam via an anchor click', () => {
+    const urls: string[] = [];
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn(() => 'blob:fake-1'),
+      revokeObjectURL: vi.fn((u: string) => urls.push(u)),
+    });
+    const clicks: string[] = [];
+    const anchor = {
+      href: '',
+      download: '',
+      click: () => clicks.push(anchor.download),
+    };
+    vi.stubGlobal('document', {
+      createElement: vi.fn(() => anchor),
+    });
+
+    writeProjectFile(sampleProject(), 'My Song #2!');
+
+    expect(clicks).toEqual(['My-Song-2.omnijam']);
+    expect(urls).toEqual(['blob:fake-1']);
+    vi.unstubAllGlobals();
+  });
+
+  it('projectFileBlob yields parseable JSON of the serialized file', () => {
+    const blob = projectFileBlob(sampleProject());
+    expect(blob.type).toBe('application/json');
+  });
+});

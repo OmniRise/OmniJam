@@ -4,70 +4,67 @@
  */
 
 import { BLOCK_SIZE, SAMPLE_RATE, composeTimeline, projectLength, type Project, type Track } from '../state/project.js';
+import { parseWav, trimWav, wavToMono } from './wav.js';
+import { encodeFlac } from './flac.js';
 import type { ExportRequest, ExportResponse } from './export-worker.js';
 
 export type ExportFormat = 'wav16' | 'wav24' | 'mp3';
 
 /** Render the offline mixdown in the engine worker. */
 export async function renderMixdown(project: Project): Promise<Uint8Array> {
-  const len = projectLength(project.tracks, project.tempo);
-  const worker = new Worker(new URL('./export-worker.ts', import.meta.url), { type: 'module' });
-  try {
-    const request: ExportRequest = {
-      type: 'export',
-      sampleRate: SAMPLE_RATE,
-      tracks: project.tracks.length,
-      block: BLOCK_SIZE,
-      pcm: project.tracks.map((t) => composeTimeline(t, len)),
-      params: project.tracks.map((t) => ({ gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo })),
-      fx: project.tracks.map((t) => t.fx),
-      projectLen: len,
-      bits: 16,
-    };
-    return await new Promise<Uint8Array>((resolve, reject) => {
-      worker.onmessage = (event: MessageEvent<ExportResponse>) => {
-        if (event.data?.type === 'export') resolve(event.data.bytes);
-      };
-      worker.onerror = (e) => reject(new Error(e.message ?? 'export worker failed'));
-      worker.postMessage(request, request.pcm.map((p) => p.buffer));
-    });
-  } finally {
-    worker.terminate();
-  }
+  return renderWav(project, projectLength(project.tracks, project.tempo), 16);
 }
 
-/** Parse the interleaved stereo f32 mixback out of the WAV bytes. */
+/** Parse our WAV output into interleaved 16-bit stereo for the MP3 encoder. */
 export function decodeWavToInterleaved(bytes: Uint8Array): { data: Int16Array; sampleRate: number } {
-  // Minimal RIFF parse for our own 16-bit PCM writer output.
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let pos = 12;
-  let sampleRate = SAMPLE_RATE;
-  let dataOffset = -1;
-  let dataLength = 0;
-  while (pos + 8 <= bytes.length) {
-    const id = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
-    const size = view.getUint32(pos + 4, true);
-    if (id === 'fmt ') {
-      sampleRate = view.getUint32(pos + 12, true);
-    } else if (id === 'data') {
-      dataOffset = pos + 8;
-      dataLength = size;
-    }
-    pos += 8 + size + (size % 2);
+  const info = parseWav(bytes);
+  if (info.bits !== 16) throw new Error('MP3 encode needs 16-bit source audio');
+  const src = new Int16Array(info.data.buffer, info.data.byteOffset, Math.floor(info.data.length / 2));
+  if (info.channels === 2) return { data: new Int16Array(src), sampleRate: info.sampleRate };
+  // Mono source: duplicate the channel for the stereo MP3 encoder.
+  const half = src.length;
+  const out = new Int16Array(half * 2);
+  for (let i = 0; i < half; i++) {
+    out[2 * i] = src[i];
+    out[2 * i + 1] = src[i];
   }
-  if (dataOffset < 0) throw new Error('no data chunk in WAV');
-  const int16 = new Int16Array(bytes.buffer, bytes.byteOffset + dataOffset, dataLength / 2);
-  return { data: int16, sampleRate };
+  return { data: out, sampleRate: info.sampleRate };
 }
 
-/** Encode interleaved 16-bit PCM to MP3 at 320 kbps (lamejs). */
+/** Parse our WAV output into planar float channels for the FLAC encoder. */
+export function decodeWavToPlanarFloat(bytes: Uint8Array): { left: Float32Array; right: Float32Array } {
+  const info = parseWav(bytes);
+  if (info.channels !== 1 && info.channels !== 2) throw new Error('FLAC encode needs mono/stereo source audio');
+  const bytesPer = info.bits / 8;
+  const frames = info.frames;
+  const view = new DataView(info.data.buffer, info.data.byteOffset, info.data.byteLength);
+  const scale = info.bits === 24 ? 8388607 : 32767;
+  const left = new Float32Array(frames);
+  const right = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) {
+    const base = i * info.channels * bytesPer;
+    left[i] = readSigned(view, base, bytesPer) / scale;
+    right[i] = info.channels === 2 ? readSigned(view, base + bytesPer, bytesPer) / scale : left[i];
+  }
+  return { left, right };
+}
+
+/** Signed little-endian sample read at byte offset (16- or 24-bit). */
+function readSigned(view: DataView, off: number, bytesPer: number): number {
+  if (bytesPer === 2) return view.getInt16(off, true);
+  const v = view.getUint8(off) | (view.getUint8(off + 1) << 8) | (view.getUint8(off + 2) << 16);
+  return v << 8 >> 8;
+}
+
+/** Encode interleaved 16-bit PCM to MP3 (lamejs). */
 export async function encodeMp3(
   interleaved: Int16Array,
   sampleRate: number,
   onProgress?: (frac: number) => void,
+  kbps = 320,
 ): Promise<Uint8Array> {
   const lamejs = await import('@breezystack/lamejs');
-  const encoder = new lamejs.Mp3Encoder(2, sampleRate, 320);
+  const encoder = new lamejs.Mp3Encoder(2, sampleRate, kbps);
   const half = Math.floor(interleaved.length / 2);
   const left = new Int16Array(half);
   const right = new Int16Array(half);
@@ -121,6 +118,20 @@ export async function exportProject(
 }
 
 async function renderWavBits(project: Project, len: number, bits: 16 | 24 | 32): Promise<Uint8Array> {
+  return renderWav(project, len, bits);
+}
+
+/**
+ * Render `len` samples through the engine worker as WAV bytes.
+ * `soloTrack` renders one track in isolation (its own params, all others
+ * muted, mute/solo flags ignored) — the stems export path.
+ */
+async function renderWav(
+  project: Project,
+  len: number,
+  bits: 16 | 24 | 32,
+  soloTrack?: number,
+): Promise<Uint8Array> {
   const worker = new Worker(new URL('./export-worker.ts', import.meta.url), { type: 'module' });
   try {
     const request: ExportRequest = {
@@ -129,7 +140,12 @@ async function renderWavBits(project: Project, len: number, bits: 16 | 24 | 32):
       tracks: project.tracks.length,
       block: BLOCK_SIZE,
       pcm: project.tracks.map((t) => composeTimeline(t, len)),
-      params: project.tracks.map((t) => ({ gain: t.gain, pan: t.pan, mute: t.mute, solo: t.solo })),
+      params: project.tracks.map((t, i) => ({
+        gain: t.gain,
+        pan: t.pan,
+        mute: soloTrack === undefined ? t.mute : i !== soloTrack,
+        solo: soloTrack === undefined ? t.solo : false,
+      })),
       fx: project.tracks.map((t) => t.fx),
       projectLen: len,
       bits,
@@ -154,6 +170,131 @@ export function downloadBytes(bytes: Uint8Array, filename: string): void {
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+// ----- export dialog pipeline -----
+
+export type ExportSource = 'master' | 'stems';
+export type ExportRange = 'all' | 'loop';
+export type DialogFormat = 'wav16' | 'wav24' | 'mp3-128' | 'mp3-192' | 'mp3-320' | 'flac16' | 'flac24';
+export type ExportChannels = 'stereo' | 'mono';
+
+export interface ExportOptions {
+  source: ExportSource;
+  range: ExportRange;
+  format: DialogFormat;
+  channels: ExportChannels;
+  baseName: string;
+}
+
+export interface ExportedFile {
+  name: string;
+  bytes: Uint8Array;
+}
+
+export interface ExportProgress {
+  /** 0..1, or -1 while indeterminate (single offline render). */
+  frac: number;
+  label: string;
+}
+
+const slug = (name: string): string =>
+  name.toLowerCase().replace(/[^a-z0-9-_]+/g, '-').replace(/^-+|-+$/g, '') || 'track';
+
+const FORMAT_META: Record<DialogFormat, { ext: string; bits: 16 | 24; kbps: number }> = {
+  'wav16': { ext: 'wav', bits: 16, kbps: 0 },
+  'wav24': { ext: 'wav', bits: 24, kbps: 0 },
+  'mp3-128': { ext: 'mp3', bits: 16, kbps: 128 },
+  'mp3-192': { ext: 'mp3', bits: 16, kbps: 192 },
+  'mp3-320': { ext: 'mp3', bits: 16, kbps: 320 },
+  'flac16': { ext: 'flac', bits: 16, kbps: 0 },
+  'flac24': { ext: 'flac', bits: 24, kbps: 0 },
+};
+
+/** Rough output size for the dialog footer. */
+export function estimateExportBytes(opts: ExportOptions, durationSec: number): number {
+  if (opts.format.startsWith('mp3')) {
+    return Math.ceil((FORMAT_META[opts.format].kbps * 1000 * durationSec) / 8);
+  }
+  const bits = opts.format === 'wav24' || opts.format === 'flac24' ? 24 : 16;
+  const ch = opts.channels === 'mono' ? 1 : 2;
+  // FLAC is lossless compressed; ~60% of raw PCM is a decent ballpark.
+  const flacFactor = opts.format.startsWith('flac') ? 0.6 : 1;
+  return Math.ceil((durationSec * SAMPLE_RATE * ch * (bits / 8) + 44) * flacFactor);
+}
+
+/**
+ * Full export for the dialog: master mixdown or per-track stems, optional
+ * loop-range trim, stereo/mono, WAV 16/24 or MP3 at the chosen bitrate.
+ * Non-destructive: renders copies through the engine, never touches the
+ * project. Reports progress; checks `aborted` between files.
+ */
+export async function exportProjectEx(
+  project: Project,
+  opts: ExportOptions,
+  onProgress: (p: ExportProgress) => void,
+  aborted: () => boolean,
+): Promise<{ files: ExportedFile[]; skipped: string[] }> {
+  const meta = FORMAT_META[opts.format];
+  const len = projectLength(project.tracks, project.tempo);
+  const useLoop = opts.range === 'loop' && project.loop.end > project.loop.start;
+  const rangeEnd = useLoop ? project.loop.end : len;
+  const rangeStart = useLoop ? project.loop.start : 0;
+  const targets =
+    opts.source === 'stems'
+      ? project.tracks.map((t, i) => ({ i, name: t.name })).filter(({ i }) => project.tracks[i].clips.length > 0)
+      : [{ i: -1, name: 'mixdown' }];
+  const skipped =
+    opts.source === 'stems'
+      ? project.tracks.filter((t) => t.clips.length === 0).map((t) => t.name)
+      : [];
+  const files: ExportedFile[] = [];
+
+  for (let n = 0; n < targets.length; n++) {
+    if (aborted()) throw new Error('Export cancelled');
+    const target = targets[n];
+    const label =
+      target.i === -1 ? 'Rendering mixdown…' : `Rendering ${target.name} (${n + 1}/${targets.length})…`;
+    onProgress({ frac: targets.length === 1 ? -1 : n / targets.length, label });
+    let bytes = await renderWav(project, rangeEnd, meta.bits, target.i === -1 ? undefined : target.i);
+    if (useLoop) {
+      onProgress({ frac: targets.length === 1 ? -1 : (n + 0.35) / targets.length, label: 'Trimming to loop range…' });
+      bytes = trimWav(bytes, rangeStart, rangeEnd);
+    }
+    if (opts.channels === 'mono') {
+      onProgress({ frac: targets.length === 1 ? -1 : (n + 0.6) / targets.length, label: 'Downmixing to mono…' });
+      bytes = wavToMono(bytes);
+    }
+    if (aborted()) throw new Error('Export cancelled');
+    const name =
+      target.i === -1 ? `${opts.baseName}.${meta.ext}` : `${opts.baseName}-${slug(target.name)}.${meta.ext}`;
+    if (meta.ext === 'mp3') {
+      onProgress({ frac: targets.length === 1 ? 0 : (n + 0.7) / targets.length, label: `Encoding MP3 (${meta.kbps} kbps)…` });
+      const { data, sampleRate } = decodeWavToInterleaved(bytes);
+      bytes = await encodeMp3(data, sampleRate, (f) => {
+        const base = targets.length === 1 ? 0 : (n + 0.7) / targets.length;
+        const span = targets.length === 1 ? 1 : 0.3 / targets.length;
+        onProgress({ frac: base + f * span, label: `Encoding MP3 (${meta.kbps} kbps)…` });
+      }, meta.kbps);
+    }
+    if (meta.ext === 'flac') {
+      onProgress({ frac: targets.length === 1 ? 0 : (n + 0.7) / targets.length, label: `Encoding FLAC (${meta.bits}-bit)…` });
+      const planar = decodeWavToPlanarFloat(bytes);
+      bytes = await encodeFlac(planar, {
+        bitsPerSample: meta.bits,
+        level: 5,
+        onProgress: (f) => {
+          const base = targets.length === 1 ? 0 : (n + 0.7) / targets.length;
+          const span = targets.length === 1 ? 1 : 0.3 / targets.length;
+          onProgress({ frac: base + f * span, label: `Encoding FLAC (${meta.bits}-bit)…` });
+        },
+      });
+    }
+    if (aborted()) throw new Error('Export cancelled');
+    files.push({ name, bytes });
+  }
+  onProgress({ frac: 1, label: `Done — ${files.length} file${files.length === 1 ? '' : 's'}` });
+  return { files, skipped };
 }
 
 export type { Track };

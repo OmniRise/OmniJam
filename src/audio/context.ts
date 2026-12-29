@@ -28,8 +28,17 @@ export interface EngineAudio {
 const WORKLET_URL = new URL('./worklet-processor.js', import.meta.url);
 
 /** Create the audio context, load the worklets and wire the transport. */
-export async function startEngineAudio(): Promise<EngineAudio> {
-  const context = new AudioContext({ latencyHint: 'interactive', sampleRate: 48_000 });
+export async function startEngineAudio(preferProjectRate = true): Promise<EngineAudio> {
+  let context: AudioContext;
+  try {
+    context = new AudioContext({
+      latencyHint: 'interactive',
+      ...(preferProjectRate ? { sampleRate: 48_000 } : {}),
+    });
+  } catch {
+    // Some devices/browser states refuse a forced rate — use the native one.
+    context = new AudioContext({ latencyHint: 'interactive' });
+  }
   await context.audioWorklet.addModule(WORKLET_URL.href);
 
   const node = new AudioWorkletNode(context, 'omnijam-engine', {

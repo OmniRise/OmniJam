@@ -6,8 +6,14 @@
 import type { FxParams, TrackParams } from '../engine-bridge/types.js';
 import { defaultFxParams } from '../engine-bridge/types.js';
 
-/** Fixed project sample rate; the AudioContext is created at this rate. */
-export const SAMPLE_RATE = 48_000;
+/** Fixed project sample rate; the AudioContext is created at this rate.
+ * Falls back to the device-native rate at boot when 48 kHz is refused; every
+ * consumer reads this binding at runtime, so the whole project domain moves
+ * with it. */
+export let SAMPLE_RATE = 48_000;
+export function setSampleRate(rate: number): void {
+  SAMPLE_RATE = Math.max(8000, Math.min(192_000, Math.round(rate)));
+}
 /** DSP block size (frames) — matches the AudioWorklet quantum. */
 export const BLOCK_SIZE = 128;
 /** Engine tracks fixed at graph-build time; UI allows adding up to this. */
@@ -103,6 +109,20 @@ export const projectLength = (tracks: Track[], tempo: number): number => {
   let len = samplesPerBar(tempo);
   for (const t of tracks) len = Math.max(len, trackEnd(t));
   return len;
+};
+
+/**
+ * True when both lists hold the SAME clip objects (identity). Every clip
+ * edit in this app is immutable — move/split/import/undo all replace the
+ * clip object — so identity is a sound signal for "timeline content
+ * unchanged". Used by the engine-push memoization to skip recompose.
+ */
+export const sameClipList = (a: Clip[], b: Clip[]): boolean => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 };
 
 /**

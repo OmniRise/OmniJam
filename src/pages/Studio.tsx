@@ -9,16 +9,55 @@ import {
   projectLength,
   SAMPLE_RATE,
   samplesPerBar,
+  sameClipList,
   snapToGrid,
   splitClipAt,
+  type Clip,
   type Project,
   type Track,
 } from '../state/project.js';
 import { TimelineView, TRACK_HEIGHT } from '../canvas/timeline.js';
 import { EngineHost } from '../audio/playback.js';
+import {
+  applySink,
+  attachSinkGestureRetry,
+  isGestureBlocked,
+  isSinkSupported,
+  listAudioOutputs,
+  loadStoredSinkId,
+  resolveStoredSinkId,
+  saveSinkId,
+  type OutputDevice,
+} from '../audio/sink.js';
 import { downmix, isAudioFile } from '../io/import.js';
-import { downloadBytes, exportProject, type ExportFormat } from '../io/export.js';
+import { ExportDialog } from './ExportDialog.js';
+import {
+  canRedo,
+  canUndo,
+  futureLength,
+  pastLength,
+  pushHistory,
+  redo as redoHistory,
+  undo as undoHistory,
+} from '../state/history.js';
+import {
+  AUTOSAVE_DEBOUNCE_MS,
+  AUTOSAVE_SLOT,
+  initStorage,
+  listSlots,
+  loadProject,
+  restoreProject,
+  saveProject,
+  setStorageNotifier,
+  type SlotInfo,
+} from '../io/storage.js';
+import { readProjectFile, writeProjectFile } from '../io/project-file.js';
+import { SlotMenu, slotDisplayName, type MenuMode } from './SlotMenu.js';
+import type { ChangeEvent } from 'react';
 import type { FxParams } from '../engine-bridge/types.js';
+
+/** The Autosaved note yields the status line to action feedback for this long. */
+const AUTOSAVE_STATUS_YIELD_MS = 4500;
 
 /** OmniJam Studio — the DAW screen. Phase P2: playback, timeline, import, export, mixer, FX. */
 export default function Studio() {
@@ -28,13 +67,57 @@ export default function Studio() {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [selTrack, setSelTrack] = useState(0);
   const [fxOpen, setFxOpen] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [exportFormat, setExportFormat] = useState<ExportFormat>('wav16');
+  const [exportOpen, setExportOpen] = useState(false);
   const [recording, setRecording] = useState(false);
+  /** Desired input-monitor state; the engine only wires it during an active recording. */
+  const [monitorOn, setMonitorOn] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [dropHint, setDropHint] = useState<{ track: number; x: number; name: string } | null>(null);
   const [status, setStatus] = useState('Loading engine…');
+  // Output device picker. Probed once the host is up: 'hidden' in silent
+  // mode (no AudioContext exists to retarget), 'unsupported' when the
+  // browser lacks setSinkId, 'supported' → the select drives applySink on
+  // the live context. sinkValue is the device id ACTUALLY in effect (last
+  // successful apply) — a failed apply must leave both it and the select
+  // showing the previous device.
+  const [sinkState, setSinkState] = useState<'supported' | 'unsupported' | 'hidden'>('hidden');
+  const [outputs, setOutputs] = useState<OutputDevice[]>([{ deviceId: '', label: 'System default' }]);
+  const [sinkValue, setSinkValue] = useState('');
+  /** Boot-restore pending: the persisted id awaiting a gesture-gated retry.
+   * The select keeps showing this value until the apply succeeds or is
+   * abandoned; a manual picker change clears it and detaches the retry. */
+  const sinkPendingRef = useRef<string | null>(null);
+  /** Detach fn for the boot gesture retry; null once detached for good. */
+  const sinkRetryDetachRef = useRef<(() => void) | null>(null);
+  /** Mirrors for the __oj probe hook (effect with [] deps must stay fresh). */
+  const sinkValueRef = useRef(sinkValue);
+  const sinkStateRef = useRef(sinkState);
+  /** Which topbar slot menu is open, if any. */
+  const [menu, setMenu] = useState<MenuMode | null>(null);
+  /** Slot summaries for the menus, refreshed on every open. */
+  const [slots, setSlots] = useState<SlotInfo[]>([]);
+  /** True while the boot-time "Autosave found" banner is on the status line. */
+  const [autosaveFound, setAutosaveFound] = useState(false);
+  // Recording latency compensation: 'auto' or a pinned 0-500 ms value.
+  // Mirrored to localStorage `omnijam-latency-ms` — the engine reads it at
+  // startRecording(), so a change applies to the NEXT take only.
+  const [latencyMs, setLatencyMs] = useState<string>(() => {
+    try {
+      const raw = localStorage.getItem('omnijam-latency-ms');
+      if (raw !== null && raw !== 'auto') {
+        const ms = Number(raw);
+        if (Number.isFinite(ms) && ms >= 0 && ms <= 500) return String(ms);
+      }
+    } catch {
+      // No localStorage — keep the default.
+    }
+    return 'auto';
+  });
 
   const hostRef = useRef<EngineHost | null>(null);
+  /** Result of the boot-time storage probe, so the Ready status can keep the
+   * "IDB unavailable" message visible if the probe settles first. */
+  const storageOkRef = useRef<boolean | null>(null);
   const timelineRef = useRef<TimelineView | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const posRef = useRef(0);
@@ -49,6 +132,8 @@ export default function Studio() {
   projectRef.current = project;
   recRef.current = recording;
   selectedClipRef.current = selectedClipId;
+  sinkValueRef.current = sinkValue;
+  sinkStateRef.current = sinkState;
 
   // Boot the audio host once.
   useEffect(() => {
@@ -60,12 +145,102 @@ export default function Studio() {
       .then(() => {
         if (!disposed) {
           setReady(true);
-          setStatus(host.audioMode === 'chunk' ? 'Ready (compat audio)' : 'Ready');
+          const mode = host.audioMode;
+          const base =
+            mode === 'silent'
+              ? 'Ready — no audio device (silent playback; edit + export work)'
+              : mode === 'chunk'
+                ? 'Ready (compat audio)'
+                : 'Ready';
+          // Autosave-found banner: surface it, never auto-restore over a
+          // session the user may have started — restoring is a manual Open.
+          if (storageOkRef.current === false) {
+            setStatus(`${base} — autosave unavailable (IndexedDB blocked)`);
+          } else {
+            setStatus(base);
+            void loadProject(AUTOSAVE_SLOT).then((rec) => {
+              if (!disposed && rec) {
+                setAutosaveFound(true);
+                setStatus('Autosave found — click Open to restore');
+              }
+            });
+          }
+          // Output picker capability probe. Silent mode has no context at
+          // all — the picker stays hidden. With a context, setSinkId decides
+          // supported vs disabled; enumeration fills the option list (labels
+          // arrive only post-permission, the sink module placeholders the
+          // rest).
+          const ctx = host.audioContext;
+          if (mode === 'silent' || !ctx) {
+            setSinkState('hidden');
+          } else if (isSinkSupported(ctx)) {
+            setSinkState('supported');
+            // Enumeration must settle BEFORE the restore: the staleness
+            // check compares the stored id against the real device list,
+            // and the select needs its options before it can show a value.
+            void listAudioOutputs()
+              .catch(() => [{ deviceId: '', label: 'System default' }]) // default-only fallback
+              .then((list) => {
+                setOutputs(list);
+                if (disposed) return;
+                // Boot restore, strictly after the context exists. A stored
+                // id the device list no longer knows degrades to System
+                // default and only updates the select — the stored value is
+                // never deleted (the device may come back).
+                const stored = loadStoredSinkId();
+                const target = resolveStoredSinkId(stored, list);
+                sinkPendingRef.current = target;
+                setSinkValue(target);
+                const restoreFailed = (why: string): void => {
+                  sinkRetryDetachRef.current?.(); // no-op if already detached
+                  sinkRetryDetachRef.current = null;
+                  sinkPendingRef.current = null;
+                  setSinkValue(''); // default output, select follows
+                  setStatus(`${why} — using System default`);
+                };
+                void applySink(ctx, target).then((res) => {
+                  if (disposed) return;
+                  if (res.status === 'ok') {
+                    sinkPendingRef.current = null;
+                  } else if (isGestureBlocked(res)) {
+                    // Chromium refused a gesture-less setSinkId on the
+                    // running context: retry on the next pointerdown. The
+                    // select keeps showing the intended value while pending.
+                    // A no-op apply (user picked another device meanwhile)
+                    // reports ok so the listener detaches without reverting
+                    // the user's newer choice.
+                    sinkRetryDetachRef.current = attachSinkGestureRetry(
+                      window,
+                      () => (sinkPendingRef.current === target ? applySink(ctx, target) : Promise.resolve({ status: 'ok' })),
+                      (r, rearmed) => {
+                        if (disposed) return;
+                        if (r.status === 'ok') {
+                          if (sinkPendingRef.current === target) sinkPendingRef.current = null;
+                        } else if (!rearmed) {
+                          restoreFailed('Saved output device refused');
+                        }
+                      },
+                      2, // two re-arms, then the blocked result is final (bounded retry chain)
+                    );
+                  } else {
+                    restoreFailed('Saved output device unavailable');
+                  }
+                });
+              });
+          } else {
+            setSinkState('unsupported');
+          }
         }
       })
-      .catch((e: unknown) => setStatus(`Engine failed: ${String(e)}`));
+      .catch((e: unknown) => {
+        setStatus(`Engine failed: ${String(e)}`);
+        setSinkState('hidden'); // no working host → nothing to retarget
+      });
     return () => {
       disposed = true;
+      sinkRetryDetachRef.current?.(); // never leave the pointerdown retry armed
+      sinkRetryDetachRef.current = null;
+      sinkPendingRef.current = null;
       host.dispose();
       hostRef.current = null;
     };
@@ -98,21 +273,59 @@ export default function Studio() {
   // Push the whole project into the engine whenever it changes. While a take
   // is being recorded the transport state (count-in click) is owned by the
   // record flow — a mid-take push would override it.
+  // Perf counters (read via __oj.perf()) measure this effect end-to-end.
+  const pushPerfRef = useRef<{ ms: number; tracks: number; recomposed: number; skipped: number }>({
+    ms: 0,
+    tracks: 0,
+    recomposed: 0,
+    skipped: 0,
+  });
+  /**
+   * Diff-memoization for the engine push. Per track we remember the clip
+   * list identity and the composed length of the last push; when both are
+   * unchanged the track's PCM in the engine is already correct, so the
+   * recompose + transfer is skipped entirely. Clip edits are immutable
+   * (sameClipList identity), so a hit is bit-identical to recomposing.
+   * Reset whenever the engine host is (re)created so boot pushes fully.
+   */
+  const pushMemoRef = useRef<{ host: unknown; entries: Map<string, { clips: Clip[]; len: number }> } | null>(null);
   useEffect(() => {
     const host = hostRef.current;
     if (!host?.ready) return;
     if (recRef.current) return;
+    const t0 = performance.now();
+    if (pushMemoRef.current?.host !== host) {
+      pushMemoRef.current = { host, entries: new Map() };
+    }
+    const entries = pushMemoRef.current.entries;
     const len = projectLength(project.tracks, project.tempo);
     host.setProjectLen(len);
     host.setTempo(project.tempo);
     host.setMasterGain(project.masterGain);
     host.setClick(project.click);
     host.setLoop(project.loop.enabled, project.loop.start, project.loop.end);
+    let recomposed = 0;
+    let skipped = 0;
     project.tracks.forEach((t, i) => {
       host.setTrackParams(i, t.gain, t.pan, t.mute, t.solo);
       host.setTrackFx(i, t.fx);
+      const entry = entries.get(t.id);
+      if (entry && entry.len === len && sameClipList(entry.clips, t.clips)) {
+        skipped += 1;
+        return;
+      }
       host.setTrackPcm(i, composeTimeline(t, len));
+      entries.set(t.id, { clips: t.clips, len });
+      recomposed += 1;
     });
+    // Prune entries of removed tracks (bounded by the live track set).
+    if (entries.size > project.tracks.length) {
+      const live = new Set(project.tracks.map((t) => t.id));
+      for (const id of Array.from(entries.keys())) {
+        if (!live.has(id)) entries.delete(id);
+      }
+    }
+    pushPerfRef.current = { ms: performance.now() - t0, tracks: project.tracks.length, recomposed, skipped };
   }, [project, ready]);
 
   // Timeline canvas lifecycle.
@@ -125,7 +338,7 @@ export default function Studio() {
         moveClip(clipId, fromIdx, toIdx, newStart),
       onSelect: (clipId) => setSelectedClipId(clipId),
       onLoopRegion: (start, end) =>
-        setProject((p) => ({ ...p, loop: { ...p.loop, enabled: true, start, end } })),
+        mutateProject((p) => ({ ...p, loop: { ...p.loop, enabled: true, start, end } }), 'loop'),
     });
     timelineRef.current = view;
     return () => {
@@ -139,6 +352,47 @@ export default function Studio() {
     timelineRef.current?.update(project.tracks, project.tempo, project.snap, project.loop);
   }, [project]);
 
+  // Storage boot: route storage failures to the status line and probe the
+  // database once. Both degrade to messages — boot never throws on IDB.
+  useEffect(() => {
+    setStorageNotifier((msg) => setStatus(msg));
+    void initStorage().then((ok) => {
+      storageOkRef.current = ok;
+    });
+  }, []);
+
+  // Rolling autosave: 5s debounce after any project change. The initial
+  // mount render is skipped (nothing changed yet).
+  const firstProjectRender = useRef(true);
+  // Status-line priority: action feedback (Imported/Exported/errors/…) owns
+  // the line; the rolling 'Autosaved hh:mm:ss' note may only take over once
+  // the last non-autosave status has had the line to itself for a while.
+  const actionStatusAtRef = useRef(0);
+  useEffect(() => {
+    if (!/^Autosaved/.test(status)) actionStatusAtRef.current = Date.now();
+  }, [status]);
+  useEffect(() => {
+    if (firstProjectRender.current) {
+      firstProjectRender.current = false;
+      return;
+    }
+    const timer = setTimeout(() => {
+      void saveProject(AUTOSAVE_SLOT, projectRef.current, 'Autosave').then((ok) => {
+        if (ok) {
+          // A fresh autosave means this session now owns the autosave slot —
+          // the boot banner no longer applies.
+          setAutosaveFound(false);
+          // Yield the status line to action feedback: never overwrite a
+          // fresh Imported/Exported/error note with the rolling timestamp.
+          if (Date.now() - actionStatusAtRef.current > AUTOSAVE_STATUS_YIELD_MS) {
+            setStatus(`Autosaved ${new Date().toLocaleTimeString()}`);
+          }
+        }
+      });
+    }, AUTOSAVE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [project]);
+
   // Read-only debug handle for headless feature probes (and pasting into the
   // console when reporting bugs). Not a public API.
   useEffect(() => {
@@ -148,18 +402,78 @@ export default function Studio() {
       posText: () => posLabelRef.current?.textContent ?? null,
       selected: () => selectedClipRef.current,
       recState: () => hostRef.current?.recorderState() ?? null,
+      history: () => ({ pastLength: pastLength(), futureLength: futureLength() }),
+      sink: () => ({ state: sinkStateRef.current, value: sinkValueRef.current, pending: sinkPendingRef.current }),
+      storage: { list: () => listSlots(), load: (slot: string) => loadProject(slot), restore: (slot: string) => restoreProject(slot) },
+      perf: () => ({
+        push: { ...pushPerfRef.current },
+        frames: timelineRef.current ? timelineRef.current.perf() : null,
+      }),
+      inject: (p: Project) => {
+        applyRestoredProject(p, 'probe');
+      },
     };
   }, []);
 
-  const mutateTrack = (idx: number, fn: (t: Track) => Track): void => {
-    setProject((p) => ({
-      ...p,
-      tracks: p.tracks.map((t, i) => (i === idx ? fn({ ...t, clips: [...t.clips] }) : t)),
-    }));
+  /**
+   * The ONLY mutation path for project state in Studio. Snapshots the
+   * current project into the undo history (pushHistory coalesces rapid
+   * repeats of the same actionKey within 600ms into one step), then
+   * applies `fn`. Snapshot + push run OUTSIDE the setProject updater:
+   * StrictMode double-invokes updaters in dev, which would push twice.
+   * Handlers read projectRef.current (kept fresh on every render), so
+   * imports/record pushes land exactly once, at completion.
+   */
+  const mutateProject = (fn: (p: Project) => Project, actionKey?: string): void => {
+    pushHistory(projectRef.current, actionKey);
+    setProject((p) => fn(p));
+  };
+
+  /**
+   * Restore the previous/next history snapshot. The history module owns the
+   * stacks (undo pushes the current state onto `future`, redo moves it back
+   * onto `past` WITHOUT clearing the rest of the future), so these just
+   * apply the returned snapshot via plain setProject — deliberately NOT
+   * mutateProject, which would pushHistory and corrupt the stacks.
+   *
+   * TRANSPORT SAFETY (stop-on-undo v1): an undo/redo while the transport is
+   * PLAYING stops playback cleanly first (host.stop() pauses the engine
+   * clock and flushes queued audio/voices) BEFORE the restored snapshot is
+   * applied — the [project] effect then re-pushes the restored state into
+   * the now-idle engine. v1 never hot-swaps project audio mid-playback, and
+   * never force-stops an idle transport (only stops when isPlaying()).
+   * Keep-playing from the wall-clock position is a FUTURE improvement — its
+   * caveat: the restored snapshot may lack the audio of the clips that were
+   * playing (they may have been deleted or moved), so v1 prefers a clean
+   * stop over continuity. During an active recording take the transport is
+   * owned by the record flow, so undo/redo is a no-op until the take lands.
+   */
+  const doUndo = (): void => {
+    if (recRef.current || !canUndo()) return;
+    if (hostRef.current?.isPlaying()) hostRef.current.stop();
+    const restored = undoHistory(projectRef.current);
+    if (restored) setProject(restored);
+  };
+
+  const doRedo = (): void => {
+    if (recRef.current || !canRedo()) return;
+    if (hostRef.current?.isPlaying()) hostRef.current.stop();
+    const restored = redoHistory(projectRef.current);
+    if (restored) setProject(restored);
+  };
+
+  const mutateTrack = (idx: number, fn: (t: Track) => Track, actionKey?: string): void => {
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((t, i) => (i === idx ? fn({ ...t, clips: [...t.clips] }) : t)),
+      }),
+      actionKey,
+    );
   };
 
   const moveClip = (clipId: string, fromIdx: number, toIdx: number, newStart: number): void => {
-    setProject((p) => {
+    mutateProject((p) => {
       const clip = p.tracks[fromIdx]?.clips.find((c) => c.id === clipId);
       if (!clip) return p;
       const start = snapToGrid(newStart, p.tempo, p.snap);
@@ -173,25 +487,97 @@ export default function Studio() {
           return t;
         }),
       };
-    });
+    }, 'clip-move');
   };
 
   const addTrack = (): void => {
-    setProject((p) => {
+    mutateProject((p) => {
       if (p.tracks.length >= MAX_TRACKS) return p;
       return { ...p, tracks: [...p.tracks, makeTrack(`Track ${p.tracks.length + 1}`)] };
-    });
+    }, 'add-track');
   };
 
   const removeTrack = (idx: number): void => {
-    setProject((p) => {
+    mutateProject((p) => {
       if (p.tracks.length <= 1) return p;
       return { ...p, tracks: p.tracks.filter((_, i) => i !== idx) };
-    });
+    }, 'remove-track');
     setSelTrack(0);
   };
 
-  const setTrackFx = (idx: number, fx: FxParams): void => mutateTrack(idx, (t) => ({ ...t, fx }));
+  const setTrackFx = (idx: number, fx: FxParams, actionKey?: string): void =>
+    mutateTrack(idx, (t) => ({ ...t, fx }), actionKey);
+
+  // ---- Save / Open slot menus -------------------------------------------
+
+  const openMenu = (m: MenuMode): void => {
+    setMenu((cur) => (cur === m ? null : m));
+    void listSlots().then((rows) => setSlots(rows));
+  };
+
+  // Click outside any menu anchor closes the open menu (Escape handled in SlotMenu).
+  useEffect(() => {
+    if (!menu) return;
+    const onDoc = (e: MouseEvent): void => {
+      if (e.target instanceof Element && !e.target.closest('.oj-menu-anchor')) setMenu(null);
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, [menu]);
+
+  /** Replace the whole live project with a restored one (slot or file). */
+  const applyRestoredProject = (p: Project, label: string): void => {
+    const clips = p.tracks.reduce((n, t) => n + t.clips.length, 0);
+    hostRef.current?.stop();
+    pushHistory(projectRef.current);
+    setProject(p);
+    setSelectedClipId(null);
+    timelineRef.current?.selectClip(null);
+    setAutosaveFound(false);
+    setMenu(null);
+    seekTo(0);
+    setStatus(`Restored ${label} — ${clips} clip${clips === 1 ? '' : 's'}, tempo ${p.tempo}`);
+  };
+
+  const onSaveSlot = (slot: string): void => {
+    const label = slotDisplayName(slot);
+    setMenu(null);
+    void saveProject(slot, projectRef.current, label).then((ok) => {
+      // Failure already reported by the storage notifier — don't overwrite it.
+      if (ok) setStatus(`Saved to ${label} — ${new Date().toLocaleTimeString()}`);
+    });
+  };
+
+  /** Download the live project as a portable .omnijam file (founder's mental model: browser autosave by default, file when you want to keep/share a project). */
+  const onSaveProjectFile = (): void => {
+    setMenu(null);
+    writeProjectFile(projectRef.current, `omnijam-${new Date().toISOString().slice(0, 10)}`);
+    setStatus('Project downloaded as .omnijam — clips, audio, FX, loop, tempo included');
+  };
+
+  const onRestoreSlot = (slot: string, label: string): void => {
+    setMenu(null);
+    setStatus(`Restoring ${label}…`);
+    void restoreProject(slot).then((p) => {
+      if (!p) {
+        setStatus(`Restore failed — ${label} slot data is missing or damaged`);
+        return;
+      }
+      applyRestoredProject(p, label);
+    });
+  };
+
+  const onOpenProjectFile = (file: File): void => {
+    setMenu(null);
+    setStatus(`Opening ${file.name}…`);
+    void readProjectFile(file).then((res) => {
+      if (!res.ok) {
+        setStatus(`Open failed — ${res.error.message}`);
+        return;
+      }
+      applyRestoredProject(res.project, file.name);
+    });
+  };
 
   /**
    * Read a picked/dropped file with a fallback: some engines (WebKitGTK in
@@ -220,17 +606,21 @@ export default function Studio() {
     return { name: file.name, pcm: downmix(buffer), duration: buffer.duration };
   };
 
-  /** Import one file onto the selected track at `start` (snapped). Returns null on failure. */
-  const importAudioFile = async (file: File, start: number): Promise<number | null> => {
+  /** Import one file onto a track at `start` (snapped). Returns null on failure. */
+  const importAudioFile = async (file: File, start: number, trackOverride?: number): Promise<number | null> => {
     try {
       setStatus(`Decoding ${file.name}…`);
       const { name, pcm, duration } = await decodeFile(file);
       const startSample = snapToGrid(start, projectRef.current.tempo, projectRef.current.snap);
-      const idx = Math.min(selTrack, projectRef.current.tracks.length - 1);
-      mutateTrack(idx, (t) => ({
-        ...t,
-        clips: [...t.clips, { id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name, start: startSample, pcm }],
-      }));
+      const idx = Math.min(trackOverride ?? selTrack, projectRef.current.tracks.length - 1);
+      mutateTrack(
+        idx,
+        (t) => ({
+          ...t,
+          clips: [...t.clips, { id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, name, start: startSample, pcm }],
+        }),
+        'import',
+      );
       setStatus(`Imported ${name} (${duration.toFixed(1)}s) → ${projectRef.current.tracks[idx]?.name ?? 'track'}`);
       return startSample + pcm.length;
     } catch (e: unknown) {
@@ -244,8 +634,9 @@ export default function Studio() {
     await importAudioFile(file, posRef.current);
   };
 
-  /** Drop zone: import every dropped audio file back-to-back from the playhead. */
-  const onDropFiles = async (files: FileList): Promise<void> => {
+  /** Drop zone: import every dropped audio file onto the track under the cursor,
+   * starting at the snapped bar/beat under the cursor. */
+  const onDropFiles = async (files: FileList, dropTrack: number, startSample: number): Promise<void> => {
     if (files.length === 0) {
       setStatus('Drop registered but no file reached the app — use the Import button');
       return;
@@ -255,39 +646,72 @@ export default function Studio() {
       setStatus(`Not an audio file: ${Array.from(files).map((f) => f.name).join(', ')}`);
       return;
     }
-    let cursor: number | null = posRef.current;
+    const idx = Math.min(dropTrack, projectRef.current.tracks.length - 1);
+    let cursor: number | null = Math.max(0, startSample);
     for (const f of audio) {
       if (cursor === null) break;
-      cursor = await importAudioFile(f, cursor);
+      cursor = await importAudioFile(f, cursor, idx);
     }
+  };
+
+  /** Track index + snapped start sample under a drop point (scroll-aware). */
+  const dropTargetAt = (wrap: HTMLElement, canvas: HTMLCanvasElement, clientX: number, clientY: number): { track: number; start: number; x: number } => {
+    const rect = wrap.getBoundingClientRect();
+    const y = clientY - rect.top + wrap.scrollTop;
+    const track = Math.max(
+      0,
+      Math.min(Math.floor(y / TRACK_HEIGHT), projectRef.current.tracks.length - 1),
+    );
+    const raw = timelineRef.current?.sampleForX(clientX - canvas.getBoundingClientRect().left) ?? 0;
+    const start = Math.max(0, snapToGrid(raw, projectRef.current.tempo, projectRef.current.snap));
+    return { track, start, x: timelineRef.current?.xForSample(start) ?? 0 };
   };
 
   const onExport = async (): Promise<void> => {
     const host = hostRef.current;
     if (!host) return;
     host.stop();
-    setExporting(true);
-    setStatus('Rendering mixdown…');
-    try {
-      const { bytes, ext } = await exportProject(projectRef.current, exportFormat, setStatus);
-      downloadBytes(bytes, `omnijam-mixdown.${ext}`);
-      setStatus(`Exported omnijam-mixdown.${ext} (${(bytes.length / 1024 / 1024).toFixed(1)} MB)`);
-    } catch (e: unknown) {
-      setStatus(`Export failed: ${String(e)}`);
-    } finally {
-      setExporting(false);
-    }
+    setExportOpen(true);
   };
 
   const deleteSelectedClip = (): void => {
     const clipId = selectedClipRef.current;
     if (!clipId) return;
-    setProject((p) => ({
-      ...p,
-      tracks: p.tracks.map((t) => ({ ...t, clips: t.clips.filter((c) => c.id !== clipId) })),
-    }));
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((t) => ({ ...t, clips: t.clips.filter((c) => c.id !== clipId) })),
+      }),
+      'clip-delete',
+    );
     timelineRef.current?.selectClip(null);
     setSelectedClipId(null);
+  };
+
+  // Output device swap on the LIVE context. applySink never throws — every
+  // rejection lands in the status line and the select reverts to the device
+  // actually in effect. The transport is never stopped: setSinkId reroutes
+  // audio mid-run on the existing context.
+  const changeOutput = (e: ChangeEvent<HTMLSelectElement>): void => {
+    const select = e.currentTarget;
+    const deviceId = select.value;
+    const ctx = hostRef.current?.audioContext;
+    if (!ctx) return;
+    const effective = sinkValue;
+    void applySink(ctx, deviceId).then((res) => {
+      if (res.status === 'ok') {
+        // Persist only on success. A pending boot retry is now obsolete —
+        // the user's choice wins, so detach it before it can fire late.
+        sinkRetryDetachRef.current?.();
+        sinkRetryDetachRef.current = null;
+        sinkPendingRef.current = null;
+        setSinkValue(deviceId);
+        saveSinkId(deviceId); // '' for System default — explicit, never deleted
+      } else {
+        setStatus('output device rejected — keeping current output');
+        select.value = effective; // revert the DOM now; audio keeps playing
+      }
+    });
   };
 
   const splitSelectedClip = (): void => {
@@ -305,14 +729,17 @@ export default function Studio() {
       return;
     }
     const trackId = hostTrack.id;
-    setProject((p) => ({
-      ...p,
-      tracks: p.tracks.map((t) =>
-        t.id === trackId
-          ? { ...t, clips: [...t.clips.filter((c) => c.id !== clip.id), ...parts] }
-          : t,
-      ),
-    }));
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((t) =>
+          t.id === trackId
+            ? { ...t, clips: [...t.clips.filter((c) => c.id !== clip.id), ...parts] }
+            : t,
+        ),
+      }),
+      'clip-split',
+    );
     // The old clip id no longer exists — drop the stale selection.
     timelineRef.current?.selectClip(null);
     setSelectedClipId(null);
@@ -337,7 +764,7 @@ export default function Studio() {
     let idx = projectRef.current.tracks.findIndex((t) => t.armed);
     if (idx < 0) {
       idx = Math.min(selTrack, projectRef.current.tracks.length - 1);
-      mutateTrack(idx, (t) => ({ ...t, armed: true }));
+      mutateTrack(idx, (t) => ({ ...t, armed: true }), 'track-arm');
     }
     const startPos = Math.max(0, Math.floor(posRef.current));
     const trim = projectRef.current.countIn ? samplesPerBar(projectRef.current.tempo) : 0;
@@ -355,6 +782,11 @@ export default function Studio() {
       setStatus(`Mic failed: ${String(e)}`);
       return;
     }
+    // The engine resolved the offset at startRecording() — report it now that
+    // it is applied. ms via the live SAMPLE_RATE binding (= ctx.sampleRate).
+    const latMs = Math.round((host.latencyOffsetSamples / SAMPLE_RATE) * 1000);
+    const latLabel = latencyMs === 'auto' ? `auto (${latMs}ms)` : `${latencyMs}ms`;
+    setStatus(`${trim > 0 ? 'Recording (count-in click)…' : 'Recording…'} · latency offset: ${latLabel}`);
     host.setClick(true, 0.7);
     host.play(startPos);
   };
@@ -369,25 +801,33 @@ export default function Studio() {
     host.setSuppressAutoStop(false);
     recInfoRef.current = null;
     setRecording(false);
-    const start = info.startPos + info.trim;
+    // Output latency compensation: the take was captured while playback ran
+    // behind the speakers, so shift it earlier by the resolved offset — but
+    // never before the count-in start. With offset 0 this is bit-identical
+    // to the old placement (startPos + trim).
+    const start = Math.max(info.startPos, info.startPos + info.trim - host.latencyOffsetSamples);
     const cut = Math.min(info.trim, pcm.length);
     const take = pcm.slice(cut);
     if (take.length < SAMPLE_RATE / 4) {
       setStatus(`Take too short (${(pcm.length / SAMPLE_RATE).toFixed(2)}s captured, ${(take.length / SAMPLE_RATE).toFixed(2)}s after count-in), discarded`);
       return;
     }
-    mutateTrack(info.idx, (t) => ({
-      ...t,
-      clips: [
-        ...t.clips,
-        {
-          id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          name: `Take ${t.clips.length + 1}`,
-          start,
-          pcm: take,
-        },
-      ],
-    }));
+    mutateTrack(
+      info.idx,
+      (t) => ({
+        ...t,
+        clips: [
+          ...t.clips,
+          {
+            id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            name: `Take ${t.clips.length + 1}`,
+            start,
+            pcm: take,
+          },
+        ],
+      }),
+      'record-take',
+    );
     setStatus(`Take on ${projectRef.current.tracks[info.idx]?.name ?? 'track'}: ${(take.length / SAMPLE_RATE).toFixed(1)}s`);
   };
 
@@ -405,6 +845,21 @@ export default function Studio() {
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === 'e' || e.key === 'E')) {
+        e.preventDefault();
+        if (!recRef.current) {
+          hostRef.current?.stop();
+          setExportOpen(true);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault();
+        doRedo();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || e.key === 'Y')) {
+        e.preventDefault();
+        doRedo();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault();
+        doUndo();
       } else if (e.key === 's' || e.key === 'S') {
         splitSelectedClip();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -416,14 +871,20 @@ export default function Studio() {
   }, []);
 
   // Keep the browser from navigating away when a file is dropped outside the
-  // timeline drop zone.
+  // timeline drop zone, and clear the hint if a drag ends elsewhere.
   useEffect(() => {
     const prevent = (e: DragEvent): void => e.preventDefault();
+    const clear = (): void => {
+      setDragOver(false);
+      setDropHint(null);
+    };
     window.addEventListener('dragover', prevent);
     window.addEventListener('drop', prevent);
+    window.addEventListener('dragend', clear);
     return () => {
       window.removeEventListener('dragover', prevent);
       window.removeEventListener('drop', prevent);
+      window.removeEventListener('dragend', clear);
     };
   }, []);
 
@@ -447,8 +908,50 @@ export default function Studio() {
           </svg>
           <span>OmniJam Studio</span>
         </div>
-        <span className="oj-status">{status}</span>
+        <span className={`oj-status${autosaveFound ? ' oj-banner' : ''}`}>{status}</span>
         <div className="oj-topbar-actions">
+          <div className="oj-menu-anchor">
+            <button
+              className="oj-btn"
+              onClick={() => openMenu('save')}
+              disabled={recording || !ready}
+              title="Save to a slot — autosave runs automatically after changes"
+            >
+              Save
+            </button>
+            {menu === 'save' && (
+              <SlotMenu
+                mode="save"
+                slots={slots}
+                onClose={() => setMenu(null)}
+                onSaveSlot={onSaveSlot}
+                onRestoreSlot={onRestoreSlot}
+                onOpenFile={onOpenProjectFile}
+                onSaveFile={onSaveProjectFile}
+              />
+            )}
+          </div>
+          <div className="oj-menu-anchor">
+            <button
+              className="oj-btn"
+              onClick={() => openMenu('open')}
+              disabled={recording || !ready}
+              title="Restore a saved slot or open a .omnijam project file"
+            >
+              Open
+            </button>
+            {menu === 'open' && (
+              <SlotMenu
+                mode="open"
+                slots={slots}
+                onClose={() => setMenu(null)}
+                onSaveSlot={onSaveSlot}
+                onRestoreSlot={onRestoreSlot}
+                onOpenFile={onOpenProjectFile}
+                onSaveFile={onSaveProjectFile}
+              />
+            )}
+          </div>
           <button className="oj-btn" onClick={() => fileRef.current?.click()}>
             Import audio
           </button>
@@ -463,19 +966,30 @@ export default function Studio() {
               e.target.value = '';
             }}
           />
-          <button className="oj-btn oj-btn-accent" onClick={() => void onExport()} disabled={exporting || recording || !ready}>
-            {exporting ? 'Exporting…' : 'Export'}
-          </button>
-          <select
-            className="oj-select"
-            value={exportFormat}
-            onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
-            title="Export format"
+          {/* Disabled state reads the live history stacks; every mutation
+              (and undo/redo itself) setProject()s, so this re-evaluates on
+              every state change. */}
+          <button
+            className="oj-btn"
+            onClick={doUndo}
+            disabled={!canUndo()}
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo"
           >
-            <option value="wav16">WAV 16-bit</option>
-            <option value="wav24">WAV 24-bit</option>
-            <option value="mp3">MP3 320k</option>
-          </select>
+            ↶
+          </button>
+          <button
+            className="oj-btn"
+            onClick={doRedo}
+            disabled={!canRedo()}
+            title="Redo (Ctrl+Shift+Z or Ctrl+Y)"
+            aria-label="Redo"
+          >
+            ↷
+          </button>
+          <button className="oj-btn oj-btn-accent" onClick={() => void onExport()} disabled={recording || !ready} title="Export mixdown or stems (Ctrl+E)">
+            Export
+          </button>
         </div>
       </header>
 
@@ -502,7 +1016,7 @@ export default function Studio() {
                   max={1.5}
                   step={0.01}
                   value={t.gain}
-                  onChange={(e) => mutateTrack(i, (tr) => ({ ...tr, gain: Number(e.target.value) }))}
+                  onChange={(e) => mutateTrack(i, (tr) => ({ ...tr, gain: Number(e.target.value) }), 'track-gain')}
                 />
               </label>
               <label className="oj-slider">
@@ -513,29 +1027,53 @@ export default function Studio() {
                   max={1}
                   step={0.02}
                   value={t.pan}
-                  onChange={(e) => mutateTrack(i, (tr) => ({ ...tr, pan: Number(e.target.value) }))}
+                  onChange={(e) => mutateTrack(i, (tr) => ({ ...tr, pan: Number(e.target.value) }), 'track-pan')}
                 />
               </label>
               <div className="oj-track-btns">
                 <button
                   className={`oj-mini${t.mute ? ' is-on' : ''}`}
-                  onClick={(e) => { e.stopPropagation(); mutateTrack(i, (tr) => ({ ...tr, mute: !tr.mute })); }}
+                  onClick={(e) => { e.stopPropagation(); mutateTrack(i, (tr) => ({ ...tr, mute: !tr.mute }), 'track-mute'); }}
                 >
                   M
                 </button>
                 <button
                   className={`oj-mini${t.solo ? ' is-on' : ''}`}
-                  onClick={(e) => { e.stopPropagation(); mutateTrack(i, (tr) => ({ ...tr, solo: !tr.solo })); }}
+                  onClick={(e) => { e.stopPropagation(); mutateTrack(i, (tr) => ({ ...tr, solo: !tr.solo }), 'track-solo'); }}
                 >
                   S
                 </button>
                 <button
                   className={`oj-mini${t.armed ? ' is-armed' : ''}`}
                   title="Arm (recording lands in the next build round)"
-                  onClick={(e) => { e.stopPropagation(); mutateTrack(i, (tr) => ({ ...tr, armed: !tr.armed })); }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (t.armed && monitorOn) {
+                      // The toggle only exists on the armed head; going back to
+                      // OFF here keeps 'default OFF' true for the next arm.
+                      setMonitorOn(false);
+                      hostRef.current?.setMonitor(false);
+                    }
+                    mutateTrack(i, (tr) => ({ ...tr, armed: !tr.armed }), 'track-arm');
+                  }}
                 >
                   R
                 </button>
+                {t.armed && (
+                  <button
+                    className={`oj-mini${monitorOn ? ' is-on' : ''}`}
+                    title="hear the armed input - headphones required, speakers will feedback"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const next = !monitorOn;
+                      setMonitorOn(next);
+                      hostRef.current?.setMonitor(next);
+                      if (next) setStatus('Monitoring ON — wear headphones; speakers will feed back');
+                    }}
+                  >
+                    monitor
+                  </button>
+                )}
                 <button
                   className={`oj-mini${i === selTrack && fxOpen ? ' is-on' : ''}`}
                   onClick={(e) => { e.stopPropagation(); setSelTrack(i); setFxOpen((v) => !v); }}
@@ -554,17 +1092,58 @@ export default function Studio() {
           className={`oj-timeline-wrap${dragOver ? ' is-dragover' : ''}`}
           onDragOver={(e) => {
             e.preventDefault();
-            if (!dragOver) setDragOver(true);
+            setDragOver(true);
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            const t = dropTargetAt(e.currentTarget, canvas, e.clientX, e.clientY);
+            setDropHint((h) => {
+              if (h && h.track === t.track && h.x === t.x) return h;
+              return {
+                track: t.track,
+                x: t.x,
+                name: projectRef.current.tracks[t.track]?.name ?? `Track ${t.track + 1}`,
+              };
+            });
           }}
-          onDragLeave={() => setDragOver(false)}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragOver(false);
+              setDropHint(null);
+            }
+          }}
           onDrop={(e) => {
             e.preventDefault();
             setDragOver(false);
-            if (e.dataTransfer.files.length > 0) void onDropFiles(e.dataTransfer.files);
+            setDropHint(null);
+            const canvas = canvasRef.current;
+            if (e.dataTransfer.files.length > 0 && canvas) {
+              const t = dropTargetAt(e.currentTarget, canvas, e.clientX, e.clientY);
+              void onDropFiles(e.dataTransfer.files, t.track, t.start);
+            }
           }}
-          title="Drop audio files here to import them"
+          title="Drop audio files — they land on the track and bar under the cursor"
         >
           <canvas ref={canvasRef} className="oj-timeline" />
+          {dropHint && (
+            <div
+              className="oj-drop-hint"
+              style={{ top: dropHint.track * TRACK_HEIGHT + 4, height: TRACK_HEIGHT - 8 }}
+            >
+              <div className="oj-drop-band" />
+              <div className="oj-drop-line" style={{ left: dropHint.x }} />
+              <span
+                className="oj-drop-chip"
+                style={{
+                  left: Math.max(
+                    4,
+                    Math.min(dropHint.x + 8, (canvasRef.current?.clientWidth ?? 0) - 96),
+                  ),
+                }}
+              >
+                {dropHint.name}
+              </span>
+            </div>
+          )}
         </div>
       </div>
 
@@ -574,7 +1153,7 @@ export default function Studio() {
             <strong>{selTrackData.name} FX</strong>
             <button className="oj-x" onClick={() => setFxOpen(false)}>×</button>
           </div>
-          <FxSliders fx={selTrackData.fx} onChange={(fx) => setTrackFx(selTrack, fx)} />
+          <FxSliders fx={selTrackData.fx} onChange={(fx, key) => setTrackFx(selTrack, fx, key)} />
         </aside>
       )}
 
@@ -604,7 +1183,7 @@ export default function Studio() {
           <input
             type="checkbox"
             checked={project.click}
-            onChange={(e) => setProject((p) => ({ ...p, click: e.target.checked }))}
+            onChange={(e) => mutateProject((p) => ({ ...p, click: e.target.checked }), 'click')}
           />
           click
         </label>
@@ -612,15 +1191,36 @@ export default function Studio() {
           <input
             type="checkbox"
             checked={project.countIn}
-            onChange={(e) => setProject((p) => ({ ...p, countIn: e.target.checked }))}
+            onChange={(e) => mutateProject((p) => ({ ...p, countIn: e.target.checked }), 'count-in')}
           />
           count-in
+        </label>
+        <label className="oj-check oj-latency" title="Recording latency compensation — shifts the take earlier by the output round-trip. Applies to the NEXT take.">
+          <span>Latency</span>
+          <select
+            value={latencyMs}
+            onChange={(e) => {
+              setLatencyMs(e.target.value);
+              try {
+                localStorage.setItem('omnijam-latency-ms', e.target.value);
+              } catch {
+                // No localStorage — the in-session value still applies.
+              }
+            }}
+          >
+            <option value="auto">auto</option>
+            {[0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500].map((ms) => (
+              <option key={ms} value={String(ms)}>
+                {ms} ms
+              </option>
+            ))}
+          </select>
         </label>
         <label className="oj-check">
           <input
             type="checkbox"
             checked={project.snap}
-            onChange={(e) => setProject((p) => ({ ...p, snap: e.target.checked }))}
+            onChange={(e) => mutateProject((p) => ({ ...p, snap: e.target.checked }), 'snap')}
           />
           snap
         </label>
@@ -628,7 +1228,7 @@ export default function Studio() {
           <input
             type="checkbox"
             checked={project.loop.enabled}
-            onChange={(e) => setProject((p) => ({ ...p, loop: { ...p.loop, enabled: e.target.checked } }))}
+            onChange={(e) => mutateProject((p) => ({ ...p, loop: { ...p.loop, enabled: e.target.checked } }), 'loop')}
           />
           loop
         </label>
@@ -640,7 +1240,7 @@ export default function Studio() {
             max={300}
             value={project.tempo}
             onChange={(e) =>
-              setProject((p) => ({ ...p, tempo: Math.max(20, Math.min(300, Number(e.target.value) || 120)) }))
+              mutateProject((p) => ({ ...p, tempo: Math.max(20, Math.min(300, Number(e.target.value) || 120)) }), 'tempo')
             }
           />
         </label>
@@ -652,9 +1252,26 @@ export default function Studio() {
             max={1.5}
             step={0.01}
             value={project.masterGain}
-            onChange={(e) => setProject((p) => ({ ...p, masterGain: Number(e.target.value) }))}
+            onChange={(e) => mutateProject((p) => ({ ...p, masterGain: Number(e.target.value) }), 'master-gain')}
           />
         </label>
+        {sinkState !== 'hidden' && (
+          <label className="oj-slider oj-out">
+            <span>Out</span>
+            <select
+              value={sinkValue}
+              disabled={sinkState === 'unsupported'}
+              title={sinkState === 'unsupported' ? 'not supported in this browser' : undefined}
+              onChange={changeOutput}
+            >
+              {outputs.map((d) => (
+                <option key={d.deviceId === '' ? 'system-default' : d.deviceId} value={d.deviceId}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="oj-zoom">
           <button
             className="oj-mini"
@@ -673,52 +1290,66 @@ export default function Studio() {
         </div>
         <span className="oj-len">{formatPosition(projectLen, project.tempo)}</span>
       </footer>
+      <ExportDialog
+        open={exportOpen}
+        project={project}
+        onClose={() => setExportOpen(false)}
+        onDone={setStatus}
+      />
     </div>
   );
 }
 
-function FxSliders({ fx, onChange }: { fx: FxParams; onChange: (fx: FxParams) => void }): JSX.Element {
-  const set = (patch: Partial<FxParams>): void => onChange({ ...fx, ...patch });
+function FxSliders({
+  fx,
+  onChange,
+}: {
+  fx: FxParams;
+  onChange: (fx: FxParams, actionKey?: string) => void;
+}): JSX.Element {
+  // actionKey rides with every patch so each FX unit coalesces as its own
+  // undo step (EQ drag ≠ reverb drag, even within the 600ms window).
+  const set = (patch: Partial<FxParams>, actionKey?: string): void => onChange({ ...fx, ...patch }, actionKey);
   return (
     <div className="oj-fx-body">
       <FxGroup
         label="EQ"
         enabled={fx.eqEnabled}
-        onEnabled={(v) => set({ eqEnabled: v })}
+        onEnabled={(v) => set({ eqEnabled: v }, 'fx-eq')}
         sliders={[
-          { label: 'low', value: fx.eqLowDb, min: -15, max: 15, on: (v) => set({ eqLowDb: v }) },
-          { label: 'mid', value: fx.eqMidDb, min: -15, max: 15, on: (v) => set({ eqMidDb: v }) },
-          { label: 'high', value: fx.eqHighDb, min: -15, max: 15, on: (v) => set({ eqHighDb: v }) },
+          { label: 'low', value: fx.eqLowDb, min: -15, max: 15, on: (v) => set({ eqLowDb: v }, 'fx-eq') },
+          { label: 'mid', value: fx.eqMidDb, min: -15, max: 15, on: (v) => set({ eqMidDb: v }, 'fx-eq') },
+          { label: 'high', value: fx.eqHighDb, min: -15, max: 15, on: (v) => set({ eqHighDb: v }, 'fx-eq') },
         ]}
       />
       <FxGroup
         label="Compressor"
         enabled={fx.compEnabled}
-        onEnabled={(v) => set({ compEnabled: v })}
+        onEnabled={(v) => set({ compEnabled: v }, 'fx-comp')}
         sliders={[
-          { label: 'thresh', value: fx.compThresholdDb, min: -60, max: 0, on: (v) => set({ compThresholdDb: v }) },
-          { label: 'ratio', value: fx.compRatio, min: 1, max: 20, step: 0.5, on: (v) => set({ compRatio: v }) },
-          { label: 'makeup', value: fx.compMakeupDb, min: 0, max: 24, on: (v) => set({ compMakeupDb: v }) },
+          { label: 'thresh', value: fx.compThresholdDb, min: -60, max: 0, on: (v) => set({ compThresholdDb: v }, 'fx-comp') },
+          { label: 'ratio', value: fx.compRatio, min: 1, max: 20, step: 0.5, on: (v) => set({ compRatio: v }, 'fx-comp') },
+          { label: 'makeup', value: fx.compMakeupDb, min: 0, max: 24, on: (v) => set({ compMakeupDb: v }, 'fx-comp') },
         ]}
       />
       <FxGroup
         label="Delay"
         enabled={fx.delayEnabled}
-        onEnabled={(v) => set({ delayEnabled: v })}
+        onEnabled={(v) => set({ delayEnabled: v }, 'fx-delay')}
         sliders={[
-          { label: 'time', value: fx.delayTimeS, min: 0.02, max: 2, step: 0.01, on: (v) => set({ delayTimeS: v }) },
-          { label: 'fdbk', value: fx.delayFeedback, min: 0, max: 0.95, step: 0.01, on: (v) => set({ delayFeedback: v }) },
-          { label: 'wet', value: fx.delayWet, min: 0, max: 1, step: 0.01, on: (v) => set({ delayWet: v }) },
+          { label: 'time', value: fx.delayTimeS, min: 0.02, max: 2, step: 0.01, on: (v) => set({ delayTimeS: v }, 'fx-delay') },
+          { label: 'fdbk', value: fx.delayFeedback, min: 0, max: 0.95, step: 0.01, on: (v) => set({ delayFeedback: v }, 'fx-delay') },
+          { label: 'wet', value: fx.delayWet, min: 0, max: 1, step: 0.01, on: (v) => set({ delayWet: v }, 'fx-delay') },
         ]}
       />
       <FxGroup
         label="Reverb"
         enabled={fx.reverbEnabled}
-        onEnabled={(v) => set({ reverbEnabled: v })}
+        onEnabled={(v) => set({ reverbEnabled: v }, 'fx-reverb')}
         sliders={[
-          { label: 'rt60', value: fx.reverbRt60S, min: 0.1, max: 1.8, step: 0.05, on: (v) => set({ reverbRt60S: v }) },
-          { label: 'wet', value: fx.reverbWet, min: 0, max: 1, step: 0.01, on: (v) => set({ reverbWet: v }) },
-          { label: 'dry', value: fx.reverbDry, min: 0, max: 1, step: 0.01, on: (v) => set({ reverbDry: v }) },
+          { label: 'rt60', value: fx.reverbRt60S, min: 0.1, max: 1.8, step: 0.05, on: (v) => set({ reverbRt60S: v }, 'fx-reverb') },
+          { label: 'wet', value: fx.reverbWet, min: 0, max: 1, step: 0.01, on: (v) => set({ reverbWet: v }, 'fx-reverb') },
+          { label: 'dry', value: fx.reverbDry, min: 0, max: 1, step: 0.01, on: (v) => set({ reverbDry: v }, 'fx-reverb') },
         ]}
       />
     </div>

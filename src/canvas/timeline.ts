@@ -16,6 +16,16 @@ import {
 } from '../state/project.js';
 
 export const TRACK_HEIGHT = 96;
+/**
+ * Offscreen clip bitmaps, keyed on the clip's PCM array identity. A clip
+ * MOVE keeps the same PCM (cache hit — zero redraw cost); any clip edit
+ * (split/import/restore/undo) replaces the PCM object, so the next frame
+ * repaints that clip once at the new size. This removes the per-frame
+ * computePeaks scan AND the per-bucket fillRect storm from the render loop.
+ */
+const clipBitmaps = new WeakMap<Float32Array, Map<string, HTMLCanvasElement>>();
+/** Bitmap width ceiling — beyond this the source is scaled (rare extreme zoom). */
+const BITMAP_MAX_W = 16384;
 const HEADER_WIDTH = 0; // headers are a separate DOM column
 const CLIP_TITLE_H = 18;
 
@@ -58,6 +68,17 @@ export class TimelineView {
   private raf = 0;
   /** Extra tail so the last clip never abuts the right edge. */
   private tailSecs = 2;
+  /** Cached lanes+grid background layer (repainted on size/tempo/track change). */
+  private bg: HTMLCanvasElement | null = null;
+  private bgKey = '';
+  /** Draw-cost counters (read via __oj.perf()); rolling last-60 window. */
+  private frameTimes: number[] = [];
+  private frameTotal = 0;
+  private frameMax = 0;
+  private frameOver = 0;
+  /** Per-frame clip-draw cost, summed across clips in one draw pass. */
+  private clipDrawMs = 0;
+  private clipDrawLast = 0;
 
   constructor(canvas: HTMLCanvasElement, cb: TimelineCallbacks) {
     this.canvas = canvas;
@@ -74,6 +95,16 @@ export class TimelineView {
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerup', this.onPointerUp);
     cancelAnimationFrame(this.raf);
+  }
+
+  /** Pixel x for a sample position (drop-hint overlay alignment). */
+  xForSample(sample: number): number {
+    return this.sampleToX(sample);
+  }
+
+  /** Sample position for a pixel x (drop placement). */
+  sampleForX(x: number): number {
+    return this.xToSample(x);
   }
 
   update(
@@ -144,11 +175,12 @@ export class TimelineView {
 
   private draw(): void {
     const { ctx } = this;
+    const t0 = performance.now();
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
-    ctx.clearRect(0, 0, w, h);
 
-    // Canvas background (dark canvas per spec UI tokens).
+    // Canvas background (dark canvas per spec UI tokens). Opaque and covers
+    // the full canvas, so no clearRect pass is needed.
     ctx.fillStyle = '#121212';
     ctx.fillRect(0, 0, w, h);
 
@@ -166,8 +198,78 @@ export class TimelineView {
       ctx.strokeRect(x0 + 0.5, 0.5, x1 - x0 - 1, h - 1);
     }
 
-    // Per-track lanes.
+    // Per-track lanes + beat grid: cached to an offscreen layer and blitted,
+    // repainted only when canvas size / tempo / track count changes. The old
+    // path re-stroked every grid line of every lane on every frame (thousands
+    // of stroke calls). Paint order is preserved — the opaque lane fills still
+    // cover the loop region exactly as before, so output is identical.
+    const dpr = window.devicePixelRatio || 1;
+    const bgKey = `${w}x${h}|${this.tempo}|${this.tracks.length}|${dpr}`;
+    // Memory guard: only cache when the layer stays under ~128 MB of pixels.
+    const cacheable = w * h * dpr * dpr <= 32_000_000;
+    if (cacheable) {
+      if (!this.bg || this.bgKey !== bgKey) {
+        const bg = document.createElement('canvas');
+        bg.width = Math.max(1, Math.ceil(w * dpr));
+        bg.height = Math.max(1, Math.ceil(h * dpr));
+        const bctx = bg.getContext('2d');
+        if (bctx) {
+          bctx.scale(dpr, dpr);
+          this.paintLanesAndGrid(bctx, w);
+        }
+        this.bg = bg;
+        this.bgKey = bgKey;
+      }
+      if (this.bg) ctx.drawImage(this.bg, 0, 0, w, h);
+      else this.paintLanesAndGrid(ctx, w);
+    } else {
+      this.bg = null;
+      this.bgKey = '';
+      this.paintLanesAndGrid(ctx, w);
+    }
+
+    // Clips on top of the cached background.
     this.tracks.forEach((track, i) => {
+      const y = i * TRACK_HEIGHT;
+      for (const clip of track.clips) {
+        this.drawClip(clip, y, this.selectedClipId === clip.id);
+      }
+    });
+
+    // Playhead.
+    const px = this.sampleToX(this.position);
+    ctx.strokeStyle = this.playing ? '#14b8a6' : '#e5e5e5';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h);
+    ctx.stroke();
+    this.clipDrawLast = performance.now() - t0;
+    this.clipDrawMs = this.clipDrawMs * 0.9 + this.clipDrawLast * 0.1;
+    this.frameTotal += 1;
+    this.frameMax = Math.max(this.frameMax, this.clipDrawLast);
+    if (this.clipDrawLast > 16.7) this.frameOver += 1;
+    this.frameTimes.push(this.clipDrawLast);
+    if (this.frameTimes.length > 60) this.frameTimes.shift();
+  }
+
+  /** Draw-cost snapshot for the perf probe. */
+  perf(): { frames: number; avgMs: number; maxMs: number; over16ms: number; clipDrawAvgMs: number } {
+    const n = this.frameTimes.length;
+    const sum = this.frameTimes.reduce((a, b) => a + b, 0);
+    return {
+      frames: this.frameTotal,
+      avgMs: n ? sum / n : 0,
+      maxMs: this.frameMax,
+      over16ms: this.frameOver,
+      clipDrawAvgMs: this.clipDrawMs,
+    };
+  }
+
+  /** Lanes + beat grid, painted verbatim from the pre-cache per-frame path.
+   * Runs into the cached background layer (or directly when not cacheable). */
+  private paintLanesAndGrid(ctx: CanvasRenderingContext2D, w: number): void {
+    this.tracks.forEach((_track, i) => {
       const y = i * TRACK_HEIGHT;
       // Lane surface + divider.
       ctx.fillStyle = '#1e1e1e';
@@ -190,21 +292,7 @@ export class TimelineView {
         ctx.lineTo(x, y + TRACK_HEIGHT - 2);
         ctx.stroke();
       }
-
-      // Clips.
-      for (const clip of track.clips) {
-        this.drawClip(clip, y, this.selectedClipId === clip.id);
-      }
     });
-
-    // Playhead.
-    const px = this.sampleToX(this.position);
-    ctx.strokeStyle = this.playing ? '#14b8a6' : '#e5e5e5';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(px, 0);
-    ctx.lineTo(px, h);
-    ctx.stroke();
   }
 
   private drawClip(clip: Clip, laneY: number, selected: boolean): void {
@@ -214,30 +302,63 @@ export class TimelineView {
     const h = TRACK_HEIGHT - 2 * 6;
     const y = laneY + 6;
 
+    // Bitmap cache: one offscreen canvas per (PCM identity, width, selection).
+    const key = `${Math.round(width)}|${selected ? 1 : 0}`;
+    let byKey = clipBitmaps.get(clip.pcm);
+    if (!byKey) {
+      byKey = new Map();
+      clipBitmaps.set(clip.pcm, byKey);
+    }
+    let bmp = byKey.get(key);
+    if (!bmp) {
+      bmp = document.createElement('canvas');
+      const dpr = window.devicePixelRatio || 1;
+      bmp.width = Math.max(1, Math.min(BITMAP_MAX_W, Math.ceil(width * dpr)));
+      bmp.height = Math.max(1, Math.ceil(h * dpr));
+      const bctx = bmp.getContext('2d');
+      if (bctx) {
+        bctx.scale(bmp.width / width, bmp.height / h);
+        this.paintClip(bctx, width, h, clip.name, clip.pcm, selected);
+      }
+      byKey.set(key, bmp);
+    }
+    ctx.drawImage(bmp, x, y, width, h);
+  }
+
+  /** Paint one clip in LOCAL coordinates (0,0 = clip top-left) — the exact
+   * ops the pre-cache per-frame path ran, so rendered output is identical. */
+  private paintClip(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    h: number,
+    name: string,
+    pcm: Float32Array,
+    selected: boolean,
+  ): void {
     ctx.fillStyle = selected ? '#1a5f57' : '#173f3a';
-    ctx.fillRect(x, y, width, h);
+    ctx.fillRect(0, 0, width, h);
     ctx.strokeStyle = selected ? '#14b8a6' : '#2c6b63';
-    ctx.strokeRect(x + 0.5, y + 0.5, width - 1, h - 1);
+    ctx.strokeRect(0.5, 0.5, width - 1, h - 1);
 
     // Title bar.
     ctx.fillStyle = 'rgba(0,0,0,0.35)';
-    ctx.fillRect(x, y, width, CLIP_TITLE_H);
+    ctx.fillRect(0, 0, width, CLIP_TITLE_H);
     ctx.fillStyle = '#9ae6dd';
     ctx.font = '11px system-ui, sans-serif';
-    ctx.fillText(clip.name, x + 6, y + 13, Math.max(10, width - 10));
+    ctx.fillText(name, 6, 13, Math.max(10, width - 10));
 
     // Waveform envelope (min/max pairs).
     const innerX = 2;
     const innerW = Math.max(2, width - innerX * 2);
     const buckets = Math.max(4, Math.floor(innerW / 2));
-    const peaks = computePeaks(clip.pcm, buckets);
-    const midY = y + CLIP_TITLE_H + (h - CLIP_TITLE_H) / 2;
+    const peaks = computePeaks(pcm, buckets);
+    const midY = CLIP_TITLE_H + (h - CLIP_TITLE_H) / 2;
     const amp = (h - CLIP_TITLE_H - 8) / 2;
     ctx.fillStyle = '#4fd1c5';
     for (let b = 0; b < buckets; b++) {
       const min = peaks[b * 2];
       const max = peaks[b * 2 + 1];
-      const bx = x + innerX + (b / buckets) * innerW;
+      const bx = innerX + (b / buckets) * innerW;
       const y0 = midY - max * amp;
       const y1 = midY - min * amp;
       ctx.fillRect(bx, y0, 1.2, Math.max(1, y1 - y0));

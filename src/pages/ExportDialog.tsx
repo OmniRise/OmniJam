@@ -1,0 +1,259 @@
+/**
+ * Export dialog: source (master/stems), time range (project/loop), format
+ * (WAV 16/24, MP3 128/192/320), channels, file name — with progress and
+ * cancel. Themed after the studio chrome; bottom sheet under 520px.
+ */
+import { useEffect, useRef, useState, type ReactElement } from 'react';
+import {
+  downloadBytes,
+  estimateExportBytes,
+  exportProjectEx,
+  type DialogFormat,
+  type ExportChannels,
+  type ExportOptions,
+  type ExportProgress,
+  type ExportRange,
+  type ExportSource,
+} from '../io/export.js';
+import { projectLength, type Project } from '../state/project.js';
+
+const LS_KEY = 'omnijam-export-settings';
+
+const DEFAULTS: ExportOptions = {
+  source: 'master',
+  range: 'all',
+  format: 'wav16',
+  channels: 'stereo',
+  baseName: 'omnijam-mixdown',
+};
+
+const loadSaved = (): ExportOptions => {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    if (!raw) return DEFAULTS;
+    return { ...DEFAULTS, ...(JSON.parse(raw) as Partial<ExportOptions>) };
+  } catch {
+    return DEFAULTS;
+  }
+};
+
+const fmtBytes = (n: number): string =>
+  n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+
+interface SegOption<T> {
+  value: T;
+  label: string;
+  hint?: string;
+  disabled?: boolean;
+}
+
+function Seg<T extends string>(props: {
+  value: T;
+  onChange: (v: T) => void;
+  options: SegOption<T>[];
+}): ReactElement {
+  return (
+    <div className="oj-seg" role="radiogroup">
+      {props.options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          role="radio"
+          aria-checked={props.value === o.value}
+          className={`oj-seg-btn${props.value === o.value ? ' is-on' : ''}`}
+          disabled={o.disabled}
+          title={o.hint}
+          onClick={() => props.onChange(o.value)}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function ExportDialog(props: {
+  open: boolean;
+  project: Project;
+  onClose: () => void;
+  onDone: (status: string) => void;
+}): ReactElement | null {
+  const [opts, setOpts] = useState<ExportOptions>(loadSaved);
+  const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState<ExportProgress | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const abortRef = useRef(false);
+
+  const loopUsable = props.project.loop.end > props.project.loop.start;
+  const durationSec =
+    (opts.range === 'loop' && loopUsable
+      ? props.project.loop.end - props.project.loop.start
+      : projectLength(props.project.tracks, props.project.tempo)) / 48_000;
+  const estimate = estimateExportBytes(opts, durationSec);
+  const fileCount = opts.source === 'stems'
+    ? Math.max(1, props.project.tracks.filter((t) => t.clips.length > 0).length)
+    : 1;
+
+  useEffect(() => {
+    if (!props.open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !running) props.onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [props, running]);
+
+  if (!props.open) return null;
+
+  const set = (patch: Partial<ExportOptions>): void => setOpts((o) => ({ ...o, ...patch }));
+
+  const run = async (): Promise<void> => {
+    setRunning(true);
+    setError(null);
+    setDone(null);
+    abortRef.current = false;
+    try {
+      localStorage.setItem(LS_KEY, JSON.stringify(opts));
+      const { files, skipped } = await exportProjectEx(
+        props.project,
+        opts,
+        (p) => setProgress(p),
+        () => abortRef.current,
+      );
+      // Stagger so multi-file downloads are not swallowed by the browser.
+      files.forEach((f, i) => setTimeout(() => downloadBytes(f.bytes, f.name), i * 350));
+      const note = skipped.length > 0 ? ` (skipped empty tracks: ${skipped.join(', ')})` : '';
+      props.onDone(`Exported ${files.map((f) => f.name).join(', ')}${note}`);
+      setDone(`✓ ${files.length} file${files.length === 1 ? '' : 's'} downloaded`);
+    } catch (e: unknown) {
+      const msg = String(e);
+      if (msg.includes('cancelled')) {
+        props.onDone('Export cancelled');
+        props.onClose();
+        return;
+      }
+      setError(msg);
+    } finally {
+      setRunning(false);
+      setProgress(null);
+    }
+  };
+
+  return (
+    <div
+      className="oj-modal-overlay"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !running) props.onClose();
+      }}
+    >
+      <div className="oj-modal" role="dialog" aria-label="Export">
+        <div className="oj-modal-head">
+          <h2>Export</h2>
+          <button className="oj-x" onClick={() => !running && props.onClose()} aria-label="Close">
+            ✕
+          </button>
+        </div>
+
+        <div className="oj-sec">Source</div>
+        <Seg<ExportSource>
+          value={opts.source}
+          onChange={(v) => set({ source: v })}
+          options={[
+            { value: 'master', label: 'Master mix' },
+            { value: 'stems', label: `Stems (${fileCount})`, hint: 'One file per track with content, FX applied' },
+          ]}
+        />
+
+        <div className="oj-sec">Time range</div>
+        <Seg<ExportRange>
+          value={opts.range === 'loop' && !loopUsable ? 'all' : opts.range}
+          onChange={(v) => set({ range: v })}
+          options={[
+            { value: 'all', label: 'Entire project' },
+            {
+              value: 'loop',
+              label: 'Loop region',
+              disabled: !loopUsable,
+              hint: loopUsable ? undefined : 'Set a loop region first: shift-drag on the timeline',
+            },
+          ]}
+        />
+
+        <div className="oj-sec">Format</div>
+        <Seg<DialogFormat>
+          value={opts.format}
+          onChange={(v) => set({ format: v })}
+          options={[
+            { value: 'wav16', label: 'WAV 16' },
+            { value: 'wav24', label: 'WAV 24' },
+            { value: 'mp3-128', label: 'MP3 128' },
+            { value: 'mp3-192', label: 'MP3 192' },
+            { value: 'mp3-320', label: 'MP3 320' },
+            { value: 'flac16', label: 'FLAC 16' },
+            { value: 'flac24', label: 'FLAC 24' },
+          ]}
+        />
+
+        <div className="oj-sec">Channels</div>
+        <Seg<ExportChannels>
+          value={opts.channels}
+          onChange={(v) => set({ channels: v })}
+          options={[
+            { value: 'stereo', label: 'Stereo' },
+            { value: 'mono', label: 'Mono' },
+          ]}
+        />
+
+        <div className="oj-sec">File name</div>
+        <div className="oj-name-row">
+          <input
+            value={opts.baseName}
+            onChange={(e) => set({ baseName: e.target.value.replace(/[\\/:*?"<>|]/g, '') })}
+            spellCheck={false}
+            aria-label="File name"
+          />
+          <span className="oj-ext-chip">{opts.format.startsWith('wav') ? '.wav' : opts.format.startsWith('flac') ? '.flac' : '.mp3'}</span>
+        </div>
+
+        {progress && (
+          <div className="oj-progress">
+            <div className="oj-progress-bar">
+              <div
+                className={`oj-progress-fill${progress.frac < 0 ? ' ind' : ''}`}
+                style={{ width: progress.frac < 0 ? '40%' : `${Math.round(progress.frac * 100)}%` }}
+              />
+            </div>
+            <div className="oj-progress-label">{progress.label}</div>
+          </div>
+        )}
+        {error && <div className="oj-modal-error">Export failed — {error}</div>}
+        {done && <div className="oj-progress-label oj-done">{done}</div>}
+
+        <div className="oj-modal-foot">
+          <span className="oj-est">
+            ≈ {fmtBytes(estimate)} · {fileCount} file{fileCount === 1 ? '' : 's'} · 48 kHz
+          </span>
+          <div className="oj-foot-btns">
+            {running ? (
+              <button className="oj-btn" onClick={() => (abortRef.current = true)}>
+                Stop
+              </button>
+            ) : (
+              <button className="oj-btn" onClick={props.onClose}>
+                Cancel
+              </button>
+            )}
+            <button
+              className="oj-btn oj-btn-accent"
+              onClick={() => void run()}
+              disabled={running || opts.baseName.trim().length === 0}
+            >
+              {running ? 'Exporting…' : 'Export'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
