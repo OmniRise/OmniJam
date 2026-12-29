@@ -9,6 +9,8 @@
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
 
+mod audio;
+
 /// Launch path shared with the frontend: the webview attaches its event
 /// listener after Rust setup runs, so an argv path would miss `oj://open-path`.
 /// The frontend polls `launch_project_path` on boot instead.
@@ -43,12 +45,38 @@ pub fn run() {
             }
         }))
         .manage(LaunchPath(Mutex::new(launch_path)))
+        .manage(audio::AudioState::new())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![launch_project_path])
+        .invoke_handler(tauri::generate_handler![
+            launch_project_path,
+            audio::audio_enumerate,
+            audio::audio_open_output,
+            audio::audio_close_output,
+            audio::audio_position,
+            audio::audio_play,
+            audio::audio_pause,
+            audio::audio_seek,
+            audio::audio_set_auto_stop,
+            audio::audio_set_tempo,
+            audio::audio_set_master_gain,
+            audio::audio_set_click,
+            audio::audio_set_loop,
+            audio::audio_set_project_len,
+            audio::audio_set_track_params,
+            audio::audio_set_track_fx,
+            audio::audio_set_track_clips,
+            audio::audio_arm_input,
+            audio::audio_capture,
+            audio::audio_disarm_input,
+            audio::audio_take_pcm,
+            audio::audio_close_input,
+            audio::audio_round_trip,
+            audio::audio_status,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running OmniJam Studio");
 }

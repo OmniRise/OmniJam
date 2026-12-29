@@ -16,7 +16,7 @@
 #![cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 
 use engine::dsp::resampler::resample_interleaved;
-use engine::native::{BufferConfig, InputCore, OutputCore, CHUNK_FRAMES, PEAK_BUCKET};
+use engine::native::{BufferConfig, InputCore, OutputCore, StreamingResampler, CHUNK_FRAMES, PEAK_BUCKET};
 use engine::wasm_api::Engine;
 use std::f64::consts::TAU;
 
@@ -405,6 +405,91 @@ fn buffer_config_maps_unknown_to_none() {
         BufferConfig::from_supported(SupportedBufferSize::Unknown),
         None
     );
+}
+
+/// `flush_transport` drops in-flight audio and restarts the lead counters:
+/// after a mid-playback flush the shell's lead math
+/// (`blocks*block - (source - source@flush)`) reads exactly 0 again, and the
+/// audible-position subtraction stays loop-safe.
+#[test]
+fn flush_transport_restarts_lead_accounting() {
+    let mut core = OutputCore::new(fixture(), 44_100);
+    core.engine_mut().play_from(0);
+    let mut buf = vec![0.0f32; 512 * 2];
+    for _ in 0..8 {
+        core.render_device_block(&mut buf);
+    }
+    let (blocks, src) = (core.blocks_rendered(), core.position_samples());
+    assert!(blocks >= 8 && src > 0, "no progress: blocks={blocks} src={src}");
+    // Lead = rendered source frames - emitted source coverage. Rendered
+    // leads emitted by at most the kernel window; both derived from the
+    // SAME counters the shell reads.
+    let lead = blocks as i64 * 128 - src as i64;
+    assert!(
+        (0..4096).contains(&lead),
+        "lead out of kernel-window range: {lead}"
+    );
+    core.engine_mut().play_from(48_000); // seek mid-project
+    core.flush_transport();
+    assert_eq!(core.blocks_rendered(), 0);
+    assert_eq!(core.position_samples(), 0);
+    // Playback continues cleanly after the flush.
+    for _ in 0..4 {
+        core.render_device_block(&mut buf);
+    }
+    assert!(core.blocks_rendered() >= 4);
+    let lead2 = core.blocks_rendered() as i64 * 128 - core.position_samples() as i64;
+    assert!((0..4096).contains(&lead2), "post-flush lead: {lead2}");
+}
+
+/// `StreamingResampler::reset` returns the stream to the constructed state:
+/// `pull` yields nothing until fresh audio is pushed, and the kernel output
+/// then matches a fresh resampler fed the same tail — no stale pre-reset
+/// samples survive.
+#[test]
+fn resampler_reset_drops_all_history() {
+    let mut a = StreamingResampler::new(1, 48_000, 44_100);
+    let mut b = StreamingResampler::new(1, 48_000, 44_100);
+    let head = sine(1000.0, 3_000, 0.5);
+    let tail = sine(500.0, 2_000, 0.5);
+    for chunk in head.chunks(300) {
+        a.push(chunk);
+    }
+    drain(&mut a, &mut Vec::new());
+    a.reset();
+    assert_eq!(a.source_position(), 0);
+    // Nothing pullable right after reset.
+    let mut out = vec![0.0f32; 512];
+    assert_eq!(a.pull(&mut out), 0);
+    // The post-reset tail must be bit-identical to a fresh stream.
+    for chunk in tail.chunks(97) {
+        a.push(chunk);
+        b.push(chunk);
+        assert_stream_eq(&mut a, &mut b, 333);
+    }
+    a.end_of_stream();
+    b.end_of_stream();
+    assert_stream_eq(&mut a, &mut b, 4096);
+}
+
+fn drain(sr: &mut StreamingResampler, sink: &mut Vec<f32>) {
+    loop {
+        let mut out = vec![0.0f32; 4096];
+        let n = sr.pull(&mut out);
+        sink.extend_from_slice(&out[..n]);
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn assert_stream_eq(a: &mut StreamingResampler, b: &mut StreamingResampler, pull: usize) {
+    let mut oa = vec![0.0f32; pull];
+    let mut ob = vec![0.0f32; pull];
+    let na = a.pull(&mut oa);
+    let nb = b.pull(&mut ob);
+    assert_eq!(na, nb);
+    assert_eq!(&oa[..na], &ob[..nb]);
 }
 
 // ---------------------------------------------------------------------------

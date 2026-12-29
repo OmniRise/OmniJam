@@ -21,11 +21,12 @@ import type { SinkContext } from './sink.js';
 import { pacedTargetSamples } from './pacing.js';
 import { setSampleRate, BLOCK_SIZE, MAX_TRACKS, SAMPLE_RATE } from '../state/project.js';
 import type { FxParams } from '../engine-bridge/types.js';
+import type { StudioHost } from './host-factory.js';
 
 const TARGET_FILL_FRAMES = 6144; // ~128 ms of queued audio (ring mode)
 const TIMER_MS = 20;
 
-export class EngineHost {
+export class EngineHost implements StudioHost {
   private engine: Engine | null = null;
   private audio: EngineAudio | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -43,6 +44,8 @@ export class EngineHost {
   private autoStopLen = 0;
   private loopActive = false;
   private suppressAutoStop = false;
+  /** The web host IS the WebAudio path (host-factory picks the backend). */
+  readonly isNative = false;
 
   /** After start(), the host is usable — with or without an audio sink. */
   async start(): Promise<void> {

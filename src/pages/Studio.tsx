@@ -33,7 +33,7 @@ import {
 } from '../state/project.js';
 import { TimelineView, TRACK_HEIGHT } from '../canvas/timeline.js';
 import { Segmented } from '../ui/Segmented.js';
-import { EngineHost } from '../audio/playback.js';
+import { createStudioHost, type StudioHost } from '../audio/host-factory.js';
 import {
   applySink,
   attachSinkGestureRetry,
@@ -112,22 +112,33 @@ const MIC_DENIED_MSG = 'Microphone blocked — allow mic for this site in the ad
  * (data-level + aria-valuenow + segment classes) — no per-frame React
  * render.
  */
-function InputMeter({ hostRef }: { hostRef: RefObject<EngineHost | null> }): JSX.Element {
+function InputMeter({ hostRef }: { hostRef: RefObject<StudioHost | null> }): JSX.Element {
   const meterRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     let raf = 0;
     let buf: Float32Array<ArrayBuffer> | null = null;
     const tick = (): void => {
       const el = meterRef.current;
-      const analyser = hostRef.current?.inputAnalyser ?? null;
-      if (el && analyser) {
-        if (buf === null || buf.length !== analyser.fftSize) {
-          buf = new Float32Array(analyser.fftSize);
-        }
-        analyser.getFloatTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
-        const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9);
+      const host = hostRef.current;
+      const analyser = host?.inputAnalyser ?? null;
+      // Two meter taps: WebAudio reads RMS off the mic analyser; the native
+      // host approximates the level from the capture envelope's newest
+      // min/max pair (no analyser exists in the cpal path).
+      const db =
+        host?.isNative && host.inputLevelDb
+          ? host.inputLevelDb()
+          : analyser
+            ? (() => {
+                if (buf === null || buf.length !== analyser.fftSize) {
+                  buf = new Float32Array(analyser.fftSize);
+                }
+                analyser.getFloatTimeDomainData(buf);
+                let sum = 0;
+                for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+                return 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9);
+              })()
+            : null;
+      if (el && db !== null) {
         // 4 segments at -60 / -36 / -24 / -12 dB RMS — speech sits in 2-3,
         // a hot take hits 4, silence (or a dead path) stays at 0.
         const level = db > -12 ? 4 : db > -24 ? 3 : db > -36 ? 2 : db > -60 ? 1 : 0;
@@ -236,7 +247,11 @@ export default function Studio() {
     return 'auto';
   });
 
-  const hostRef = useRef<EngineHost | null>(null);
+  const hostRef = useRef<StudioHost | null>(null);
+  /** Native audio round-trip estimate (ms) — feeds the latency 'auto' label. */
+  const [nativeEstMs, setNativeEstMs] = useState<number | null>(null);
+  /** Native output buffer preference in frames ('0' = host default). */
+  const [bufferPref, setBufferPref] = useState<string>('0');
   /** Mirror for the Escape handler: the export dialog owns Escape while it
    * is open — the clip inspector must not also close on the same key. */
   const exportOpenRef = useRef(false);
@@ -265,36 +280,88 @@ export default function Studio() {
   inputValueRef.current = inputValue;
   inputStateRef.current = inputState;
 
-  // Boot the audio host once.
+  // Boot the audio host once: createStudioHost picks the backend behind
+  // `isNative && nativeAudio` — the Rust cpal host inside Tauri, the
+  // unchanged WebAudio path everywhere else (fallback note included).
   useEffect(() => {
-    const host = new EngineHost();
-    hostRef.current = host;
     let disposed = false;
-    host
-      .start()
-      .then(() => {
-        if (!disposed) {
-          setReady(true);
-          const mode = host.audioMode;
-          const base =
-            mode === 'silent'
-              ? 'Ready — no audio device (silent playback; edit + export work)'
-              : mode === 'chunk'
-                ? 'Ready (compat audio)'
+    void createStudioHost()
+      .then((picked) => {
+        if (disposed) {
+          picked.host.dispose();
+          return null;
+        }
+        hostRef.current = picked.host;
+        return picked.host.start().then(() => picked);
+      })
+      .then((picked) => {
+        if (!picked || disposed) return;
+        const host = picked.host;
+        setReady(true);
+        const mode = host.audioMode;
+        const base =
+          mode === 'silent'
+            ? 'Ready — no audio device (silent playback; edit + export work)'
+            : mode === 'chunk'
+              ? 'Ready (compat audio)'
+              : mode === 'native'
+                ? `Ready (native audio — ${host.nativeDevice?.()?.name ?? 'device'})`
                 : 'Ready';
-          // Autosave-found banner: surface it, never auto-restore over a
-          // session the user may have started — restoring is a manual Open.
-          if (storageOkRef.current === false) {
-            setStatus(`${base} — autosave unavailable (IndexedDB blocked)`);
-          } else {
-            setStatus(base);
-            void loadProject(AUTOSAVE_SLOT).then((rec) => {
-              if (!disposed && rec) {
-                setAutosaveFound(true);
-                setStatus('Autosave found — click Open to restore');
+        // Honest backend line: a fallback note lands verbatim.
+        const baseLine = picked.note !== '' ? `${base} — ${picked.note}` : base;
+        // Autosave-found banner: surface it, never auto-restore over a
+        // session the user may have started — restoring is a manual Open.
+        if (storageOkRef.current === false) {
+          setStatus(`${baseLine} — autosave unavailable (IndexedDB blocked)`);
+        } else {
+          setStatus(baseLine);
+          void loadProject(AUTOSAVE_SLOT).then((rec) => {
+            if (!disposed && rec) {
+              setAutosaveFound(true);
+              setStatus('Autosave found — click Open to restore');
+            }
+          });
+        }
+        if (host.isNative && host.listOutputs && host.listInputs) {
+          // Native device pickers: enumeration comes from the Rust cpal
+          // side (ids ARE device names), no permission prompt, no
+          // setSinkId — a pick retargets the stream. Boot restore mirrors
+          // the web staleness rule; a refused stored device degrades to
+          // System default with a status note (no gesture retry exists).
+          setSinkState('supported');
+          setBufferPref(String(host.bufferPreference?.() ?? 0));
+          setNativeEstMs(host.roundTripEstMs?.() ?? null);
+          void host
+            .listOutputs()
+            .then((list) => {
+              setOutputs(list);
+              if (disposed) return;
+              const stored = loadStoredSinkId();
+              const target = resolveStoredSinkId(stored, list);
+              setSinkValue(target);
+              if (target !== '') {
+                void host.applyOutput?.(target).then((res) => {
+                  if (disposed) return;
+                  if (!res.ok) {
+                    setSinkValue('');
+                    setStatus(`Saved output device refused (${res.error ?? 'error'}) — using System default`);
+                  } else {
+                    setNativeEstMs(host.roundTripEstMs?.() ?? null);
+                  }
+                });
               }
-            });
-          }
+            })
+            .catch(() => undefined);
+          void host
+            .listInputs()
+            .then((list) => {
+              if (disposed) return;
+              setInputs(list);
+              setInputValue(resolveStoredInputId(loadStoredInputId(), list));
+            })
+            .catch(() => undefined);
+          return;
+        }
           // Output picker capability probe. Silent mode has no context at
           // all — the picker stays hidden. With a context, setSinkId decides
           // supported vs disabled; enumeration fills the option list (labels
@@ -399,7 +466,6 @@ export default function Studio() {
               setInputValue(resolveStoredInputId(loadStoredInputId(), list));
             });
           micPermissionDetachRef.current = detachMicPermission;
-        }
       })
       .catch((e: unknown) => {
         setStatus(`Engine failed: ${String(e)}`);
@@ -413,7 +479,7 @@ export default function Studio() {
       sinkRetryDetachRef.current?.(); // never leave the pointerdown retry armed
       sinkRetryDetachRef.current = null;
       sinkPendingRef.current = null;
-      host.dispose();
+      hostRef.current?.dispose();
       hostRef.current = null;
     };
   }, []);
@@ -1105,7 +1171,25 @@ export default function Studio() {
   const changeOutput = (e: ChangeEvent<HTMLSelectElement>): void => {
     const select = e.currentTarget;
     const deviceId = select.value;
-    const ctx = hostRef.current?.audioContext;
+    const host = hostRef.current;
+    if (host?.isNative && host.applyOutput) {
+      // Native swap: reopen the cpal stream on the picked device (transport
+      // state preserved Rust-side). Persist on success, like setSinkId.
+      const effective = sinkValue;
+      void host.applyOutput(deviceId).then((res) => {
+        if (res.ok) {
+          setSinkValue(deviceId);
+          saveSinkId(deviceId); // '' for System default — explicit, never deleted
+          setNativeEstMs(host.roundTripEstMs ?? null);
+          setStatus(`Output: ${deviceId === '' ? 'System default' : deviceId} — native stream reopened`);
+        } else {
+          setStatus(`output device rejected (${res.error ?? 'error'}) — keeping current output`);
+          select.value = effective; // revert the DOM now; audio keeps playing
+        }
+      });
+      return;
+    }
+    const ctx = host?.audioContext;
     if (!ctx) return;
     const effective = sinkValue;
     void applySink(ctx, deviceId).then((res) => {
@@ -1216,11 +1300,15 @@ export default function Studio() {
       }
       // Permission settled: real labels are now enumerable — fill real
       // names into the option list in place (placeholders → labels).
-      void listAudioInputs()
-        .then((list) => {
-          if (list.length > 0) setInputs(list);
-        })
-        .catch(() => undefined);
+      // Native path skips this: cpal names are exact from boot, no
+      // permission unlock changes the list.
+      if (!host.isNative) {
+        void listAudioInputs()
+          .then((list) => {
+            if (list.length > 0) setInputs(list);
+          })
+          .catch(() => undefined);
+      }
       // The engine resolved the offset at startRecording() — report it now
       // that it is applied. ms via the live SAMPLE_RATE binding (= ctx.sampleRate).
       const latMs = Math.round((host.latencyOffsetSamples / SAMPLE_RATE) * 1000);
@@ -1591,6 +1679,13 @@ export default function Studio() {
                       const next = !monitorOn;
                       setMonitorOn(next);
                       hostRef.current?.setMonitor(next);
+                      if (next && hostRef.current?.isNative) {
+                        // Honest gap: the cpal path has no WebAudio monitor
+                        // chain yet — takes record fine, you just cannot
+                        // hear the armed input while it captures.
+                        setStatus('Monitoring ON — not wired in native audio yet (take records, no self-hear)');
+                        return;
+                      }
                       if (next) setStatus('Monitoring ON — wear headphones; speakers will feed back');
                     }}
                   >
@@ -1795,7 +1890,7 @@ export default function Studio() {
               }
             }}
           >
-            <option value="auto">auto</option>
+            <option value="auto">{`auto${ready && hostRef.current?.isNative && nativeEstMs !== null ? ` (est ${Math.round(nativeEstMs)} ms)` : ''}`}</option>
             {[0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500].map((ms) => (
               <option key={ms} value={String(ms)}>
                 {ms} ms
@@ -1803,6 +1898,47 @@ export default function Studio() {
             ))}
           </select>
         </label>
+        {ready && hostRef.current?.isNative && hostRef.current.setBufferPreference && (
+          /* Native-only buffer control: the cpal stream reopens with the
+             picked buffer size (clamped into the device window Rust-side).
+             '0' = host default — the honest fallback when the OS gives no
+             window. The round-trip estimate refreshes on each reopen. */
+          <label
+            className="oj-check oj-buffer"
+            htmlFor="oj-buffer"
+            title="Native audio buffer size (frames). Smaller = lower latency, higher CPU. The device clamps out-of-range picks."
+          >
+            <span>Buffer</span>
+            <select
+              id="oj-buffer"
+              name="oj-buffer"
+              value={bufferPref}
+              onChange={(e) => {
+                const frames = Number(e.target.value);
+                setBufferPref(e.target.value);
+                void hostRef.current?.setBufferPreference?.(frames).then((res) => {
+                  if (!res.ok) {
+                    setStatus(`buffer change failed (${res.error ?? 'error'}) — keeping current buffer`);
+                  } else {
+                    setNativeEstMs(hostRef.current?.roundTripEstMs?.() ?? null);
+                    setStatus(
+                      frames > 0
+                        ? `Buffer ${frames} frames — native stream reopened`
+                        : 'Buffer: device default — native stream reopened',
+                    );
+                  }
+                });
+              }}
+            >
+              <option value="0">auto</option>
+              {[64, 128, 256, 512, 1024, 2048].map((frames) => (
+                <option key={frames} value={String(frames)}>
+                  {frames}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="oj-check oj-snap">
           <span>snap</span>
           <Segmented<'off' | 'beat' | 'bar'>

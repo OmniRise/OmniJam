@@ -40,6 +40,9 @@ pub struct OutputCore {
     resampler: StreamingResampler,
     device_frames_written: u64,
     underruns: u32,
+    /// Graph blocks rendered since the last `flush_transport` — the shell's
+    /// render-ahead subtraction (`lead = blocks*block - source_delta`).
+    blocks_rendered: u64,
     auto_stop: bool,
     /// Offline mode (set by `end_of_stream`): stop rendering once
     /// `source_pushed` reaches `source_cap`, then flush the resampler.
@@ -65,6 +68,7 @@ impl OutputCore {
             resampler,
             device_frames_written: 0,
             underruns: 0,
+            blocks_rendered: 0,
             auto_stop: true,
             offline: false,
             source_pushed: 0,
@@ -136,6 +140,7 @@ impl OutputCore {
     fn render_graph_block(&mut self) {
         self.engine.render_play_block(&mut self.scratch);
         self.source_pushed += self.block as u64;
+        self.blocks_rendered += 1;
         if self.auto_stop
             && self.engine.is_playing()
             && self.engine.position() >= self.engine.project_len()
@@ -183,6 +188,23 @@ impl OutputCore {
 
     pub fn underruns(&self) -> u32 {
         self.underruns
+    }
+
+    /// Graph blocks rendered since the last `flush_transport()`. The shell
+    /// computes the render-ahead lead as `blocks*block - (source - source@flush)`
+    /// and subtracts it from the engine clock — the loop-safe audible position.
+    pub fn blocks_rendered(&self) -> u64 {
+        self.blocks_rendered
+    }
+
+    /// Drop all in-flight rendered audio (resampler kernel history and the
+    /// block counter). The shell calls this right after `play_from`/seek
+    /// transport changes (same thread it locked the core on), so no stale
+    /// pre-seek frames reach the device and the lead anchor restarts at zero.
+    /// Mirrors the web shell's `flushTransport` (ring clear).
+    pub fn flush_transport(&mut self) {
+        self.resampler.reset();
+        self.blocks_rendered = 0;
     }
 
     pub fn project_rate(&self) -> u32 {

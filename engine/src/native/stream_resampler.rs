@@ -252,6 +252,20 @@ impl StreamingResampler {
         }
     }
 
+    /// Forget all stream history and return to the just-constructed state:
+    /// empty source buffer, zeroed cursors, `source_position() == 0`. The
+    /// transport flush uses this after a seek: the shell re-anchors its
+    /// position math to the new clock instead of draining stale kernel
+    /// history from before the jump. Channels/rates/cutoff are unchanged —
+    /// only the stream state resets.
+    pub fn reset(&mut self) {
+        self.src.clear();
+        self.origin = 0;
+        self.read = 0;
+        self.n_out = 0;
+        self.total_out = None;
+    }
+
     pub fn passthrough(&self) -> bool {
         self.passthrough
     }
