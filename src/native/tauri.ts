@@ -246,19 +246,99 @@ export async function forceExitApp(): Promise<void> {
   await invoke('force_exit');
 }
 
+// ----- close-path diagnostic log (W1a P0) -----
+
+/**
+ * One structured line per close-path decision point. The next hardware
+ * close report must be diagnosable from these lines alone: state
+ * (clean/dirty/confirming/terminating), ladder rung taken, held-time in ms,
+ * and the failure that forced each escalation. Lines go to the console
+ * ALWAYS and, on Tauri, through the `close_diag` command into
+ * `<app log dir>/close-diag.log` (Rust flushes per line, so the file
+ * survives the crash — including the watchdog's own force-exit). Web
+ * builds log console-only and change no behavior: the guard never installs
+ * there, so no close-path line is ever emitted on the web.
+ */
+export interface CloseDiag {
+  ev: string;
+  state?: string;
+  rung?: string;
+  heldMs?: number;
+  detail?: string;
+}
+
+/** Boot-relative ms — gaps between lines are readable without wall clocks. */
+const DIAG_BOOT_MS = typeof performance !== 'undefined' ? performance.now() : 0;
+
+/** Pure formatter (unit-tested): `oj-close-diag ts=… up=… ev=… [state=…]
+ * [rung=…] [held=…] [detail=…]`. One grep-able line; detail whitespace
+ * collapses to `_` so the k=v shape stays machine-parseable. */
+export function closeDiagLine(d: CloseDiag): string {
+  const now = typeof performance !== 'undefined' ? performance.now() : 0;
+  const parts = ['oj-close-diag', `ts=${Date.now()}`, `up=${Math.round(now - DIAG_BOOT_MS)}`, `ev=${d.ev}`];
+  if (d.state) parts.push(`state=${d.state}`);
+  if (d.rung) parts.push(`rung=${d.rung}`);
+  if (d.heldMs !== undefined) parts.push(`held=${Math.round(d.heldMs)}`);
+  if (d.detail) parts.push(`detail=${d.detail.replace(/\s+/g, '_')}`);
+  return parts.join(' ');
+}
+
+/** Emit one close-path diagnostic line: console + (native only) the
+ * persistent Rust file sink. Best-effort everywhere — a diag failure must
+ * never affect the close path itself. */
+export function closeDiag(d: CloseDiag): void {
+  const line = closeDiagLine(d);
+  try {
+    console.info(line);
+  } catch {
+    // console can already be gone in a dying webview
+  }
+  if (!isNative) return;
+  void (async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('close_diag', { line });
+  })().catch(() => {
+    // the sink is advisory; the close must proceed regardless
+  });
+}
+
+/**
+ * Cancel path: the window STAYS OPEN — tell the Rust shell to disarm the
+ * close watchdog (`close_guard_release` clears the close-requested latch).
+ * Without this release the watchdog — which only ever sees Destroyed or
+ * silence — force-exits the app a few seconds after a CANCELLED close
+ * (the W1a state-dependence bug: cancel silently quit the app). Best-effort
+ * like the beat: a failed release must never become an unhandled rejection.
+ */
+export async function releaseCloseHold(): Promise<void> {
+  if (!isNative) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('close_guard_release');
+  } catch {
+    // advisory only; a dead shell means the watchdog is moot anyway
+  }
+}
+
 /**
  * Close-confirm guard. THE single choke point for every close trigger —
  * topbar X, OS titlebar X, Alt-F4, taskbar close, WM_CLOSE all funnel into
- * the window's CloseRequested event, so one listener covers them all.
+ * the window's CloseRequested event, so one listener covers them all. The
+ * event payload does NOT say which OS route fired (they all collapse to
+ * WM_CLOSE on Windows) — the diagnostic log records `trigger` honestly as
+ * unknown rather than guessing.
  *
- * Lifecycle (hardened twice: v0.2.0 "unkillable window" and the v0.2.1
- * stuck-flag regression the founder hit on Windows):
+ * Lifecycle (hardened three times: v0.2.0 "unkillable window", the v0.2.1
+ * stuck-flag regression, and W1a's cancel-vs-watchdog race):
  * 1. Clean project → return WITHOUT preventDefault: the default close
  *    proceeds immediately, no dialog, no plugin in the loop.
  * 2. Dirty project → preventDefault, then the caller's in-page confirm
  *    (Save / Discard / Cancel — see Studio). The 15s watchdog + a thrown or
  *    rejected confirm both fall through to termination.
- * 3. Termination is an ESCALATION LADDER, every rung time-boxed:
+ * 3. Cancel → the hold is RELEASED: the in-page pings stop AND Rust's
+ *    close-requested latch is cleared (releaseHold), so the watchdog can
+ *    never fire for a close that ended in "stay open".
+ * 4. Termination is an ESCALATION LADDER, every rung time-boxed:
  *    destroy → destroy retry → close (re-entry passes through, see below)
  *    → 1.5s grace → Rust force_exit. A destroy() that hangs or rejects can
  *    NEVER wedge the guard again: while the ladder runs, a further close is
@@ -291,6 +371,10 @@ export interface CloseGuardOpts {
   beat?: () => void;
   /** Last rung (tests inject a spy). Default: the Rust force_exit command. */
   forceExit?: () => Promise<void>;
+  /** Cancel path (tests inject a spy): releases the held close Rust-side
+   * (close_guard_release) so the close watchdog never fires for a close
+   * that ended in "stay open". Default: releaseCloseHold. */
+  releaseHold?: () => Promise<void>;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -314,6 +398,7 @@ export function closeRequestedHandler(
   const destroyTimeoutMs = opts?.destroyTimeoutMs ?? 3_000;
   const beat = opts?.beat ?? closeGuardBeat;
   const forceExit = opts?.forceExit ?? forceExitApp;
+  const releaseHold = opts?.releaseHold ?? releaseCloseHold;
   let confirming = false;
   let terminating = false;
   // Latches after the FIRST failed/hung destroy: from that moment a close
@@ -327,6 +412,12 @@ export function closeRequestedHandler(
   let timer: ReturnType<typeof setTimeout> | null = null;
   let fireTimeout: (() => void) | null = null;
   let fired = false;
+  // Held-time clock: set when a dirty close is taken, cleared when the
+  // hold ends (cancel released / ladder done). Every diag line while a
+  // close is in flight carries `held=<ms>` so a hardware log shows the
+  // exact gap between the user's X press and each escalation.
+  let heldAt: number | null = null;
+  const held = (): number | undefined => (heldAt === null ? undefined : performance.now() - heldAt);
   const arm = (): void => {
     if (timer !== null) clearTimeout(timer);
     timer = setTimeout(() => {
@@ -338,20 +429,39 @@ export function closeRequestedHandler(
     if (fired || fireTimeout === null) return; // not waiting, or already closing
     arm();
     opts?.onGuardEvent?.('watchdog re-armed — save still in flight');
+    closeDiag({ ev: 'watchdog_rearmed', state: 'confirming', heldMs: held(), detail: 'save still in flight' });
   };
   opts?.registerExtend?.(extend);
 
-  /** The escalation ladder. Every rung is time-boxed; the rungs after the
-   * destroy retries cannot be swallowed by this guard (destroyFailed makes
-   * re-entries pass through, and the final force_exit bypasses the window
-   * layer entirely). Never throws. */
+  /** The escalation ladder. Every rung is time-boxed and diag-logged; the
+   * rungs after the destroy retries cannot be swallowed by this guard
+   * (destroyFailed makes re-entries pass through, and the final force_exit
+   * bypasses the window layer entirely). Never throws. */
   const terminate = async (): Promise<void> => {
+    closeDiag({ ev: 'ladder_start', state: 'terminating', heldMs: held() });
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const r = await withTimeout(win.destroy(), destroyTimeoutMs);
-        if (r !== 'timeout') return; // resolved — the window is going away
+        if (r !== 'timeout') {
+          closeDiag({ ev: 'ladder_rung', state: 'terminating', rung: `destroy-${attempt}`, heldMs: held(), detail: 'ok' });
+          return; // resolved — the window is going away
+        }
+        closeDiag({
+          ev: 'ladder_rung',
+          state: 'terminating',
+          rung: `destroy-${attempt}`,
+          heldMs: held(),
+          detail: `timeout_after_${destroyTimeoutMs}ms`,
+        });
         opts?.onGuardEvent?.(`destroy timed out (attempt ${attempt}) — escalating`);
       } catch (e) {
+        closeDiag({
+          ev: 'ladder_rung',
+          state: 'terminating',
+          rung: `destroy-${attempt}`,
+          heldMs: held(),
+          detail: `failed_${String(e)}`,
+        });
         opts?.onGuardEvent?.(`destroy failed (${String(e)}) — escalating`);
       }
       destroyFailed = true;
@@ -361,16 +471,47 @@ export function closeRequestedHandler(
     try {
       const r = await withTimeout(win.close(), destroyTimeoutMs);
       if (r !== 'timeout') {
+        closeDiag({ ev: 'ladder_rung', state: 'terminating', rung: 'close', heldMs: held(), detail: 'ok_1.5s_grace' });
         await sleep(1_500); // still running JS = the close did not take effect
         opts?.onGuardEvent?.('close fallback ineffective — force exit');
+        closeDiag({
+          ev: 'ladder_rung',
+          state: 'terminating',
+          rung: 'close',
+          heldMs: held(),
+          detail: 'ineffective_after_1500ms_grace',
+        });
+      } else {
+        closeDiag({
+          ev: 'ladder_rung',
+          state: 'terminating',
+          rung: 'close',
+          heldMs: held(),
+          detail: `timeout_after_${destroyTimeoutMs}ms`,
+        });
       }
     } catch (e) {
+      closeDiag({
+        ev: 'ladder_rung',
+        state: 'terminating',
+        rung: 'close',
+        heldMs: held(),
+        detail: `failed_${String(e)}`,
+      });
       opts?.onGuardEvent?.(`close fallback failed (${String(e)}) — force exit`);
     }
     try {
       await withTimeout(forceExit(), 2_000);
+      closeDiag({ ev: 'ladder_rung', state: 'terminating', rung: 'force_exit', heldMs: held(), detail: 'ok' });
       return; // the process is exiting right now
-    } catch {
+    } catch (e) {
+      closeDiag({
+        ev: 'ladder_rung',
+        state: 'terminating',
+        rung: 'force_exit',
+        heldMs: held(),
+        detail: `failed_${String(e)}`,
+      });
       opts?.onGuardEvent?.('force_exit failed — kill the app from the task manager');
     }
   };
@@ -382,26 +523,59 @@ export function closeRequestedHandler(
         // close rung or a USER RETRY — let the default close machinery try.
         // Never preventDefault, never swallow (the stuck-flag regression).
         opts?.onGuardEvent?.('close while destroy-failed — default close retried');
+        closeDiag({
+          ev: 'reentry_passthrough',
+          state: 'terminating',
+          heldMs: held(),
+          detail: 'destroy-failed_default_close_retried_unprevented',
+        });
         return;
       }
       event.preventDefault(); // destroy in flight and healthy — nothing to decide
       opts?.onGuardEvent?.('close ignored: already terminating');
+      closeDiag({
+        ev: 'reentry_swallowed',
+        state: 'terminating',
+        heldMs: held(),
+        detail: 'destroy_in_flight_and_healthy',
+      });
       return;
     }
-    if (!isDirty()) return; // clean: default close, no dialog
+    if (!isDirty()) {
+      // clean: default close, no dialog
+      closeDiag({ ev: 'close_request', state: 'clean', detail: 'default_close_no_dialog' });
+      return;
+    }
     event.preventDefault();
     if (confirming) {
       // The confirm dialog owns the decision — extra X presses (Alt-F4 spam)
       // must not stack second dialogs on top of it.
       opts?.onGuardEvent?.('close ignored: confirm already open');
+      closeDiag({
+        ev: 'reentry_while_confirming',
+        state: 'confirming',
+        heldMs: held(),
+        detail: 'confirm_dialog_owns_the_decision',
+      });
       return;
     }
     confirming = true;
+    heldAt = performance.now();
     opts?.onGuardEvent?.('close held: dirty project');
+    closeDiag({ ev: 'close_request', state: 'dirty', heldMs: 0, detail: 'held_in_page_confirm_opening' });
     // Guard-alive pings for the Rust watchdog: every 2s while this guard
     // owns a held close (confirm + ladder). Stopping the pings is exactly
-    // what lets the Rust watchdog fire if this JS ever goes silent.
-    const beatTimer = setInterval(() => beat(), 2_000);
+    // what lets the Rust watchdog fire if this JS ever goes silent. A ping
+    // that THROWS (dead IPC) must never break the guard — the throw is
+    // swallowed here; the resulting Rust-side silence is the correct
+    // signal and the watchdog acts on it.
+    const beatTimer = setInterval(() => {
+      try {
+        beat();
+      } catch {
+        // beat failure is advisory; the watchdog sees the silence instead
+      }
+    }, 2_000);
     let choice: CloseChoice | 'timeout';
     try {
       choice = await Promise.race([
@@ -413,6 +587,12 @@ export function closeRequestedHandler(
       ]);
     } catch (e) {
       opts?.onGuardEvent?.(`confirm failed (${String(e)}) — closing anyway`);
+      closeDiag({
+        ev: 'confirm_failed',
+        state: 'confirming',
+        heldMs: held(),
+        detail: `${String(e)}_closing_anyway`,
+      });
       choice = 'timeout'; // a dead confirm path must never trap the user
     }
     if (timer !== null) clearTimeout(timer); // settled — no stray close later
@@ -421,25 +601,58 @@ export function closeRequestedHandler(
     confirming = false;
     if (choice === 'cancel') {
       clearInterval(beatTimer); // explicit stay — window remains open
+      heldAt = null;
+      // W1a: tell Rust the close was RELEASED. The close-requested latch is
+      // only cleared by Destroyed otherwise — a cancelled dirty close left
+      // it latched and the watchdog force-exited the app seconds later.
+      void releaseHold().catch(() => {});
+      opts?.onGuardEvent?.('close released — user chose to keep the project open');
+      closeDiag({
+        ev: 'close_released',
+        state: 'dirty',
+        heldMs: undefined,
+        detail: 'user_cancelled_window_stays_open_watchdog_disarmed',
+      });
       return;
     }
     terminating = true;
     opts?.onGuardEvent?.(
       choice === 'timeout' ? 'watchdog fired — closing anyway' : `close confirmed (${choice})`,
     );
+    closeDiag({
+      ev: choice === 'timeout' ? 'watchdog_fired' : 'confirm_settled',
+      state: 'dirty',
+      heldMs: held(),
+      detail: choice === 'timeout' ? 'confirm_never_settled_closing_anyway' : `choice_${choice}`,
+    });
     void terminate().finally(() => {
       clearInterval(beatTimer); // ladder done — silence now arms the Rust watchdog
+      heldAt = null;
+      closeDiag({ ev: 'ladder_done', state: 'terminating', detail: 'pings_stopped_silence_arms_rust_watchdog' });
     });
   };
 }
 
+/** Install the guard on the current window. Returns the CloseRequested
+ * unlisten fn (a no-op on web) so the caller can clean up on unmount —
+ * React StrictMode's dev double-mount otherwise leaves TWO guards armed
+ * (double dialogs decisions + doubled diag lines per close). A failed
+ * install logs state=failed and rethrows so the caller can surface it. */
 export async function installCloseGuard(
   isDirty: () => boolean,
   confirmDirty: () => Promise<CloseChoice>,
   opts?: CloseGuardOpts,
-): Promise<void> {
-  if (!isNative) return;
-  const { getCurrentWindow } = await import('@tauri-apps/api/window');
-  const win = getCurrentWindow();
-  await win.onCloseRequested(closeRequestedHandler(win, isDirty, confirmDirty, opts));
+): Promise<() => void> {
+  if (!isNative) return () => {};
+  closeDiag({ ev: 'guard_install', state: 'starting' });
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    const win = getCurrentWindow();
+    const unlisten = await win.onCloseRequested(closeRequestedHandler(win, isDirty, confirmDirty, opts));
+    closeDiag({ ev: 'guard_install', state: 'ok', detail: 'close_requested_choke_point_armed' });
+    return unlisten;
+  } catch (e) {
+    closeDiag({ ev: 'guard_install', state: 'failed', detail: String(e) });
+    throw e;
+  }
 }

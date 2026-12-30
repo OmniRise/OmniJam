@@ -10,7 +10,13 @@
  * eat closes again.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { closeRequestedHandler, type CloseEventLike, type CloseWinLike } from '../src/native/tauri.js';
+import {
+  closeDiagLine,
+  closeRequestedHandler,
+  installCloseGuard,
+  type CloseEventLike,
+  type CloseWinLike,
+} from '../src/native/tauri.js';
 
 function trackedWin(destroyErr?: Error): { win: CloseWinLike; destroyed: () => number; closed: () => number } {
   let destroyed = 0;
@@ -376,5 +382,198 @@ describe('closeRequestedHandler watchdog extend (save-in-flight, P0 sweep)', () 
     await vi.advanceTimersByTimeAsync(5_000); // unextended deadline holds
     await run;
     expect(destroyed()).toBe(1);
+  });
+});
+
+// ----- W1a: identical close behavior in every state + the diagnostic log -----
+
+describe('W1a: cancel releases the hold (Rust close-watchdog disarm)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('cancel → releaseHold fires EXACTLY once, the window stays open, nothing destroys', async () => {
+    // W1a founder repro, JS side: the watchdog latch was only cleared by
+    // Destroyed, so a cancelled dirty close stayed latched Rust-side and the
+    // app force-exited seconds after the user chose "stay open".
+    const { win, destroyed } = trackedWin();
+    const releaseHold = vi.fn(async () => {});
+    const handler = closeRequestedHandler(win, () => true, async () => 'cancel', { releaseHold });
+    const ev = makeEvent();
+    await handler(ev);
+    expect(ev.prevented()).toBe(true);
+    expect(destroyed()).toBe(0);
+    expect(releaseHold).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10_000); // no straggler closes, ever
+    expect(destroyed()).toBe(0);
+    expect(releaseHold).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-entry while confirming does NOT release; the owning close does', async () => {
+    const { win } = trackedWin();
+    const releaseHold = vi.fn(async () => {});
+    let resolveConfirm: (c: 'cancel') => void = () => {};
+    const handler = closeRequestedHandler(
+      win,
+      () => true,
+      () =>
+        new Promise<'cancel'>((r) => {
+          resolveConfirm = r;
+        }),
+      { releaseHold },
+    );
+    const run1 = handler(makeEvent());
+    await handler(makeEvent()); // Alt-F4 spam while the dialog owns the decision
+    expect(releaseHold).not.toHaveBeenCalled();
+    resolveConfirm('cancel');
+    await run1;
+    expect(releaseHold).toHaveBeenCalledTimes(1);
+  });
+
+  it('save/discard paths never release (the ladder owns termination)', async () => {
+    const { win, destroyed } = trackedWin();
+    const releaseHold = vi.fn(async () => {});
+    const handler = closeRequestedHandler(win, () => true, async () => 'discard', { releaseHold });
+    await handler(makeEvent());
+    expect(destroyed()).toBe(1);
+    expect(releaseHold).not.toHaveBeenCalled();
+  });
+});
+
+describe('W1a: watchdog beat failure → force exit (dialog-failed escalation)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('a beat that THROWS never breaks the guard; the ladder still reaches force_exit', async () => {
+    // Dead IPC: every close_guard_ping rejects/throws. The guard must keep
+    // running (the Rust-side silence is the correct signal, not a JS crash)
+    // and the dialog-failed escalation must still ALWAYS exit.
+    const beat = vi.fn(() => {
+      throw new Error('IPC dead');
+    });
+    const win: CloseWinLike = {
+      destroy: vi.fn(async () => {
+        throw new Error('wedged');
+      }),
+      close: vi.fn(async () => {
+        throw new Error('wedged');
+      }),
+    };
+    const forceExit = vi.fn(async () => {});
+    const handler = closeRequestedHandler(win, () => true, () => new Promise(() => {}), {
+      beat,
+      forceExit,
+      watchdogMs: 5_000,
+      destroyTimeoutMs: 100,
+    });
+    const run = handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(5_100); // watchdog fires (confirm never settles)
+    await run;
+    await vi.advanceTimersByTimeAsync(300); // destroy ×2 deadlines
+    await vi.advanceTimersByTimeAsync(100); // close rung deadline (throws — no grace)
+    await vi.advanceTimersByTimeAsync(0); // force_exit rung
+    expect(forceExit).toHaveBeenCalledTimes(1);
+    expect(beat.mock.calls.length).toBeGreaterThanOrEqual(2); // pings ran while held
+  });
+});
+
+describe('W1a: close-path diagnostic log', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function captureConsole(): { lines: string[]; restore: () => void } {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'info').mockImplementation((...args: unknown[]) => {
+      lines.push(String(args[0]));
+    });
+    return { lines, restore: () => spy.mockRestore() };
+  }
+
+  it('dialog-failed escalation logs EVERY decision point with state, rung and held-time', async () => {
+    const { lines, restore } = captureConsole();
+    const win: CloseWinLike = {
+      destroy: () => new Promise<void>(() => {}), // wedged IPC — never settles
+      close: () => new Promise<void>(() => {}),
+    };
+    const forceExit = vi.fn(async () => {});
+    const handler = closeRequestedHandler(win, () => true, () => new Promise(() => {}), {
+      watchdogMs: 5_000,
+      destroyTimeoutMs: 100,
+      forceExit,
+    });
+    const run = handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(5_000);
+    await run;
+    await vi.advanceTimersByTimeAsync(100); // destroy rung 1
+    await vi.advanceTimersByTimeAsync(100); // destroy rung 2
+    await vi.advanceTimersByTimeAsync(100); // close rung
+    await vi.advanceTimersByTimeAsync(0); // force_exit rung
+    restore();
+    const structured = lines.filter((l) => l.startsWith('oj-close-diag ts='));
+    expect(structured.length).toBeGreaterThanOrEqual(8);
+    const joined = lines.join('\n');
+    expect(joined).toContain('ev=close_request');
+    expect(joined).toContain('state=dirty');
+    expect(joined).toContain('ev=watchdog_fired');
+    expect(joined).toContain('ev=ladder_start');
+    expect(joined).toContain('rung=destroy-1');
+    expect(joined).toContain('rung=destroy-2');
+    expect(joined).toContain('rung=close');
+    expect(joined).toContain('rung=force_exit');
+    expect(joined).toContain('ev=ladder_done');
+    expect(joined).toMatch(/held=\d+/); // timings are in every in-flight line
+  });
+
+  it('clean close logs state=clean with no rung; cancel logs close_released', async () => {
+    const { lines, restore } = captureConsole();
+    const { win } = trackedWin();
+    const releaseHold = vi.fn(async () => {});
+    const clean = closeRequestedHandler(win, () => false, async () => 'cancel');
+    await clean(makeEvent());
+    const dirty = closeRequestedHandler(win, () => true, async () => 'cancel', { releaseHold });
+    await dirty(makeEvent());
+    restore();
+    const joined = lines.join('\n');
+    expect(joined).toContain('state=clean');
+    expect(joined).toContain('ev=close_released');
+  });
+
+  it('closeDiagLine stays one grep-able line; detail whitespace collapses', () => {
+    const line = closeDiagLine({
+      ev: 'ladder_rung',
+      state: 'terminating',
+      rung: 'destroy-1',
+      heldMs: 123.6,
+      detail: 'failed: Error COM\nbinding wedged',
+    });
+    expect(line.startsWith('oj-close-diag ts=')).toBe(true);
+    expect(line).toContain('up=');
+    expect(line).toContain('ev=ladder_rung');
+    expect(line).toContain('state=terminating');
+    expect(line).toContain('rung=destroy-1');
+    expect(line).toContain('held=124');
+    expect(line).toContain('detail=failed:_Error_COM_binding_wedged');
+    expect(line).not.toContain('\n');
+    const bare = closeDiagLine({ ev: 'close_request', state: 'clean' });
+    expect(bare).not.toContain('rung=');
+    expect(bare).not.toContain('held=');
+    expect(bare).not.toContain('detail=');
+  });
+
+  it('installCloseGuard on web resolves to a no-op unlisten and never touches Tauri', async () => {
+    const unlisten = await installCloseGuard(() => false, async () => 'cancel');
+    expect(typeof unlisten).toBe('function');
+    expect(() => unlisten()).not.toThrow();
   });
 });

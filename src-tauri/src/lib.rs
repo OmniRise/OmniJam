@@ -6,6 +6,8 @@
 //! the two things JS cannot do: single-instance argv forwarding and the
 //! open-on-launch project path (double-click / `omnijam file.omnijam`).
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -44,6 +46,58 @@ fn watchdog_should_exit(requested: bool, beat_age: Option<Duration>) -> bool {
     requested && beat_age.map_or(true, |age| age > WATCHDOG_STALE)
 }
 
+/// Pure latch release (unit-tested): clear the close-requested bit. The
+/// Cancel path calls this Rust-side (`close_guard_release`) — the latch is
+/// otherwise only cleared by Destroyed, so a cancelled dirty close used to
+/// stay latched and the watchdog force-exited the app seconds later.
+fn release_close_hold(requested: &AtomicBool) {
+    requested.store(false, Ordering::Relaxed);
+}
+
+// ----- close-path diagnostic log (W1a P0) -----
+
+/// Epoch milliseconds (no deps): diag lines from Rust and JS share the
+/// `ts=` field (JS uses Date.now()) so both sources interleave in one file.
+fn epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// One close-path diagnostic line, Rust-side (pure — unit-tested). Same
+/// shape as the JS emitter's lines so `grep oj-close-diag` covers both.
+fn close_diag_line(ev: &str, detail: &str) -> String {
+    let mut s = format!("oj-close-diag ts={} src=rust ev={ev}", epoch_ms());
+    if !detail.is_empty() {
+        s.push_str(&format!(" detail={}", detail.replace(char::is_whitespace, "_")));
+    }
+    s
+}
+
+/// Append one line to `<log dir>/close-diag.log`. Per-line open/append/
+/// flush: a crash — including the watchdog's own force-exit — keeps every
+/// line written before it. Returns the path (Err on IO failure; callers
+/// are best-effort and never let a diag failure affect the close path).
+fn append_close_diag(dir: &Path, line: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("close-diag.log");
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.flush()?;
+    Ok(path)
+}
+
+/// Emit a Rust-side close diag line (window events + watchdog fire):
+/// stderr for dev runs, the persistent file for everything else — release
+/// Windows builds have NO console, so the file is the only trace.
+fn rust_close_diag(ev: &str, detail: &str) {
+    let line = close_diag_line(ev, detail);
+    eprintln!("{line}");
+    let _ = append_close_diag(&crash::report_dir(), &line);
+}
+
 /// Launch path shared with the frontend: the webview attaches its event
 /// listener after Rust setup runs, so an argv path would miss `oj://open-path`.
 /// The frontend polls `launch_project_path` on boot instead.
@@ -77,6 +131,34 @@ fn force_exit() {
     std::process::exit(0);
 }
 
+/// Command: the JS close guard logged one decision point. Persisted here so
+/// the diagnostic log survives the crash — this file is the ONLY trace in
+/// release Windows builds (no console). Sanitized: one line per event,
+/// bounded length, from our own frontend only.
+#[tauri::command]
+fn close_diag(line: String) -> Result<(), String> {
+    let line = line.replace(['\n', '\r'], " ");
+    let line: String = line.chars().take(400).collect();
+    eprintln!("{line}");
+    append_close_diag(&crash::report_dir(), &line).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Command: the JS guard RELEASED a held close (Cancel). Clears the
+/// close-requested latch — the watchdog must never fire for a close that
+/// ended in "stay open". (W1a root cause: the latch was only cleared by
+/// Destroyed, so a cancelled dirty close stayed latched and the watchdog
+/// force-exited the app ~6s later — the state-dependent close behavior the
+/// founder reported.)
+#[tauri::command]
+fn close_guard_release(watchdog: tauri::State<'_, CloseWatchdog>) -> Result<(), String> {
+    release_close_hold(&watchdog.requested);
+    rust_close_diag(
+        "close_released",
+        "rust: JS guard cancelled the held close - watchdog disarmed",
+    );
+    Ok(())
+}
+
 /// Spawn the 1s-tick watchdog thread: force-exit when a close was requested
 /// and the JS guard has gone silent (see `watchdog_should_exit`).
 fn spawn_close_watchdog(app: tauri::AppHandle) {
@@ -90,6 +172,10 @@ fn spawn_close_watchdog(app: tauri::AppHandle) {
                 (w.requested.load(Ordering::Relaxed), beat)
             };
             if watchdog_should_exit(requested, beat_age) {
+                rust_close_diag(
+                    "watchdog_fire",
+                    "close_requested_but_JS_guard_silent_over_6s_force_exit",
+                );
                 eprintln!("oj-close-watchdog: close requested but the JS guard went silent — force exit");
                 std::process::exit(0);
             }
@@ -135,11 +221,16 @@ pub fn run() {
                     }
                     w.requested.store(true, Ordering::Relaxed);
                 }
+                // Diag: the shell-level view of every close trigger (topbar
+                // X, titlebar X, Alt-F4, taskbar — all funnel here, the
+                // payload does not say which OS route fired).
+                rust_close_diag("close_request", "rust: shell saw the close request");
             }
             tauri::WindowEvent::Destroyed => {
                 if let Some(w) = window.app_handle().try_state::<CloseWatchdog>() {
                     w.requested.store(false, Ordering::Relaxed);
                 }
+                rust_close_diag("destroyed", "rust: window destroyed - watchdog disarmed");
             }
             _ => {}
         })
@@ -155,7 +246,9 @@ pub fn run() {
             project_fs::read_project_bytes,
             project_fs::write_project_bytes,
             close_guard_ping,
+            close_guard_release,
             force_exit,
+            close_diag,
             audio::audio_enumerate,
             audio::audio_open_output,
             audio::audio_close_output,
@@ -228,5 +321,48 @@ mod tests {
     fn watchdog_never_fires_without_a_close_request() {
         assert!(!watchdog_should_exit(false, None));
         assert!(!watchdog_should_exit(false, Some(WATCHDOG_STALE + Duration::from_secs(60))));
+    }
+
+    #[test]
+    fn release_clears_the_close_latch_so_a_cancelled_close_never_exits() {
+        // W1a repro: dirty → X → Cancel left `requested` latched → the
+        // watchdog force-exited the app ~6s later. The release must both
+        // clear the bit and take the watchdog decision with it.
+        let requested = AtomicBool::new(true);
+        assert!(watchdog_should_exit(requested.load(Ordering::Relaxed), None));
+        release_close_hold(&requested);
+        assert!(!requested.load(Ordering::Relaxed));
+        assert!(!watchdog_should_exit(requested.load(Ordering::Relaxed), None));
+        assert!(!watchdog_should_exit(requested.load(Ordering::Relaxed), Some(WATCHDOG_STALE * 10)));
+    }
+
+    #[test]
+    fn close_diag_lines_share_the_js_shape_and_stay_one_line() {
+        let line = close_diag_line("watchdog_fire", "guard silent\nsecond line");
+        assert!(line.starts_with("oj-close-diag ts="));
+        assert!(line.contains("src=rust"));
+        assert!(line.contains("ev=watchdog_fire"));
+        assert!(line.contains("detail=guard_silent_second_line")); // whitespace collapses
+        assert!(!line.contains('\n'));
+        // Empty detail omits the field entirely.
+        let bare = close_diag_line("destroyed", "");
+        assert!(bare.starts_with("oj-close-diag ts="));
+        assert!(bare.contains("ev=destroyed"));
+        assert!(!bare.contains("detail"));
+    }
+
+    #[test]
+    fn close_diag_appends_line_by_line_and_survives_the_crash() {
+        let dir = std::env::temp_dir().join(format!("oj-close-diag-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = append_close_diag(&dir, "oj-close-diag ts=1 ev=a").expect("append 1");
+        let second = append_close_diag(&dir, "oj-close-diag ts=2 ev=b").expect("append 2");
+        assert_eq!(first, second); // one file, appended per line
+        let text = std::fs::read_to_string(dir.join("close-diag.log")).expect("read back");
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            vec!["oj-close-diag ts=1 ev=a", "oj-close-diag ts=2 ev=b"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
