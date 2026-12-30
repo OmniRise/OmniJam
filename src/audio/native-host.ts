@@ -750,7 +750,10 @@ export class NativeAudioHost implements StudioHost {
       this.roundTripMs = open.estimateMs;
       this.playing = open.playing;
       this.audible = open.position;
-      return { ok: true };
+      // The EFFECTIVE device rides the result: open.device is what Rust
+      // actually opened, and the picker must reflect that, never the
+      // requested id (selection follows sound).
+      return { ok: true, device: open.device, rate: open.rate };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }

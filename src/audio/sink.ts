@@ -62,6 +62,16 @@ export type SinkResult =
  * Swap the output device on a LIVE context. No transport stop, no context
  * recreation — setSinkId reroutes playback mid-run. Returns a discriminated
  * result instead of throwing so the UI can put failures in the status line.
+ *
+ * RESOLUTION IS NECESSARY, NOT SUFFICIENT (Chromium gap): a resolved
+ * setSinkId does not prove the endpoint produces sound — Chromium can
+ * resolve for a device that then fails to open (unplugged, driver reset),
+ * leaving the graph silent while the picker shows the new device. There is
+ * no in-page API to probe the audible endpoint (the resolution carries no
+ * handle), so callers treat resolution as the best available signal:
+ * success = the picker follows the resolution, failure = revert + status.
+ * True audio-truth probing only exists on the native host (Rust reports
+ * open.device for the stream it actually opened).
  */
 export async function applySink(ctx: SinkContext, deviceId: string): Promise<SinkResult> {
   const setSinkId = ctx.setSinkId;

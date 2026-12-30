@@ -1155,20 +1155,31 @@ export default function Studio() {
         m.installDevErrorSurface(window, import.meta.env.DEV);
       })
       .catch((e: unknown) => console.error('[omnijam] dev error surface failed:', e));
+    // ----- close-guard -----
     // Close-confirm (P0 lifecycle): clean closes immediately; dirty opens the
     // in-page Save/Discard/Cancel dialog; watchdog closes even if it wedges.
     // A FAILED INSTALL is surfaced honestly: without the guard a dirty close
-    // would skip the save prompt silently.
+    // would skip the save prompt silently. W1a: the install returns the
+    // CloseRequested unlisten — StrictMode's dev double-mount otherwise
+    // leaves TWO guards armed (two diag lines per close, the stale-resolve
+    // hack papering over it), so the unlisten is wired into the cleanup.
+    let guardUnlisten: (() => void) | null = null;
+    let guardCancelled = false;
     void installCloseGuard(() => dirtyRef.current, openCloseConfirm, {
       onGuardEvent: (why) => setStatus(why),
       registerExtend: (extend) => {
         closeWatchdogExtendRef.current = extend;
       },
-    }).catch(() => {
-      const msg = 'Close guard failed to install — closing will NOT ask to save';
-      setStatus(msg);
-      console.error(`[omnijam] ${msg}`);
-    });
+    })
+      .then((unlisten) => {
+        if (guardCancelled) unlisten();
+        else guardUnlisten = unlisten;
+      })
+      .catch(() => {
+        const msg = 'Close guard failed to install — closing will NOT ask to save';
+        setStatus(msg);
+        console.error(`[omnijam] ${msg}`);
+      });
     // Close-lifecycle probe (inert without OJ_CLOSE_PROBE on the shell):
     // gets the real dirty-setter so it can drive the founder's exact repro.
     void import('../native/closeProbe.js')
@@ -1190,6 +1201,9 @@ export default function Studio() {
       })
       .catch((e: unknown) => console.error('[omnijam] open-path listener failed:', e));
     return () => {
+      // ----- close-guard -----
+      guardCancelled = true;
+      guardUnlisten?.();
       if (unlisten) unlisten();
     };
     // Mount-only: handlers read refs/setters, so no deps are needed.
@@ -1364,29 +1378,48 @@ export default function Studio() {
     setStatus(`${label} (${name}) deleted — Ctrl+Z brings it back`);
   };
 
+  // ----- output picker -----
   // Output device swap on the LIVE context. applySink never throws — every
   // rejection lands in the status line and the select reverts to the device
   // actually in effect. The transport is never stopped: setSinkId reroutes
-  // audio mid-run on the existing context.
+  // audio mid-run on the existing context. LAW: selection follows sound —
+  // the select may only ever show a device that is audibly playing.
+  const deviceLabel = (id: string): string =>
+    id === '' ? 'System default' : (outputs.find((o) => o.deviceId === id)?.label ?? id);
+
   const changeOutput = (e: ChangeEvent<HTMLSelectElement>): void => {
     const select = e.currentTarget;
     const deviceId = select.value;
     const host = hostRef.current;
     if (host?.isNative && host.applyOutput) {
       // Native swap: reopen the cpal stream on the picked device (transport
-      // state preserved Rust-side). Persist on success, like setSinkId.
+      // state preserved Rust-side). The REPLY is the truth — res.device is
+      // open.device, the device Rust ACTUALLY opened, so the select can
+      // never claim a device that is not audible. A '' pick stays '' (it
+      // means "follow the OS default"); the resolved endpoint is named in
+      // the status line instead of hijacking the selection.
       const effective = sinkValue;
+      const keepLabel = sinkValue === '' ? 'System default' : sinkValue;
       void host.applyOutput(deviceId).then((res) => {
         if (res.ok) {
-          setSinkValue(deviceId);
-          saveSinkId(deviceId); // '' for System default — explicit, never deleted
+          const audible = deviceId === '' ? '' : (res.device ?? deviceId);
+          setSinkValue(audible);
+          saveSinkId(audible); // '' keeps the follow-the-OS-default intent
           // MUST call the method: a bare `host.roundTripEstMs` passed the
           // function itself into setState — React ran it as a lazy updater
           // with no `this` and the whole window whitescreened (v0.2.1 P0).
           setNativeEstMs(host.roundTripEstMs?.() ?? null);
-          setStatus(`Output: ${deviceId === '' ? 'System default' : deviceId} — native stream reopened`);
+          setStatus(
+            audible === ''
+              ? `Output: System default (${res.device ?? 'OS endpoint'}) — native stream reopened`
+              : `Output: ${res.device ?? audible} — native stream reopened`,
+          );
         } else {
-          setStatus(`output device rejected (${res.error ?? 'error'}) — keeping current output`);
+          // Refused = never opened: the atomic swap kept the Rust stream on
+          // the current device alive, so selection follows sound.
+          setStatus(
+            `Output device ${deviceId === '' ? 'System default' : deviceId} failed to open (${res.error ?? 'error'}) — keeping ${keepLabel}`,
+          );
           select.value = effective; // revert the DOM now; audio keeps playing
         }
       });
@@ -1404,9 +1437,15 @@ export default function Studio() {
         sinkPendingRef.current = null;
         setSinkValue(deviceId);
         saveSinkId(deviceId); // '' for System default — explicit, never deleted
+        setStatus(`Output: ${deviceLabel(deviceId)} — sink switched`);
       } else {
-        setStatus('output device rejected — keeping current output');
+        const reason = 'message' in res ? res.message : res.status;
+        setStatus(
+          `Output device ${deviceLabel(deviceId)} failed to open (${reason}) — keeping ${deviceLabel(effective)}`,
+        );
         select.value = effective; // revert the DOM now; audio keeps playing
+        // React state never moved (setSinkValue runs on success only), so
+        // the state and the reverted DOM agree — no disagreement window.
       }
     });
   };

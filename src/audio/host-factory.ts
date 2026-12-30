@@ -52,6 +52,15 @@ export interface CaptureInfo {
 export interface ApplyResult {
   ok: boolean;
   error?: string;
+  /**
+   * The device ACTUALLY opened — Rust's `open.device` truth, not the
+   * requested id. Selection and sound can never disagree: the picker
+   * reflects THIS value on success (a '' pick stays '' = follow the OS
+   * default; the concrete endpoint goes to the status line instead).
+   */
+  device?: string;
+  /** Sample rate the opened stream runs at (native success only). */
+  rate?: number;
 }
 
 /**

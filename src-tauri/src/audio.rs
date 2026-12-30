@@ -768,6 +768,15 @@ fn encode_pcm_b64(samples: &[f32]) -> String {
     BASE64_STANDARD.encode(bytes)
 }
 
+/// Close-first is ONLY for the same-device reopen (buffer preference): the
+/// device we still hold can refuse a second claim, and dropping our stream is
+/// the only way to release it. A DIFFERENT device's failure must never cost
+/// the old stream — keep it playing and report the error, so the selector and
+/// the audible output can never disagree.
+fn close_first_allowed(requested: Option<&str>, held: &str) -> bool {
+    requested == Some(held)
+}
+
 /// Open (or retarget) the output stream. Rebuilds the engine from the
 /// snapshot so a device switch keeps every track/clip/param and parks the
 /// playhead at its position; a running transport resumes.
@@ -797,6 +806,11 @@ pub fn audio_open_output(
         // (failed switch = status line, no silent window, no dead UI). The
         // one close-first fallback preserves the old contract for same-device
         // reopens (buffer preference), which can refuse a second claim.
+        // Verified engine-side (engine/src/native/output.rs): find_device is
+        // an exact-name match and NEVER substitutes the default device, so a
+        // resolved open.device is always the requested device (or, for a ''
+        // request, the OS default's concrete name). The JS select must
+        // reflect open.device from this reply, never the requested id.
         let stream = match open_output_stream(name, Some(g.snap.rate), buffer, g.build_engine()) {
             Ok(s) => {
                 // The new stream owns the device — only now drop the old one.
@@ -804,13 +818,33 @@ pub fn audio_open_output(
                 s
             }
             Err(e) => {
-                if g.out.is_none() {
+                let Some(old) = g.out.take() else {
+                    // First open — no stream to protect; the error is final.
                     return Err(map_err(e));
-                }
-                g.out = None;
-                match open_output_stream(name, Some(g.snap.rate), buffer, g.build_engine()) {
-                    Ok(s) => s,
-                    Err(e2) => return Err(map_err(e2)),
+                };
+                if close_first_allowed(name, &old.device_name) {
+                    // Same-device reopen (buffer preference): a second claim
+                    // on the device we still hold can be refused, and the
+                    // only way to release the claim is dropping our stream.
+                    // If the reopen then fails the device is truly gone and
+                    // the old audio cannot return: clear the emitter's core
+                    // so pushes stop targeting a dead stream, and report the
+                    // real error (the UI keeps the select here and says so).
+                    drop(old);
+                    match open_output_stream(name, Some(g.snap.rate), buffer, g.build_engine()) {
+                        Ok(s) => s,
+                        Err(e2) => {
+                            g.live.lock().expect("live cores poisoned").out = None;
+                            return Err(map_err(e2));
+                        }
+                    }
+                } else {
+                    // A DIFFERENT device refused: the old stream was never
+                    // stopped — put it straight back so audio keeps playing
+                    // while the UI reverts the selector and names the
+                    // failure. Selection and sound stay in agreement.
+                    g.out = Some(old);
+                    return Err(map_err(e));
                 }
             }
         };
@@ -1458,6 +1492,23 @@ mod tests {
         // Wrong length is an error, not garbage.
         assert!(decode_pcm_b64("AAAAAAA=").is_err());
         assert!(decode_pcm_b64("not base64!!").is_err());
+    }
+
+    /// THE SWAP CONTRACT (founder P0): a failed open of a DIFFERENT device
+    /// must never drop the playing stream (close-first only for the
+    /// same-device reopen, where a second claim can be refused). A '' request
+    /// arrives here as None (audio_open_output maps it), pinned too.
+    #[test]
+    fn close_first_is_only_for_the_same_device_reopen() {
+        assert!(close_first_allowed(Some("Speakers"), "Speakers"));
+        // Different device refused → old stream keeps playing.
+        assert!(!close_first_allowed(Some("Headphones"), "Speakers"));
+        // No prefix/partial collisions: exact name equality only.
+        assert!(!close_first_allowed(Some("Speakers 2"), "Speakers"));
+        assert!(!close_first_allowed(Some("Speakers"), "Speakers (2)"));
+        // System-default pick ('' → None) never close-firsts.
+        assert!(!close_first_allowed(None, "Speakers"));
+        assert!(!close_first_allowed(Some(""), "Speakers"));
     }
 
     #[test]
