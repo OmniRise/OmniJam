@@ -33,6 +33,12 @@ export function isAudioFile(file: { name: string; type: string }): boolean {
   return /\.(wav|mp3|ogg|oga|flac|m4a|aac|opus|webm)$/i.test(file.name);
 }
 
+// ----- midi -----
+/** True when a dropped/selected file is a Standard MIDI File (.mid/.midi). */
+export function isMidiFile(file: { name: string; type: string }): boolean {
+  return /\.(mid|midi)$/i.test(file.name);
+}
+
 // ----- timeline grid -----
 /**
  * Track name derived from a dropped audio file (the clip keeps the full
@@ -51,15 +57,17 @@ export function isProjectFile(file: { name: string; type: string }): boolean {
 }
 
 /**
- * Split a dropped FileList into project files (open path) and audio files
- * (import path), order preserved within each group. The first project file
- * wins when several are dropped at once — a window drop opens ONE project.
+ * Split a dropped FileList into project files (open path), MIDI files
+ * (import-as-MIDI-tracks path) and audio files (import path), order
+ * preserved within each group. The first project file wins when several are
+ * dropped at once — a window drop opens ONE project.
  */
-export function splitDroppedFiles(files: ArrayLike<File>): { projects: File[]; audio: File[] } {
+export function splitDroppedFiles(files: ArrayLike<File>): { projects: File[]; audio: File[]; midi: File[] } {
   const list = Array.from(files);
   return {
     projects: list.filter(isProjectFile),
-    audio: list.filter((f) => !isProjectFile(f) && isAudioFile(f)),
+    audio: list.filter((f) => !isProjectFile(f) && !isMidiFile(f) && isAudioFile(f)),
+    midi: list.filter((f) => !isProjectFile(f) && isMidiFile(f)),
   };
 }
 

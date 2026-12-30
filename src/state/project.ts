@@ -134,6 +134,23 @@ export interface Track {
    * in audio.rs refresh_monitor.
    */
   monitor: MonitorMode;
+  /**
+   * ----- midi ----- (v0.3-M1) Track content kind: 'audio' (default — the
+   * field is OPTIONAL so pre-M1 files/slots load unchanged) or 'midi'.
+   * A track is audio OR midi in M1: an audio track holds `clips` (PCM) and
+   * never `midiClips`; a midi track holds `midiClips` and its `clips` stays
+   * empty — which is exactly why playback skips MIDI silently by
+   * construction (engineClipsOf reads `clips` alone and pushes nothing).
+   * `trackKindFrom` is the ONE migration point (absent/garbage → 'audio',
+   * so unknown future kinds load tolerantly instead of failing the file).
+   */
+  kind?: TrackKind;
+  /**
+   * ----- midi ----- (v0.3-M1) MIDI clips (read-only preview in M1 — no
+   * piano-roll editing, no synth yet). Only midi tracks carry the field;
+   * the data model mirrors engine/src/graph/midi.rs.
+   */
+  midiClips?: MidiClip[];
 }
 
 /** ----- rec depth ----- (wave 5) Self-monitor modes, see {@link Track.monitor}. */
@@ -149,6 +166,90 @@ export const monitorFrom = (v: unknown): MonitorMode => {
   if (v === true) return 'auto';
   return 'off';
 };
+
+// ----- midi ----- (v0.3-M1) ==================================================
+/**
+ * MIDI data model — the TS mirror of engine/src/graph/midi.rs (PROJECT_PPQ,
+ * MidiEvent, tick→seconds). M1 scope: data + files + a read-only timeline
+ * preview. NO piano-roll editing, NO synth: MIDI tracks push zero audio
+ * clips, so playback and WAV export skip them silently by construction.
+ *
+ * TEMPO LAW (documented M1 limitation): a clip's ticks convert to seconds
+ * through the PROJECT tempo (one fixed tempo). SMF import honours the file's
+ * tempo metas for timeline placement, then rescales ticks into project time,
+ * so imported placement is correct for any source tempo; a project-wide
+ * tempo map is an M2 concern (the Rust TempoMap already carries points).
+ */
+
+/** The project-wide PPQ — matches PROJECT_PPQ in engine/src/graph/midi.rs. */
+export const MIDI_PPQ = 480;
+
+export type MidiEventKind = 'note_on' | 'note_off' | 'cc' | 'program';
+
+export interface MidiEvent {
+  /** Position in PPQ ticks from the clip start (0 = clip start). */
+  tick: number;
+  kind: MidiEventKind;
+  /** MIDI channel 0-15. */
+  channel: number;
+  /** Note/cc/program number (0-127). */
+  byte1: number;
+  /** Velocity/cc value (0-127; 0 for program changes). */
+  byte2: number;
+}
+
+export interface MidiClip {
+  id: string;
+  name: string;
+  /** Timeline start position in samples (same law as audio clips). */
+  start: number;
+  events: MidiEvent[];
+}
+
+/** Track content kind; the ONE migration point (absent/garbage → 'audio'). */
+export type TrackKind = 'audio' | 'midi';
+export const trackKindFrom = (v: unknown): TrackKind => (v === 'midi' ? 'midi' : 'audio');
+/** Effective kind of a track (the field is optional for migration safety). */
+export const trackKind = (t: Pick<Track, 'kind'>): TrackKind => (t.kind === 'midi' ? 'midi' : 'audio');
+export const isMidiTrack = (t: Pick<Track, 'kind'>): boolean => trackKind(t) === 'midi';
+
+/** Ticks → seconds at the project tempo (single fixed tempo — M1 law). */
+export const tickToSeconds = (tick: number, tempo: number): number =>
+  (Math.max(0, tick) / MIDI_PPQ) * (60 / Math.max(20, Math.min(300, tempo)));
+
+/** Ticks → samples at the project tempo + project rate (floor). */
+export const tickToSamples = (tick: number, tempo: number): number =>
+  Math.floor(tickToSeconds(tick, tempo) * SAMPLE_RATE);
+
+/** Samples → ticks at the project tempo + project rate (nearest tick). */
+export const samplesToTick = (samples: number, tempo: number): number =>
+  Math.round((Math.max(0, samples) / SAMPLE_RATE) * Math.max(20, Math.min(300, tempo)) * (MIDI_PPQ / 60));
+
+/** Clip length in samples: last event tick converted (0 for an empty clip). */
+export const midiClipLength = (clip: Pick<MidiClip, 'events'>, tempo: number): number => {
+  let end = 0;
+  for (const e of clip.events) end = Math.max(end, e.tick);
+  return tickToSamples(end, tempo);
+};
+
+/** Timeline end sample of a MIDI clip (start + derived length). */
+export const midiClipEnd = (clip: MidiClip, tempo: number): number =>
+  clip.start + midiClipLength(clip, tempo);
+
+/** Highest note pitch in a clip, or null when it has no notes (renderer lane math). */
+export const midiNoteRange = (events: ReadonlyArray<MidiEvent>): { min: number; max: number } | null => {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const e of events) {
+    if (e.kind === 'note_on' || e.kind === 'note_off') {
+      if (e.byte1 < min) min = e.byte1;
+      if (e.byte1 > max) max = e.byte1;
+    }
+  }
+  return min <= max ? { min, max } : null;
+};
+
+// ----- end midi -----
 
 /**
  * ----- record ux 1 ----- Effective monitor state (pure): ONE input stream
@@ -212,7 +313,7 @@ export const __resetSequencesForTests = (): void => {
   takeSeq = 0;
 };
 
-export const makeTrack = (name: string): Track => ({
+export const makeTrack = (name: string, kind: TrackKind = 'audio'): Track => ({
   id: newTrackId(),
   name,
   gain: 1,
@@ -226,6 +327,9 @@ export const makeTrack = (name: string): Track => ({
   fx: defaultFxParams(),
   clips: [],
   takes: [],
+  // ----- midi ----- (v0.3-M1) midi tracks carry midiClips and never audio
+  // clips (a track is audio OR midi in M1 — see {@link Track.kind}).
+  ...(kind === 'midi' ? { kind: 'midi' as const, midiClips: [] } : {}),
 });
 
 export const makeInitialProject = (): Project => ({
@@ -400,14 +504,19 @@ export const snapToGrid = (pos: number, tempo: number, mode: SnapMode): number =
   return Math.max(0, Math.round(p / grid) * grid);
 };
 
-/** End sample of a track's content (0 for an empty track). */
-export const trackEnd = (track: Track): number =>
-  track.clips.reduce((end, c) => Math.max(end, clipEnd(c)), 0);
+/** End sample of a track's content (0 for an empty track). MIDI clips count:
+ * the project length covers the whole arrangement (the timeline canvas and
+ * the WAV/SMF export lengths both read this). */
+export const trackEnd = (track: Track, tempo: number): number => {
+  let end = track.clips.reduce((e, c) => Math.max(e, clipEnd(c)), 0);
+  for (const m of track.midiClips ?? []) end = Math.max(end, midiClipEnd(m, tempo));
+  return end;
+};
 
 /** Project length in samples (max over tracks; at least one bar). */
 export const projectLength = (tracks: Track[], tempo: number): number => {
   let len = samplesPerBar(tempo);
-  for (const t of tracks) len = Math.max(len, trackEnd(t));
+  for (const t of tracks) len = Math.max(len, trackEnd(t, tempo));
   return len;
 };
 
@@ -659,6 +768,13 @@ export const renderClipAudio = (clip: Clip, xf?: ClipXf): Float32Array => {
  * export (export worker -> the same add_track_clip). Fades/trim/crossfade
  * are baked into each clip's samples HERE, once, so every consumer hears
  * identical audio. Every push site MUST go through this helper.
+ *
+ * ----- midi ----- (v0.3-M1): a MIDI track's `clips` is always empty, so this
+ * returns [] and the engine receives NO audio for it — MIDI playback (and
+ * its presence in WAV mixdowns) is skipped SILENTLY by construction. There
+ * is no synth yet (v0.3-M2); MIDI content reaches the outside world only
+ * through SMF export (format 'midi' in io/export.ts). The timeline still
+ * renders MIDI clips and their length counts into projectLength.
  */
 export const engineClipsOf = (
   t: Track,

@@ -6,6 +6,7 @@
 import { BLOCK_SIZE, SAMPLE_RATE, engineClipsOf, projectLength, type Project, type Track } from '../state/project.js';
 import { parseWav, trimWav, wavToMono } from './wav.js';
 import { encodeFlac } from './flac.js';
+import { exportSmfFormat1 } from './midi.js';
 import type { ExportRequest, ExportResponse } from './export-worker.js';
 
 export type ExportFormat = 'wav16' | 'wav24' | 'mp3';
@@ -187,7 +188,7 @@ export function downloadBytes(bytes: Uint8Array, filename: string): void {
 
 export type ExportSource = 'master' | 'stems';
 export type ExportRange = 'all' | 'loop';
-export type DialogFormat = 'wav16' | 'wav24' | 'mp3-128' | 'mp3-192' | 'mp3-320' | 'flac16' | 'flac24' | 'ogg-q5';
+export type DialogFormat = 'wav16' | 'wav24' | 'mp3-128' | 'mp3-192' | 'mp3-320' | 'flac16' | 'flac24' | 'ogg-q5' | 'midi';
 export type ExportChannels = 'stereo' | 'mono';
 /** Export sample rate: the project rate as-is, or a real SRC to a fixed rate. */
 export type ExportRate = 'project' | '44100' | '48000';
@@ -274,10 +275,18 @@ export const FORMAT_META: Record<DialogFormat, { ext: string; bits: 16 | 24; kbp
   'flac16': { ext: 'flac', bits: 16, kbps: 0 },
   'flac24': { ext: 'flac', bits: 24, kbps: 0 },
   'ogg-q5': { ext: 'ogg', bits: 16, kbps: 160 },
+  // ----- midi -----: a .mid carries events, not audio — the audio fields
+  // (channels/rate/loop trim) do not apply; exportProjectEx routes the branch.
+  'midi': { ext: 'mid', bits: 16, kbps: 0 },
 };
 
 /** Rough output size for the dialog footer. */
 export function estimateExportBytes(opts: ExportOptions, durationSec: number): number {
+  if (opts.format === 'midi') {
+    // Events, not samples: ~100 bytes per second of music is a safe ceiling
+    // for the footer estimate (real files are usually smaller).
+    return Math.ceil(200 + durationSec * 100);
+  }
   const rate = resolveExportRate(opts.rate, SAMPLE_RATE);
   const ch = opts.channels === 'mono' ? 1 : 2;
   if (opts.format.startsWith('mp3')) {
@@ -307,6 +316,22 @@ export async function exportProjectEx(
   onProgress: (p: ExportProgress) => void,
   aborted: () => boolean,
 ): Promise<{ files: ExportedFile[]; skipped: string[] }> {
+  // ----- midi ----- (v0.3-M1): MIDI export renders EVENTS, not audio. One
+  // .mid from the MIDI tracks only; audio tracks are NOT converted (their
+  // names come back in `skipped` so the dialog states it plainly). Range,
+  // channels and sample rate do not apply — the whole project exports.
+  if (opts.format === 'midi') {
+    if (aborted()) throw new Error('Export cancelled');
+    onProgress({ frac: -1, label: 'Rendering MIDI file…' });
+    const result = exportSmfFormat1(project);
+    if (!result.ok) throw new Error(result.message);
+    return {
+      files: [{ name: `${opts.baseName}.mid`, bytes: result.bytes }],
+      skipped: project.tracks
+        .filter((t) => t.kind !== 'midi' && t.clips.length > 0)
+        .map((t) => t.name),
+    };
+  }
   const meta = FORMAT_META[opts.format];
   const projRate = SAMPLE_RATE;
   const targetRate = resolveExportRate(opts.rate, projRate);

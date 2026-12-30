@@ -10,7 +10,7 @@
  */
 
 import type { FxParams } from '../engine-bridge/types.js';
-import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, hearChoiceFrom, monitorFrom, type Clip, type LoopRegion, type Project, type SnapMode } from '../state/project.js';
+import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, hearChoiceFrom, isMidiTrack, trackKindFrom, monitorFrom, type Clip, type LoopRegion, type MidiClip, type Project, type SnapMode } from '../state/project.js';
 
 export const DB_NAME = 'omnijam';
 export const STORE_NAME = 'projects';
@@ -59,6 +59,14 @@ export interface SerializedTrack {
   fx: FxParams;
   clips: SerializedClip[];
   takes?: SerializedClip[];
+  /**
+   * ----- midi ----- (v0.3-M1) Track content kind + MIDI clips. Additive:
+   * absent on old slots — kind reads 'audio' (trackKindFrom tolerates unknown
+   * future values), midiClips read none. Structured clone carries the plain
+   * event objects with zero conversion.
+   */
+  kind?: string;
+  midiClips?: MidiClip[];
 }
 
 /** The persisted project record (before the internal `slot` key is added). */
@@ -201,9 +209,13 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
       // ----- rec depth ----- (wave 5) dual-write: legacy boolean + mode.
       monitor: t.monitor !== 'off',
       monitorMode: t.monitor,
+      // ----- midi ----- (v0.3-M1): additive kind + midi clips (plain
+      // objects — structured clone handles them with zero conversion).
+      kind: trackKindFrom(t.kind),
       fx: { ...t.fx },
       clips: t.clips.map(serializeClip),
       takes: t.takes.map(serializeClip),
+      ...(isMidiTrack(t) ? { midiClips: (t.midiClips ?? []).map((m) => ({ ...m, events: m.events.map((e) => ({ ...e })) })) } : {}),
     })),
     createdAt: now,
     updatedAt: now,
@@ -352,6 +364,10 @@ export async function restoreProject(slot: string): Promise<Project | null> {
           takes: (Array.isArray(t.takes) ? t.takes : [])
             .filter((c) => c && typeof c === 'object' && c.pcm instanceof Float32Array)
             .map(restoreClip),
+          // ----- midi ----- (v0.3-M1): midiClips additive — malformed entries
+          // are dropped, valid ones pass with a clamped start. Shape wins over
+          // a junk kind field (same law as .omnijam files).
+          ...midiRestore(t),
         };
       }),
   };
@@ -359,6 +375,39 @@ export async function restoreProject(slot: string): Promise<Project | null> {
 
 function clampNum(v: unknown, fallback: number, min: number, max: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+}
+
+// ----- midi ----- (v0.3-M1)
+/** Restore a track's midi fields from a stored record (hostile-shape
+ * tolerant): malformed MIDI clips drop whole, valid ones pass with a clamped
+ * start; a junk kind migrates through trackKindFrom. Returns the additive
+ * `{ kind?, midiClips? }` fragment — empty when the track is plain audio. */
+function midiRestore(t: SerializedTrack): { kind?: 'midi'; midiClips?: MidiClip[] } {
+  const raw = Array.isArray(t.midiClips) ? t.midiClips : [];
+  const clips: MidiClip[] = [];
+  for (const m of raw) {
+    if (!m || typeof m !== 'object' || !Array.isArray(m.events)) continue;
+    const events = m.events.filter(
+      (e) =>
+        e && typeof e === 'object' &&
+        (e.kind === 'note_on' || e.kind === 'note_off' || e.kind === 'cc' || e.kind === 'program') &&
+        typeof e.tick === 'number' && Number.isFinite(e.tick) &&
+        typeof e.channel === 'number' && Number.isFinite(e.channel) &&
+        typeof e.byte1 === 'number' && Number.isFinite(e.byte1) &&
+        typeof e.byte2 === 'number' && Number.isFinite(e.byte2),
+    );
+    // A partially corrupt event list drops the whole clip (same law as a
+    // take without PCM: never resurrect half of something).
+    if (events.length !== m.events.length) continue;
+    clips.push({
+      id: typeof m.id === 'string' ? m.id : `clip-restored-${Math.random().toString(36).slice(2, 8)}`,
+      name: typeof m.name === 'string' ? m.name : 'Clip',
+      start: clampNum(m.start, 0, 0, Number.MAX_SAFE_INTEGER),
+      events: events.map((e) => ({ ...e })),
+    });
+  }
+  if (clips.length === 0 && trackKindFrom(t.kind) !== 'midi') return {};
+  return { kind: 'midi', midiClips: clips };
 }
 
 // ----- autosave ----- recovery-gap helpers (pure, unit-tested).

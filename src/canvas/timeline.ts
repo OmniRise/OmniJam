@@ -64,11 +64,14 @@ import {
   clipGain,
   clipLength,
   computePeaks,
+  midiClipLength,
+  midiNoteRange,
   msToSamples,
   samplesPerBeat,
   samplesToMs,
   snapToGrid,
   type Clip,
+  type MidiClip,
   type SnapMode,
   type Track,
 } from '../state/project.js';
@@ -228,6 +231,16 @@ const BITMAP_MAX_W = 16384;
 const BITMAP_KEYS_MAX = 8;
 const HEADER_WIDTH = 0; // headers are a separate DOM column
 const CLIP_TITLE_H = 18;
+
+// ----- midi clip ----- (v0.3-M1)
+/** Read-only MIDI clip preview colors: violet family — clearly distinct from
+ * the teal audio clips (BandLab renders MIDI violet too). Notes as small
+ * rectangles at their pitch lane inside the clip body; NO editing affordances
+ * in M1 (no drag/trim/fade/select — the pointer path never hits these). */
+const MIDI_BODY_FILL = '#241c3c';
+const MIDI_BODY_BORDER = '#7c6bd4';
+const MIDI_TITLE_TEXT = '#b9a8f2';
+const MIDI_NOTE_FILL = '#a78bfa';
 // ----- trim/hidpi (founder) -----
 /** Trim edge affordances: the rest strip inflates on hover/drag; the HIT
  * strip is always generous so the edge grabs first (7 px was too fine a
@@ -787,6 +800,12 @@ export class TimelineView {
       for (const clip of track.clips) {
         this.drawClip(clip, i, this.selectedClipId === clip.id);
       }
+      // ----- midi clip ----- (v0.3-M1) read-only MIDI preview — drawn after
+      // the audio pass; no pointer interactions touch it (hit-testing reads
+      // `clips` only), so a MIDI clip can never break editing.
+      for (const mClip of track.midiClips ?? []) {
+        this.drawMidiClip(mClip, i);
+      }
     });
 
     // ----- recording-aware UI: dim every lane that is neither the armed
@@ -1251,6 +1270,94 @@ export class TimelineView {
     const hit = takeLaneHitAt(x, y, this.takesOpen, track.takes.length, startsX);
     if (!hit) return null;
     return { lane: this.takesOpen, kind: hit.kind, takeId: track.takes[hit.index].id };
+  }
+
+  // ----- midi clip ----- (v0.3-M1)
+  /**
+   * Read-only MIDI clip preview (research doc: BandLab's violet MIDI clip):
+   * dark violet body + the clip name in the title strip + each note as a
+   * small rectangle at its pitch lane. Pitch lanes stack from the clip's
+   * own min..max note range (not the full 0..127 piano) — small clips stay
+   * readable. Note ON/OFF pair by channel+pitch (FIFO); an unpaired note-on
+   * runs to the clip end (honest for a truncated import). Zero-length clips
+   * (no events) skip entirely. NO editing affordances: the pointer path
+   * hit-tests `clips` only, so MIDI clips are never draggable/selectable.
+   */
+  private drawMidiClip(clip: MidiClip, trackIndex: number): void {
+    const { ctx } = this;
+    if (clip.events.length === 0) return;
+    const lenSamples = midiClipLength(clip, this.tempo);
+    if (lenSamples <= 0) return;
+    const x = this.sampleToX(clip.start);
+    const w = Math.max(2, (lenSamples / SAMPLE_RATE) * this.pxPerSec);
+    const y = RULER_H + trackIndex * TRACK_HEIGHT + 6;
+    const h = Math.max(20, TRACK_HEIGHT - 2 * 6);
+    if (x + w < 0 || x > this.cssW) return; // fully offscreen
+    const sx = this.snapPx(x);
+    const sy = this.snapPx(y);
+
+    // Body + border (no bitmap cache: the note pass culls per note, so the
+    // per-frame cost stays bounded even for thousands of events).
+    ctx.fillStyle = MIDI_BODY_FILL;
+    ctx.fillRect(sx, sy, w, h);
+    ctx.strokeStyle = MIDI_BODY_BORDER;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(sx + 0.5, sy + 0.5, w - 1, h - 1);
+
+    // Title strip (name, like the audio clip's title area).
+    ctx.fillStyle = MIDI_TITLE_TEXT;
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textBaseline = 'alphabetic';
+    const title = clip.name.length > 26 ? `${clip.name.slice(0, 25)}…` : clip.name;
+    ctx.fillText(title, sx + 6, sy + CLIP_TITLE_H - 4, Math.max(0, w - 10));
+
+    // Note rectangles at their pitch lanes.
+    const range = midiNoteRange(clip.events);
+    const top = y + CLIP_TITLE_H;
+    const bodyH = h - CLIP_TITLE_H;
+    if (!range || bodyH < 6) return;
+    const span = range.max - range.min + 1;
+    const laneH = bodyH / span;
+    // NOTE PIXEL LAW: px per tick at the project tempo — the ONE conversion,
+    // mirrors tickToSeconds (tick/480 quarters × (60/tempo) s × pxPerSec).
+    // At 120 BPM / 100 px/s a quarter (480 ticks) draws 50 px.
+    const pxPerTick = ((60 / this.tempo) / 480) * this.pxPerSec;
+
+    // Pair note-ons with the earliest later note-off on the same
+    // channel+pitch (FIFO stacks handle overlaps/repeats).
+    interface OpenNote {
+      onTick: number;
+      pitch: number;
+      velocity: number;
+      endTick: number;
+    }
+    const endTick = Math.max(...clip.events.map((e) => e.tick), 1);
+    const openBy: number[][] = [];
+    const keyOf = (channel: number, pitch: number): number => channel * 128 + pitch;
+    const notes: OpenNote[] = [];
+    for (const e of clip.events) {
+      if (e.kind === 'note_on') {
+        const key = keyOf(e.channel, e.byte1);
+        (openBy[key] ??= []).push(notes.length);
+        notes.push({ onTick: e.tick, pitch: e.byte1, velocity: e.byte2, endTick });
+      } else if (e.kind === 'note_off') {
+        const key = keyOf(e.channel, e.byte1);
+        const open = openBy[key]?.pop();
+        if (open !== undefined) notes[open].endTick = e.tick;
+      }
+    }
+    for (const n of notes) {
+      const nx = sx + n.onTick * pxPerTick;
+      const nw = Math.max(2, (n.endTick - n.onTick) * pxPerTick);
+      if (nx + nw < 0 || nx > this.cssW) continue; // cull offscreen notes
+      const ny = this.snapPx(top + (range.max - n.pitch) * laneH);
+      const nh = Math.max(2, Math.min(laneH - 1, laneH));
+      const alpha = 0.45 + 0.55 * Math.min(1, Math.max(0, n.velocity / 127));
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = MIDI_NOTE_FILL;
+      ctx.fillRect(this.snapPx(nx), ny, nw, nh);
+      ctx.globalAlpha = 1;
+    }
   }
 
   /** Body rectangle of a clip in canvas coordinates (the playable window). */

@@ -24,9 +24,13 @@ import {
   snapModeFrom,
   countInBarsFrom,
   hearChoiceFrom,
+  isMidiTrack,
+  trackKindFrom,
   monitorFrom,
   type Clip,
   type LoopRegion,
+  type MidiClip,
+  type MidiEvent,
   type Project,
   type SnapMode,
   type Track,
@@ -83,6 +87,31 @@ export interface SerializedTrack {
    * `monitorFrom` validates on read — junk reads as OFF.
    */
   monitorMode?: string;
+  /**
+   * ----- midi ----- (v0.3-M1) Track content kind. Additive: absent on
+   * pre-M1 files — reads as 'audio'. Unknown values (future kinds) read as
+   * 'audio' too (trackKindFrom) — unknown-kind tolerance, the file loads.
+   */
+  kind?: string;
+  /** ----- midi ----- (v0.3-M1) MIDI clips. Additive; absent reads as none. */
+  midiClips?: SerializedMidiClip[];
+}
+
+/** ----- midi ----- (v0.3-M1) Persisted MIDI event (mirror of the model). */
+export interface SerializedMidiEvent {
+  tick: number;
+  kind: string;
+  channel: number;
+  byte1: number;
+  byte2: number;
+}
+
+/** ----- midi ----- (v0.3-M1) Persisted MIDI clip (no PCM — events only). */
+export interface SerializedMidiClip {
+  id: string;
+  name: string;
+  start: number;
+  events: SerializedMidiEvent[];
 }
 
 export interface SerializedProject {
@@ -226,9 +255,15 @@ export function serializeProject(project: Project): OmnijamFile {
     // on load (same pattern as the countInBars migration).
     monitor: t.monitor !== 'off',
     monitorMode: t.monitor,
+    // ----- midi ----- (v0.3-M1): the kind field is additive and always
+    // written; pre-M1 readers ignore it (old files stay loadable there too).
+    kind: trackKindFrom(t.kind),
     fx: { ...t.fx },
     clips: t.clips.map(serializeClip),
     takes: t.takes.map(serializeClip),
+    // ----- midi ----- (v0.3-M1): midi clips ride as plain JSON (no PCM
+    // table entry — they have no audio). Audio tracks write nothing here.
+    ...(isMidiTrack(t) ? { midiClips: (t.midiClips ?? []).map(serializeMidiClip) } : {}),
   }));
   return {
     version: OMNIJAM_FORMAT_VERSION,
@@ -293,6 +328,89 @@ const fail = (
   code: ProjectReadError['code'],
   message: string,
 ): ProjectReadResult => ({ ok: false, error: { code, message } });
+
+// ----- midi ----- (v0.3-M1) -------------------------------------------------
+/** Hostile-file cap: one MIDI clip never carries more events than this
+ * (a 16k-event clip is ~13 min of 16th notes at 120 BPM — far beyond real
+ * imports; the SMF importer itself is bounded by the 8 MB file cap). */
+const MAX_MIDI_EVENTS_PER_CLIP = 16384;
+/** Tick sanity bound (the Rust model stores u32 ticks). */
+const MAX_MIDI_TICK = 2_147_483_647;
+
+const clampMidiByte = (v: number, max: number): number =>
+  Math.min(max, Math.max(0, Math.floor(v)));
+
+/** Persist one MIDI clip (plain JSON — events only, no PCM table entry). */
+export function serializeMidiClip(c: MidiClip): SerializedMidiClip {
+  return {
+    id: c.id,
+    name: c.name,
+    start: c.start,
+    events: c.events.map((e) => ({
+      tick: e.tick,
+      kind: e.kind,
+      channel: e.channel,
+      byte1: e.byte1,
+      byte2: e.byte2,
+    })),
+  };
+}
+
+/**
+ * Validate + rebuild a persisted MIDI clip array. Same hostile-file law as
+ * the audio path: required fields invalid / unknown event kinds / non-finite
+ * numbers are CORRUPT (honest error); out-of-domain numbers clamp (the file
+ * still loads). Absent `midiClips` reads as none (pre-M1 files).
+ */
+function parseMidiClipEntries(
+  rawList: unknown[],
+  label: string,
+): { ok: true; clips: MidiClip[] } | { ok: false; error: ProjectReadError } {
+  const bad = (message: string): { ok: false; error: ProjectReadError } => ({
+    ok: false,
+    error: { code: 'shape', message },
+  });
+  const clips: MidiClip[] = [];
+  for (const mRaw of rawList) {
+    if (typeof mRaw !== 'object' || mRaw === null) {
+      return bad(`Corrupt .omnijam file${label}: a MIDI clip entry is invalid.`);
+    }
+    const m = mRaw as Record<string, unknown>;
+    if (!isStr(m.id) || !isStr(m.name) || !isNum(m.start) || !Array.isArray(m.events)) {
+      return bad(`Corrupt .omnijam file${label}: a MIDI clip entry is invalid.`);
+    }
+    if (m.events.length > MAX_MIDI_EVENTS_PER_CLIP) {
+      return bad(`Corrupt .omnijam file${label}: MIDI clip "${m.name}" has too many events (${m.events.length}).`);
+    }
+    const events: MidiEvent[] = [];
+    for (const eRaw of m.events) {
+      if (typeof eRaw !== 'object' || eRaw === null) {
+        return bad(`Corrupt .omnijam file${label}: MIDI clip "${m.name}" has an invalid event.`);
+      }
+      const e = eRaw as Record<string, unknown>;
+      const kind = e.kind;
+      if (
+        !isNum(e.tick) ||
+        !isNum(e.channel) ||
+        !isNum(e.byte1) ||
+        !isNum(e.byte2) ||
+        (kind !== 'note_on' && kind !== 'note_off' && kind !== 'cc' && kind !== 'program')
+      ) {
+        return bad(`Corrupt .omnijam file${label}: MIDI clip "${m.name}" has an invalid event.`);
+      }
+      events.push({
+        tick: Math.min(MAX_MIDI_TICK, Math.max(0, Math.floor(e.tick))),
+        kind,
+        channel: clampMidiByte(e.channel, 15),
+        byte1: clampMidiByte(e.byte1, 127),
+        byte2: clampMidiByte(e.byte2, 127),
+      });
+    }
+    clips.push({ id: m.id, name: m.name, start: m.start, events });
+  }
+  return { ok: true, clips };
+}
+// ----- end midi -----
 
 /**
  * Validate + rebuild one clip array (`clips` or the takes pool) from parsed
@@ -511,6 +629,25 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       if (!parsedTakes.ok) return { ok: false, error: parsedTakes.error };
       takes = parsedTakes.clips;
     }
+    // ----- midi ----- (v0.3-M1): midiClips additive; absent reads as none.
+    // UNKNOWN-KIND TOLERANCE: the kind field migrates through trackKindFrom
+    // (absent/garbage/future values → 'audio'), but a track that CARRIES midi
+    // clips loads as a midi track regardless — shape wins over the label, so
+    // no hostile or forward-versioned kind can silently strand MIDI content.
+    const kind = trackKindFrom(t.kind);
+    let midiClips: MidiClip[] = [];
+    if (t.midiClips !== undefined) {
+      if (!Array.isArray(t.midiClips)) {
+        return fail('shape', `Corrupt .omnijam file${label}: track "${t.name}" has an invalid midiClips pool.`);
+      }
+      if (t.midiClips.length > MAX_CLIPS_PER_TRACK) {
+        return fail('shape', `Corrupt .omnijam file${label}: track "${t.name}" has too many MIDI clips.`);
+      }
+      const parsedMidi = parseMidiClipEntries(t.midiClips, label);
+      if (!parsedMidi.ok) return { ok: false, error: parsedMidi.error };
+      midiClips = parsedMidi.clips;
+    }
+    const midiTrack = midiClips.length > 0 || kind === 'midi';
     tracks.push({
       id: t.id,
       name: t.name,
@@ -525,6 +662,7 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       fx,
       clips: parsedClips.clips,
       takes,
+      ...(midiTrack ? { kind: 'midi' as const, midiClips } : {}),
     });
   }
 
@@ -561,6 +699,12 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
           start: clampNum(c.start, 0, 0, Number.MAX_SAFE_INTEGER),
           gain: clampNum(c.gain, 1, CLIP_GAIN_MIN, CLIP_GAIN_MAX),
         })),
+        // ----- midi ----- (v0.3-M1): start clamps like every clip start —
+        // but ONLY on tracks that carry midi clips (audio tracks keep the
+        // field absent, exactly as a pre-M1 file has it).
+        ...(t.midiClips?.length
+          ? { midiClips: t.midiClips.map((m) => ({ ...m, start: clampNum(m.start, 0, 0, Number.MAX_SAFE_INTEGER) })) }
+          : {}),
       })),
     },
   };

@@ -3847,6 +3847,8 @@ footer.track-extra,
 .oj-countin-seg { gap: 4px; flex-wrap: nowrap; }
 .oj-countin-seg .oj-seg-btn { flex: 0 0 auto; padding: 8px 9px; }
 .oj-add-track { width: 100%; margin-top: 2px; }
+/* ----- midi ----- (v0.3-M1) MIDI add-track affordance (violet accent). */
+.oj-add-track-midi { width: 100%; margin-top: 2px; color: #b9a8f2; }
 .oj-timeline-wrap { flex: 1; overflow: auto; background: #161616; }
 .oj-timeline { display: block; }
 .oj-fx-panel { position: fixed; right: 12px; top: 64px; bottom: 72px; width: 250px; background: #1e1e1e; border: 1px solid #2a2a2a; border-radius: 8px; overflow-y: auto; padding: 10px; z-index: 30; }
@@ -4008,6 +4010,8 @@ footer.track-extra,
 @keyframes oj-indeterminate { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
 .oj-progress-label { font-size: 12px; color: #9a9a9a; margin-top: 6px; }
 .oj-modal-error { margin-top: 10px; color: #ff8a7e; font-size: 12.5px; }
+/* ----- midi ----- (v0.3-M1) honest-limitation note in the export dialog. */
+.oj-midi-note { margin-top: 8px; color: #9a9a9a; font-size: 12px; line-height: 1.45; }
 .oj-done { color: #5eead4; }
 @media (max-width: 520px) {
   .oj-modal-overlay { align-items: flex-end; padding: 0; }

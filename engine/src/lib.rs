@@ -22,10 +22,12 @@ pub mod dsp {
 
 pub mod graph {
     pub mod automation;
+    pub mod midi;
     pub mod mix_graph;
 }
 
 pub mod io {
+    pub mod smf;
     pub mod wav;
 }
 

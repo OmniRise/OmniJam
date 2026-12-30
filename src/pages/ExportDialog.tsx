@@ -79,6 +79,13 @@ export function ExportDialog(props: {
   const abortRef = useRef(false);
 
   const loopUsable = props.project.loop.end > props.project.loop.start;
+  // ----- midi ----- (v0.3-M1): the MIDI format renders events, not audio —
+  // the audio-only fields disable and the note states the limitation.
+  const isMidi = opts.format === 'midi';
+  const audioNote = props.project.tracks
+    .filter((t) => t.kind !== 'midi' && t.clips.length > 0)
+    .map((t) => t.name)
+    .join(', ');
   const durationSec =
     (opts.range === 'loop' && loopUsable
       ? props.project.loop.end - props.project.loop.start
@@ -116,7 +123,12 @@ export function ExportDialog(props: {
         () => abortRef.current,
       );
       // Stagger so multi-file downloads are not swallowed by the browser.
-      const note = skipped.length > 0 ? ` (skipped empty tracks: ${skipped.join(', ')})` : '';
+      const note =
+        skipped.length > 0
+          ? opts.format === 'midi'
+            ? ` (audio tracks not converted: ${skipped.join(', ')})`
+            : ` (skipped empty tracks: ${skipped.join(', ')})`
+          : '';
       if (isNative) {
         // Desktop: real files — one save dialog (single file) or a folder pick (stems).
         const target = await writeExportFilesNative(files);
@@ -199,8 +211,8 @@ export function ExportDialog(props: {
           value={opts.source}
           onChange={(v) => set({ source: v })}
           options={[
-            { value: 'master', label: 'Master mix' },
-            { value: 'stems', label: `Stems (${fileCount})`, hint: 'One file per track with content, FX applied' },
+            { value: 'master', label: 'Master mix', disabled: isMidi, hint: isMidi ? 'MIDI export renders the MIDI tracks as a .mid' : undefined },
+            { value: 'stems', label: `Stems (${fileCount})`, hint: 'One file per track with content, FX applied', disabled: isMidi },
           ]}
         />
 
@@ -214,8 +226,8 @@ export function ExportDialog(props: {
             {
               value: 'loop',
               label: 'Loop region',
-              disabled: !loopUsable,
-              hint: loopUsable ? undefined : 'Set a loop region first: shift-drag on the timeline',
+              disabled: !loopUsable || isMidi,
+              hint: isMidi ? 'MIDI export writes the entire project' : loopUsable ? undefined : 'Set a loop region first: shift-drag on the timeline',
             },
           ]}
         />
@@ -235,8 +247,16 @@ export function ExportDialog(props: {
             { value: 'flac16', label: 'FLAC 16' },
             { value: 'flac24', label: 'FLAC 24' },
             { value: 'ogg-q5', label: 'OGG q5', hint: 'Vorbis q5 VBR ≈ 160 kbps stereo — lossy, much smaller than FLAC' },
+            { value: 'midi', label: 'MIDI', hint: 'Standard MIDI File (format 1) — the MIDI tracks only, audio is not converted' },
           ]}
         />
+        {isMidi && (
+          <div className="oj-midi-note" role="note">
+            MIDI export writes the MIDI tracks to a .mid (tempo {props.project.tempo}, 480 PPQ). Audio
+            tracks are NOT converted{audioNote.length > 0 ? ` (staying behind: ${audioNote})` : ''}. MIDI
+            plays no audio yet — instruments arrive in v0.3-M2.
+          </div>
+        )}
 
         <div className="oj-sec">Channels</div>
         <Segmented<ExportChannels>
@@ -244,8 +264,8 @@ export function ExportDialog(props: {
           value={opts.channels}
           onChange={(v) => set({ channels: v })}
           options={[
-            { value: 'stereo', label: 'Stereo' },
-            { value: 'mono', label: 'Mono' },
+            { value: 'stereo', label: 'Stereo', disabled: isMidi },
+            { value: 'mono', label: 'Mono', disabled: isMidi },
           ]}
         />
 
@@ -255,9 +275,9 @@ export function ExportDialog(props: {
           value={opts.rate}
           onChange={(v) => set({ rate: v })}
           options={[
-            { value: 'project', label: `Project (${rateKhz} kHz)`, hint: 'No conversion — files come out at the project rate' },
-            { value: '44100', label: '44.1 kHz', hint: 'Real resampling (windowed-sinc) to CD rate' },
-            { value: '48000', label: '48 kHz', hint: 'Real resampling (windowed-sinc) to video rate' },
+            { value: 'project', label: `Project (${rateKhz} kHz)`, hint: 'No conversion — files come out at the project rate', disabled: isMidi },
+            { value: '44100', label: '44.1 kHz', hint: 'Real resampling (windowed-sinc) to CD rate', disabled: isMidi },
+            { value: '48000', label: '48 kHz', hint: 'Real resampling (windowed-sinc) to video rate', disabled: isMidi },
           ]}
         />
 
@@ -270,7 +290,7 @@ export function ExportDialog(props: {
             aria-label="File name"
           />
           <span className="oj-ext-chip">
-            {opts.format.startsWith('wav') ? '.wav' : opts.format.startsWith('flac') ? '.flac' : opts.format.startsWith('ogg') ? '.ogg' : '.mp3'}
+            {opts.format === 'midi' ? '.mid' : opts.format.startsWith('wav') ? '.wav' : opts.format.startsWith('flac') ? '.flac' : opts.format.startsWith('ogg') ? '.ogg' : '.mp3'}
           </span>
         </div>
 

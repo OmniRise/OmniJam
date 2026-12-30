@@ -24,6 +24,7 @@ import {
   landRecording,
   makeTrack,
   makeInitialProject,
+  isMidiTrack,
   MAX_TRACKS,
   nextTakeName,
   projectLength,
@@ -68,7 +69,9 @@ import {
   subscribeMicPermission,
   type InputDevice,
 } from '../audio/input.js';
-import { downmix, isAudioFile, splitDroppedFiles, trackNameFromFile } from '../io/import.js';
+import { downmix, isAudioFile, isMidiFile, splitDroppedFiles, trackNameFromFile } from '../io/import.js';
+// ----- midi ----- (v0.3-M1) SMF import + MIDI clip ids.
+import { newMidiClipId, smfToProjectTracks, SMF_MAX_BYTES } from '../io/midi.js';
 import { ExportDialog } from './ExportDialog.js';
 import {
   canRedo,
@@ -1144,10 +1147,14 @@ export default function Studio() {
     );
   };
 
-  const addTrack = (): void => {
+  // ----- midi ----- (v0.3-M1) add-track gains a kind: 'audio' (the original
+  // affordance) or 'midi' (a MIDI track — clips render read-only; no sound
+  // until the v0.3 instruments milestone).
+  const addTrack = (kind: 'audio' | 'midi' = 'audio'): void => {
     mutateProject((p) => {
       if (p.tracks.length >= MAX_TRACKS) return p;
-      return { ...p, tracks: [...p.tracks, makeTrack(`Track ${p.tracks.length + 1}`)] };
+      const name = kind === 'midi' ? `MIDI ${p.tracks.length + 1}` : `Track ${p.tracks.length + 1}`;
+      return { ...p, tracks: [...p.tracks, makeTrack(name, kind)] };
     }, 'add-track');
   };
 
@@ -1597,7 +1604,55 @@ export default function Studio() {
     }
   };
 
+  // ----- midi ----- (v0.3-M1) SMF import: one .mid → new MIDI track(s) in
+  // ONE atomic 'import' mutation (one undo). Always fresh tracks: a MIDI
+  // clip can never land on an audio track (a track is audio OR midi in M1),
+  // so the selected lane never matters. HONEST ERRORS: size caps and every
+  // parse failure name the real reason on the status line.
+  const importMidiFile = async (file: File, start: number): Promise<number | null> => {
+    try {
+      if (file.size > SMF_MAX_BYTES) {
+        setStatus(`Import failed — ${file.name}: ${(file.size / 1e6).toFixed(1)} MB is far beyond any real MIDI file`);
+        return null;
+      }
+      setStatus(`Reading ${file.name}…`);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const parsed = smfToProjectTracks(bytes, file.name, projectRef.current.tempo);
+      if (!parsed.ok) {
+        setStatus(`Import failed — ${file.name}: ${parsed.message}`);
+        return null;
+      }
+      const startSample = snapToGrid(start, projectRef.current.tempo, projectRef.current.snap);
+      const clipName = file.name.replace(/\.[^.]+$/, '').slice(0, 40) || 'Imported';
+      mutateProject((p) => {
+        if (p.tracks.length + parsed.tracks.length > MAX_TRACKS) return p;
+        const newTracks = parsed.tracks.map((t) => ({
+          ...makeTrack(t.name, 'midi'),
+          midiClips: [{ id: newMidiClipId(), name: clipName, start: startSample, events: t.events }],
+        }));
+        return { ...p, tracks: [...p.tracks, ...newTracks] };
+      }, 'import');
+      const added = Math.min(parsed.tracks.length, MAX_TRACKS - projectRef.current.tracks.length);
+      if (added === 0) {
+        setStatus(`Import failed — ${file.name}: all ${MAX_TRACKS} tracks are already in use`);
+        return null;
+      }
+      setStatus(`Imported ${file.name} → ${added} MIDI track${added === 1 ? '' : 's'}, ${parsed.eventCount} events (read-only preview — no sound until v0.3 instruments)`);
+      return startSample;
+    } catch (e: unknown) {
+      const why = `${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB): ${String(e)}`;
+      setStatus(`Import failed — ${why}`);
+      return null;
+    }
+  };
+
   const onImportFile = async (file: File): Promise<void> => {
+    // ----- midi ----- (v0.3-M1): .mid/.midi route to the SMF importer (new
+    // MIDI tracks); everything else stays the audio decode path.
+    if (isMidiFile(file)) {
+      await importMidiFile(file, posRef.current);
+      return;
+    }
     await importAudioFile(file, posRef.current);
   };
 
@@ -1611,10 +1666,17 @@ export default function Studio() {
       setStatus('Drop registered but no file reached the app — use the Import button');
       return;
     }
-    const audio = Array.from(files).filter(isAudioFile);
-    if (audio.length === 0) {
-      setStatus(`Not an audio file: ${Array.from(files).map((f) => f.name).join(', ')}`);
+    const list = Array.from(files);
+    const audio = list.filter((f) => !isMidiFile(f) && isAudioFile(f));
+    // ----- midi ----- (v0.3-M1): .mid drops import as NEW MIDI tracks (the
+    // drop lane is not consumed — a MIDI clip never lands on an audio lane).
+    const midi = list.filter(isMidiFile);
+    if (audio.length === 0 && midi.length === 0) {
+      setStatus(`Not an audio file: ${list.map((f) => f.name).join(', ')}`);
       return;
+    }
+    for (const f of midi) {
+      await importMidiFile(f, Math.max(0, startSample));
     }
     let cursor: number | null = Math.max(0, startSample);
     for (const f of audio) {
@@ -2390,12 +2452,15 @@ export default function Studio() {
           <button className="oj-btn" onClick={() => fileRef.current?.click()}>
             Import audio
           </button>
+          {/* ----- midi ----- (v0.3-M1): the EXISTING import pipeline accepts
+              .mid/.midi — same input, same a11y id; the handler routes MIDI
+              files to the SMF importer instead of the audio decoder. */}
           <input
             ref={fileRef}
             id="oj-import-file"
             name="oj-import-file"
             type="file"
-            accept="audio/*"
+            accept="audio/*,.mid,.midi"
             aria-label="Import audio file"
             hidden
             onChange={(e) => {
@@ -2538,6 +2603,12 @@ export default function Studio() {
                   title="Arm for recording — plain click arms only this track; Ctrl+click arms more"
                   onClick={(e) => {
                     e.stopPropagation();
+                    // ----- midi ----- (v0.3-M1) a MIDI track cannot capture
+                    // audio — refuse honestly instead of arming a dead lane.
+                    if (isMidiTrack(t)) {
+                      setStatus("MIDI tracks don't record audio — arm an audio track");
+                      return;
+                    }
                     const additive = e.ctrlKey || e.metaKey;
                     const next = !t.armed;
                     // Effective monitor state AFTER this mutation, computed
@@ -2658,8 +2729,19 @@ export default function Studio() {
                   The badge above stays the show/hide affordance. */}
             </div>
           ))}
-          <button className="oj-btn oj-add-track" onClick={addTrack} disabled={project.tracks.length >= MAX_TRACKS}>
+          <button className="oj-btn oj-add-track" onClick={() => addTrack('audio')} disabled={project.tracks.length >= MAX_TRACKS}>
             + Add track ({project.tracks.length}/{MAX_TRACKS})
+          </button>
+          {/* ----- midi ----- (v0.3-M1): the add-track affordance grows a MIDI
+              option — read-only clips on the timeline, sound at v0.3-M2. */}
+          <button
+            className="oj-btn oj-add-track-midi"
+            onClick={() => addTrack('midi')}
+            disabled={project.tracks.length >= MAX_TRACKS}
+            title="Add a MIDI track — .mid imports render read-only here; sound arrives with v0.3 instruments"
+            aria-label="Add MIDI track"
+          >
+            + MIDI
           </button>
         </aside>
 
@@ -2737,7 +2819,7 @@ export default function Studio() {
               except the button itself. */}
           {project.tracks.length === 0 && (
             <div className="oj-empty-state">
-              <button className="oj-btn oj-btn-accent oj-empty-add" onClick={addTrack}>
+              <button className="oj-btn oj-btn-accent oj-empty-add" onClick={() => addTrack('audio')}>
                 + Add Track
               </button>
               <span className="oj-empty-hint">Drop an audio file anywhere on the grid — it becomes your first track.</span>
