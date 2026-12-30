@@ -302,7 +302,12 @@ export default function Studio() {
       .then((picked) => {
         if (!picked || disposed) return;
         const host = picked.host;
-        setBackendLabel(host.isNative ? 'Native audio' : 'WebAudio');
+        // ----- backend chip removal -----
+        // backendLabel state deleted: the status line below is the single
+        // honest backend surface. Every boot outcome reports there —
+        // native ok ('Ready (native audio — device)'), fallback with the
+        // verbatim reason, the omnijam-native-audio=off kill-switch note,
+        // and plain web ('Ready'; WebAudio is the only backend).
         setReady(true);
         const mode = host.audioMode;
         const base =
@@ -652,7 +657,8 @@ export default function Studio() {
   const [nativeDirty, setNativeDirty] = useState(false);
   const [nativeProjectName, setNativeProjectName] = useState('Untitled');
   const [nativeProjectPath, setNativeProjectPath] = useState('');
-  const [backendLabel, setBackendLabel] = useState(isNative ? 'Native audio' : 'WebAudio');
+  // ----- backend chip removal -----
+  // backendLabel state deleted — the status line carries backend info.
   // In-page close confirm (Save / Discard / Cancel). The v0.2.0 native ask()
   // could hang or reject and swallow closes forever (P0) — the in-page dialog
   // has no plugin in the loop, and the guard watchdog closes anyway.
@@ -1896,11 +1902,12 @@ export default function Studio() {
           <button className="oj-btn oj-btn-accent" onClick={() => void onExport()} disabled={recording || !ready} title="Export mixdown or stems (Ctrl+E)">
             Export
           </button>
-          {/* Native only: backend + updater chips and the window controls
-              docked at the header's right edge (no separate strip above). */}
+          {/* ----- backend chip removal -----
+              Native only: updater chip and the window controls docked at
+              the header's right edge (no separate strip above). The audio
+              backend lives in the status line only. */}
           {isNative && (
             <>
-              <span className="oj-backend-chip" title="Audio backend in use">{backendLabel}</span>
               <UpdaterChip confirmBeforeInstall={confirmInstallWhileDirty} />
               <WindowButtons />
             </>

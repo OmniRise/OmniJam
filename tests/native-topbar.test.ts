@@ -118,9 +118,15 @@ describe('native-only render sites', () => {
     expect(studioSrc).toMatch(/<SessionMenu\s+recents=\{recents\}/);
   });
 
-  it('chips + window controls dock at the actions-row right edge, gated on isNative', () => {
+  it('updater chip + window controls dock at the actions-row right edge, gated on isNative', () => {
+    // W1c: the backend chip is GONE — audio backend info lives in the
+    // status line only (boot line in Studio + host-factory notes).
+    expect(studioSrc).not.toContain('oj-backend-chip');
+    expect(studioSrc).not.toContain('setBackendLabel');
+    expect(studioSrc).not.toMatch(/const \[backendLabel/);
+    expect(css).not.toContain('.oj-backend-chip');
     expect(studioSrc).toMatch(
-      /\{isNative && \(\s*(?:\{\/\*[\s\S]*?\*\/\s*)?<>\s*<span className="oj-backend-chip"/,
+      /\{isNative && \(\s*(?:\{\/\*[\s\S]*?\*\/\s*)?<>\s*<UpdaterChip/,
     );
     expect(studioSrc).toMatch(/<UpdaterChip[\s\S]{0,120}?\/>\s*<WindowButtons \/>/);
   });

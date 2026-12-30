@@ -4244,17 +4244,6 @@ footer.track-extra,
 .oj-menu-row-file { color: #bdbdbd; font-size: 12px; }
 .oj-modal-text { margin: 4px 0 0; color: #bdbdbd; font-size: 13px; line-height: 1.5; }
 .oj-close-confirm .oj-modal-foot { justify-content: flex-end; }
-.oj-backend-chip {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.4px;
-  color: #5eead4;
-  background: rgba(20, 184, 166, 0.12);
-  border: 1px solid rgba(20, 184, 166, 0.45);
-  border-radius: 9999px;
-  padding: 2px 9px;
-  white-space: nowrap;
-}
 /* Window controls: the header's own quiet-button treatment — transparent,
    6px radius like .oj-btn, hover = the same #333 hover the buttons get,
    close keeps the pre-existing red. No new visual language. */
