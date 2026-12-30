@@ -1,5 +1,11 @@
 # OmniJam changelog
 
+## v0.2.7-desktop (2026-12-30)
+- Close is instant on every route: the engine pauses (then shuts down) Rust-side the moment a close arrives — sound stops immediately, the webview event loop is no longer starved, and closing during playback works on the first X / Alt-F4 click (no Alt-Tab needed). Every close-path audio job is bounded at 250ms so a wedged audio thread can never stall a close.
+- Out picker lists render endpoints only — microphones are gone (direction proven from the audio API itself, no name guessing). Speakers/HDMI/NVIDIA-Broadcast-speakers remain; mid-playback switching untouched.
+- New 'what you hear while recording' choice: Click / Self / Both / Nothing — the count-in metronome is no longer forced; silence is a valid choice.
+- Monitoring made visible: labeled OFF/AUTO/IN control on the track head and a 'hearing: …' indicator while a take runs.
+
 ## v0.2.6-desktop (2026-12-30)
 - Keyboard QoL: S splits at the playhead, Ctrl+D duplicates at the snapped right edge (chains, pooled takes graduate), G toggles snap off/last-used, L toggles loop, H / Shift+H / + / − zoom anchored on the playhead — every key undoable.
 - Export presets: Master WAV 48k/24, Stems WAV, MP3 320 chips + a persisted 'Last used' preset; preset export is bit-identical to the same settings applied manually.
