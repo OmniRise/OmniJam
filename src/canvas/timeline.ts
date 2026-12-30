@@ -1104,10 +1104,13 @@ export class TimelineView {
     const x1 = this.sampleToX(live.start + live.length);
     ctx.fillStyle = REC_RED_FILL;
     ctx.fillRect(x0, top, x1 - x0, bodyH);
-    // Live waveform outline from the in-flight recorder chunks (per-chunk
-    // min/max peaks are cheap — one pass per 4096-frame chunk on arrival).
+    // ----- take landing ----- Live waveform outline from the in-flight
+    // recorder chunks (per-chunk min/max peaks are cheap — one pass per
+    // 4096-frame chunk on arrival). x0 rides along: the wave MUST anchor at
+    // the region start (takeStartSample — the SAME anchor the landed clip
+    // carries), never at the canvas origin.
     if (live.peaks && live.bucketSamples > 0) {
-      this.drawLiveWave(live, live.peaks, top, bodyH, x1 - x0);
+      this.drawLiveWave(live, live.peaks, top, bodyH, x1 - x0, x0);
     }
     // Moving edge at the capture head.
     ctx.fillStyle = REC_RED;
@@ -1117,13 +1120,19 @@ export class TimelineView {
   /** The live region's in-flight waveform: peak buckets aggregated into
    * output-pixel columns (scratch arrays reused — no per-frame allocation).
    * Buckets cover ALL captured audio; `peakOffset` skips the count-in head
-   * the landing cuts (up to one bucket of seam remains — decorative). */
+   * the landing cuts (up to one bucket of seam remains — decorative).
+   * ----- take landing ----- `x0` = sampleToX(live.start) — every column
+   * anchors at the region start so the growing wave sits exactly where the
+   * landed clip will (count-in bar counts and later record points move the
+   * anchor away from the canvas edge; drawing at the origin was the W6d
+   * founder bug: the take rendered as if there were no count-in). */
   private drawLiveWave(
     live: LiveTake,
     peaks: Float32Array,
     top: number,
     bodyH: number,
     width: number,
+    x0: number,
   ): void {
     const { ctx } = this;
     const midY = top + bodyH / 2;
@@ -1157,7 +1166,9 @@ export class TimelineView {
       const y0 = midY - this.liveColMax[col] * amp;
       const y1 = midY - this.liveColMin[col] * amp;
       if (y1 - y0 < 0.5) continue; // silent column — keep the fill clean
-      const bx = innerX + ((col + 0.5) / cols) * innerW;
+      // ----- take landing ----- anchor at the region start (x0), not the
+      // canvas origin — live draw == finalize placement (takeStartSample).
+      const bx = x0 + innerX + ((col + 0.5) / cols) * innerW;
       ctx.fillRect(bx - 0.6, y0, 1.2, Math.max(1, y1 - y0));
     }
   }

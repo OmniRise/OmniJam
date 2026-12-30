@@ -160,6 +160,46 @@ Hardware steps (real mic + headphones; SPEAKERS OFF for monitor tests):
     project (.omnijam + autosave slot) — the choice comes back. Old
     projects without the field boot at CLICK.
 
+## Take lands where the countdown ends (W6d — count-in placement)
+
+v0.2.6 founder bug this fixes: with count-in on, the recorded take's
+waveform rendered at the timeline edge as if there were NO count-in (the
+growing wave drew at the canvas origin while the region — and the landed
+clip — sat at the countdown end). Now the growing wave, the anchor tick and
+the landed clip all share ONE anchor (`takeStartSample` = press point +
+count-in trim − latency offset), so live draw == landed placement,
+pixel-exact.
+
+Hardware steps (real mic; count-in 2 bars, tempo 120 unless said):
+
+1. Playhead at 0, metronome checkbox OFF, hear CLICK. Arm + record. During
+   the countdown (transport reads −2.1.1 → 1.1.1) a 2px red tick marks the
+   landing spot exactly 2 bars after the press point. The tick must NOT
+   move during the whole count.
+2. After the countdown the growing red region AND the live waveform start
+   AT the tick — never at the timeline's left edge (that edge-hugging wave
+   was the bug). The wave rides the region as it grows.
+3. Stop: the landed clip starts exactly on the tick's spot; the drawn
+   region hands off to the clip with no jump or resize. Play it back: your
+   first note sits at the spot the countdown called 1.1.1.
+4. Known latency offset: Recording settings → set latency to a known value
+   (e.g. 150 ms), repeat steps 1–3. Expect: tick AND landed clip both sit
+   150 ms earlier than step 1 (pre-compensation) — they still agree with
+   each other exactly, and the clip's LENGTH is your played time (the
+   offset never cuts extra audio — one trim, no double-correct).
+5. Count-in 1 bar and OFF: same laws. OFF starts at the press point with
+   the full captured length (pre-W6d behavior, unchanged byte-for-byte).
+6. Record from a non-zero playhead (e.g. bar 4): region + wave + clip all
+   start at the playhead (the bug also hid every non-zero record point,
+   count-in or not).
+7. Loop + count-in: enable a loop range, record with count-in 1. The take
+   lands at press point + 1 bar as usual — the loop range does not distort
+   the landing.
+8. If the wave ever draws detached from the red region again: report it —
+   the live-draw/landing anchor contract is pinned by
+   `tests/take-landing.test.ts` and the fake-mic probe
+   `w6d-countin.js` (13/13 on 2026-12-30).
+
 ## Instant close on every path (W6a — laggy close, close-during-playback hang)
 Background: v0.2.6 closes went through the webview event loop. A clean close
 was visibly laggy; while PLAYING, the close event starved behind the ~60 Hz

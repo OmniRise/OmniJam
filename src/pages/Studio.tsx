@@ -2048,6 +2048,8 @@ export default function Studio() {
     // to the old placement (startPos + trim). takeStartSample is THE one
     // start computation — the live region drew its anchor at this exact
     // sample, so the drawn region hands off pixel-exact to the landed clip.
+    // ----- take landing ----- the finalize anchor (W6d: the growing wave
+    // draws with the SAME computation — live draw == landed placement).
     const start = takeStartSample(info.startPos, info.trim, host.latencyOffsetSamples);
     const cut = Math.min(info.trim, pcm.length);
     const take = pcm.slice(cut);
