@@ -59,7 +59,7 @@ describe('installDevErrorSurface', () => {
   });
 
   it('uninstall removes exactly the installed handlers', () => {
-    const { listeners, win } = fakeWindow();
+    const { win } = fakeWindow();
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     installDevErrorSurface(win, true)();
     win.dispatch('error', { message: 'after off' });
