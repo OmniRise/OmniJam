@@ -1,5 +1,10 @@
 # OmniJam changelog
 
+## v0.2.9-desktop (2026-12-30) — v0.3 milestone M1
+- MIDI foundation: import .mid files (format 0/1) as MIDI tracks, export MIDI tracks to a standard .mid (format 1, PPQ 480, project tempo). Mixed projects export their MIDI tracks only — stated in the export dialog.
+- MIDI clips persist inside .omnijam projects (old projects load unchanged); read-only violet note rendering on the timeline; MIDI tracks can't be armed; playback skips MIDI silently for now (synth comes in the next v0.3 milestone).
+- Single-tempo limitation for this milestone is documented in code and the import status line.
+
 ## v0.2.8-desktop (2026-12-30)
 - Count-in recording: the live waveform now grows at the exact spot the take will land (it used to draw where a zero-count take would — at the canvas origin instead of the countdown's end). Finalize placement verified sample-exact for count-in 0/1/2, composing correctly with latency compensation (no double-trim) and with loop recording; zero-count takes land byte-identically to before.
 
