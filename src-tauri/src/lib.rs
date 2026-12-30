@@ -271,6 +271,7 @@ pub fn run() {
             audio::audio_take_pcm,
             audio::audio_close_input,
             audio::audio_set_monitor,
+            audio::audio_loopback_test,
             audio::audio_round_trip,
             audio::audio_status,
             audio::audio_probe_config,

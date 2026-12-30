@@ -5,9 +5,11 @@
  */
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import {
+  applyExportPreset,
   downloadBytes,
   estimateExportBytes,
   exportProjectEx,
+  EXPORT_PRESETS,
   resolveExportRate,
   type DialogFormat,
   type ExportChannels,
@@ -39,6 +41,24 @@ const loadSaved = (): ExportOptions => {
     return { ...DEFAULTS, ...(JSON.parse(raw) as Partial<ExportOptions>) };
   } catch {
     return DEFAULTS;
+  }
+};
+
+// ----- export presets -----
+/** 'Last used' preset source: the settings persisted at the last RUN. Absent
+ * until the first export runs; the chip then re-applies them (minus the file
+ * name — a preset never clobbers it) any time the fields have drifted. */
+const hasLastUsed = (): boolean => localStorage.getItem(LS_KEY) !== null;
+const loadLastUsed = (): Partial<ExportOptions> | null => {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    if (!raw) return null;
+    const saved = JSON.parse(raw) as Partial<ExportOptions>;
+    const { baseName: _ignored, ...patch } = saved;
+    void _ignored;
+    return patch;
+  } catch {
+    return null;
   }
 };
 
@@ -138,6 +158,38 @@ export function ExportDialog(props: {
           <h2>Export</h2>
           <button className="oj-x" onClick={() => !running && props.onClose()} aria-label="Close">
             ✕
+          </button>
+        </div>
+
+        {/* ----- export presets ----- one-click field bundles (research doc
+            row 3). A preset fills format/rate/source/channels/range and never
+            touches the file name; picking any field afterwards works exactly
+            as before. 'Last used' re-applies the settings persisted at the
+            last run (disabled until the first export). */}
+        <div className="oj-preset-row" role="group" aria-label="Export presets">
+          {EXPORT_PRESETS.map((p) => (
+            <button
+              key={p.id}
+              className="oj-btn oj-btn-sm oj-preset-chip"
+              data-preset={p.id}
+              disabled={running}
+              onClick={() => set(applyExportPreset(p.patch, loopUsable))}
+              title={`Fill the dialog fields: ${p.label}`}
+            >
+              {p.label}
+            </button>
+          ))}
+          <button
+            className="oj-btn oj-btn-sm oj-preset-chip"
+            data-preset="last-used"
+            disabled={running || !hasLastUsed()}
+            onClick={() => {
+              const last = loadLastUsed();
+              if (last) set(applyExportPreset(last, loopUsable));
+            }}
+            title={hasLastUsed() ? 'Re-apply the settings of your last export' : 'Run an export once — this chip remembers its settings'}
+          >
+            Last used
           </button>
         </div>
 

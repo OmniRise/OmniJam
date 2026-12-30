@@ -112,8 +112,19 @@ export interface StudioHost {
    * (Auto mapping: audible while a take captures), note = honest reason
    * when it cannot go live. The web host's setMonitor above IS the live
    * chain, so it does not implement this.
+   *
+   * ----- rec depth ----- (wave 5) `always` carries the 'In' mode: audible
+   * even between takes (native only). Absent/false = Auto/Off rules.
    */
-  setMonitorState?(on: boolean): Promise<{ active: boolean; note: string }>;
+  setMonitorState?(on: boolean, always?: boolean): Promise<{ active: boolean; note: string }>;
+  /**
+   * ----- rec depth ----- (wave 5) In-app loopback latency test (native
+   * only): plays a click burst out the output, captures it on the input,
+   * correlates. Resolves with the measured round trip in ms when the
+   * correlation is trustworthy, or an honest note when it is not
+   * (hardware-dependent: a cable or speaker→mic loopback must exist).
+   */
+  loopbackTest?(): Promise<{ ok: boolean; measuredMs: number | null; confidence: number; note: string }>;
   /** Enumerated output devices ('' = System default first), native ids are names. */
   listOutputs?(): Promise<OutputDevice[]>;
   listInputs?(): Promise<InputDevice[]>;

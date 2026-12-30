@@ -33,8 +33,8 @@
 use base64::Engine as _;
 use engine::native::{
     list_input_devices, list_output_devices, open_input_stream, open_output_stream,
-    round_trip_estimate_ms, InputCore, MonitorBus, NativeInputStream, NativeOutputStream,
-    OutputCore,
+    round_trip_estimate_ms, InputCore, LoopbackProbe, MonitorBus, NativeInputStream,
+    NativeOutputStream, OutputCore,
 };
 use engine::wasm_api::Engine;
 use serde::{Deserialize, Serialize};
@@ -292,6 +292,15 @@ struct AudioInner {
     /// only when this AND a take is capturing AND the input/output device
     /// rates match — the Auto mapping plus a pitch-shift guard.
     monitor_wanted: bool,
+    /// ----- rec depth ----- (wave 5) 'In' monitor mode (research doc §3,
+    /// Ableton/Reaper shape): audible even while NO take captures. The rate
+    /// gates still apply (a monitor that pitch-shifts is refused in any
+    /// mode). One armed-or-unarmed 'In' track in the model flips this on.
+    monitor_always: bool,
+    /// ----- rec depth ----- (wave 5) the in-app loopback probe: owned
+    /// here, cloned into both cores at every stream (re)open, armed only
+    /// for the duration of a measurement command.
+    loopback: LoopbackProbe,
     /// Cores mirrored for the push-emitter thread (Bug 3: Rust pushes the
     /// position/meter picture at ~60 Hz so the UI stops polling). The
     /// control thread writes; the emitter reads; one short-lock mutex, never
@@ -341,15 +350,18 @@ impl AudioInner {
             recent_take: None,
             monitor: MonitorBus::new(),
             monitor_wanted: false,
+            monitor_always: false,
+            loopback: LoopbackProbe::new(48_000),
             live,
         }
     }
 
     /// ----- record ux 1 ----- Recompute the monitor bus gate from live
-    /// state: active = wanted AND a take is capturing AND the input/output
-    /// device rates match (a mismatch would pitch-shift the monitor — the
-    /// honest note says so instead). Deactivation CLEARS the buffer, so a
-    /// disarm or toggle never replays stale audio as a burst.
+    /// state: active = (wanted AND a take is capturing — the Auto mapping)
+    /// OR the 'In' always-mode — AND the input/output device rates match
+    /// (a mismatch would pitch-shift the monitor — the honest note says so
+    /// instead). Deactivation CLEARS the buffer, so a disarm or toggle
+    /// never replays stale audio as a burst.
     fn refresh_monitor(&mut self) -> (bool, String) {
         let capturing = self
             .inp
@@ -378,7 +390,10 @@ impl AudioInner {
                 (false, reason)
             }
             None => {
-                let active = self.monitor_wanted && capturing;
+                // ----- rec depth ----- (wave 5) Auto (armed+capturing) and
+                // 'In' (always) feed the same bus; the bus-active gate is
+                // the ONLY arbiter the input callbacks read.
+                let active = (self.monitor_wanted && capturing) || self.monitor_always;
                 self.monitor.set_active(active);
                 (active, String::new())
             }
@@ -905,6 +920,10 @@ pub fn audio_open_output(
             // ----- record ux 1 ----- share the monitor bus with the NEW
             // output core (the consumer side of the input→output mix).
             core.attach_monitor(g.monitor.clone());
+            // ----- rec depth ----- (wave 5) the loopback probe rides the
+            // same (re)open discipline: the cores always hold the CURRENT
+            // Arc, so a device swap never orphans a measurement.
+            core.attach_loopback(g.loopback.clone());
             core.engine_mut().play_from(g.parked_pos);
             if !was_playing {
                 core.engine_mut().pause();
@@ -1229,6 +1248,13 @@ pub fn audio_arm_input(
             // Arc). Re-attached on every (re)open so a device swap never
             // leaves the bus pointing at a dropped core.
             stream.core().lock().expect("input core poisoned").attach_monitor(g.monitor.clone());
+            // ----- rec depth ----- (wave 5) the loopback probe rides the
+            // same (re)open discipline as the monitor bus.
+            stream
+                .core()
+                .lock()
+                .expect("input core poisoned")
+                .attach_loopback(g.loopback.clone());
             g.input_key = device.clone();
             g.live.lock().expect("live cores poisoned").inp = Some(stream.core());
             g.inp = Some(stream);
@@ -1382,10 +1408,14 @@ pub fn audio_close_input(state: tauri::State<'_, AudioState>) -> Result<(), Stri
 /// go live (rate mismatch / missing stream) — the UI surfaces it verbatim
 /// instead of pretending. The Auto mapping (audible only while a take
 /// captures) is enforced in `refresh_monitor`, not here.
+///
+/// ----- rec depth ----- (wave 5) `always` carries the 'In' mode: audible
+/// even between takes. `None` leaves the current flag untouched.
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorJson {
-    /// True when the bus is LIVE right now (wanted + capturing + rates ok).
+    /// True when the bus is LIVE right now (wanted+capturing, or 'In' mode,
+    /// and rates ok).
     pub active: bool,
     /// '' when live/off is exact; else the reason monitoring is unavailable.
     pub note: String,
@@ -1395,11 +1425,127 @@ pub struct MonitorJson {
 pub fn audio_set_monitor(
     state: tauri::State<'_, AudioState>,
     on: bool,
+    always: Option<bool>,
 ) -> Result<MonitorJson, String> {
     run(&state, move |g| {
         g.monitor_wanted = on;
+        if let Some(a) = always {
+            g.monitor_always = a;
+        }
         let (active, note) = g.refresh_monitor();
         Ok(MonitorJson { active, note })
+    })
+}
+
+// ----- rec depth (wave 5): loopback latency measurement -----
+
+/// The result of one in-app loopback test. `measured_ms` is `Some` only
+/// when the correlation is trustworthy; `note` names the reason otherwise
+/// (the UI renders it verbatim — hardware-dependent measurement, honest
+/// failure beats a made-up number).
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackJson {
+    /// True when `measured_ms` carries a trustworthy number.
+    pub ok: bool,
+    /// Measured round trip in ms (output→speaker/mic→input), rounded by
+    /// the UI to whole ms.
+    pub measured_ms: Option<f64>,
+    /// Normalized correlation score 0..1 of the found lag.
+    pub confidence: f64,
+    /// '' on success; else why the measurement could not be trusted.
+    pub note: String,
+}
+
+/// ----- rec depth ----- Run the loopback test against the LIVE device pair
+/// (wave 5): pause the monitor gate (a live 'In' monitor would turn the
+/// room into a feedback loop and corrupt the correlation), arm the probe,
+/// let the audio callbacks do the work for ~1.5 s on a blocking worker (the
+/// control thread stays responsive), then correlate and restore the monitor
+/// gate exactly as found.
+///
+/// The command is `async` on purpose: the measurement SLEEP must not block
+/// the audio control thread or the IPC loop. `State` is only borrowed
+/// inside the `run()` calls — never across the await (tauri requires the
+/// future to stay Send).
+#[tauri::command]
+pub async fn audio_loopback_test(
+    state: tauri::State<'_, AudioState>,
+    duration_ms: Option<u64>,
+) -> Result<LoopbackJson, String> {
+    // 1) Gate + arm on the control thread. Returns the probe handle (the
+    //    same Arc the cores hold) plus the monitor flags to restore.
+    let (probe, monitor_wanted, monitor_always) = run(&state, move |g| {
+        let rates = match (&g.inp, &g.out) {
+            (Some(i), Some(o)) => (i.device_rate, o.device_rate),
+            (Some(_), None) => {
+                return Err("no output stream is open — the loopback needs an output".to_string())
+            }
+            (None, _) => {
+                return Err("no input stream is open — the loopback needs an input".to_string())
+            }
+        };
+        if rates.0 != rates.1 {
+            return Err(format!(
+                "input runs at {} Hz, output at {} Hz — the loopback needs equal rates",
+                rates.0, rates.1
+            ));
+        }
+        let capturing = g
+            .inp
+            .as_ref()
+            .map(|s| s.core().lock().expect("input core poisoned").is_armed())
+            .unwrap_or(false);
+        if capturing {
+            return Err("a take is capturing — stop it before a loopback test".to_string());
+        }
+        // Pause monitoring for the measurement window and CLEAR the bus: a
+        // live monitor loop output→speaker→mic→input would dominate the
+        // correlation and (with speakers) feed back audibly.
+        let wanted = g.monitor_wanted;
+        let always = g.monitor_always;
+        g.monitor_wanted = false;
+        g.monitor_always = false;
+        g.refresh_monitor();
+        // Arm the probe and re-attach to both cores (idempotent — covers a
+        // stream (re)open since the last test).
+        g.loopback.arm();
+        if let Some(i) = &g.inp {
+            i.core()
+                .lock()
+                .expect("input core poisoned")
+                .attach_loopback(g.loopback.clone());
+        }
+        if let Some(o) = &g.out {
+            o.core()
+                .lock()
+                .expect("output core poisoned")
+                .attach_loopback(g.loopback.clone());
+        }
+        let _ = rates; // both rates already gated equal above
+        Ok((g.loopback.clone(), wanted, always))
+    })?;
+    // 2) Measure on a blocking worker: sleep while the callbacks emit +
+    //    capture, then correlate on the probe's own captured buffer.
+    let dur = duration_ms.unwrap_or(1_500).clamp(300, 5_000);
+    let reading = tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(std::time::Duration::from_millis(dur));
+        probe.finish()
+    })
+    .await
+    .map_err(|e| format!("loopback worker failed: {e}"))?;
+    // 3) Restore the monitor gate exactly as the caller left it.
+    run(&state, move |g| {
+        g.monitor_wanted = monitor_wanted;
+        g.monitor_always = monitor_always;
+        g.refresh_monitor();
+        Ok(())
+    })?;
+    Ok(LoopbackJson {
+        ok: reading.measured_ms.is_some(),
+        measured_ms: reading.measured_ms,
+        confidence: reading.confidence,
+        note: reading.note,
     })
 }
 

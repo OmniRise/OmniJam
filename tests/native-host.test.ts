@@ -89,9 +89,14 @@ describe('latencyOffsetSamples (web parity rules)', () => {
     expect(latencyOffsetSamples(999, '500')).toBe(Math.round(0.5 * SAMPLE_RATE));
   });
 
+  it('----- rec depth ----- (wave 5) accepts NEGATIVE overrides −500..0', () => {
+    expect(latencyOffsetSamples(999, '-1')).toBe(Math.round((-0.001 * SAMPLE_RATE)));
+    expect(latencyOffsetSamples(999, '-500')).toBe(Math.round((-0.5 * SAMPLE_RATE)));
+  });
+
   it('rejects out-of-range or malformed overrides and falls back to auto', () => {
     expect(latencyOffsetSamples(480, '501')).toBe(480);
-    expect(latencyOffsetSamples(480, '-1')).toBe(480);
+    expect(latencyOffsetSamples(480, '-501')).toBe(480);
     expect(latencyOffsetSamples(480, 'abc')).toBe(480);
     expect(latencyOffsetSamples(480, null)).toBe(480);
     expect(latencyOffsetSamples(480, 'auto')).toBe(480);

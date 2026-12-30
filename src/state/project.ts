@@ -122,17 +122,33 @@ export interface Track {
    */
   takes: Clip[];
   /**
-   * ----- record ux 1 ----- Per-track self-monitor (input monitoring) flag.
-   * Auto mapping (research doc §3, GarageBand/BandLab shape): ON = hear the
-   * armed input while it captures (armed + recording), OFF (default) = never.
-   * Optional here AND in every serialization (project-file/storage), so old
-   * .omnijam files and IndexedDB slots load unchanged and read as OFF. The
-   * AUDIBLE side is per-backend: web = the WebAudio mic→destination chain
-   * (playback.ts connectMonitor); native = the Rust MonitorBus (engine
-   * monitor.rs, mixed into the output callback while a take captures).
+   * ----- rec depth ----- (wave 5) Per-track self-monitor mode (research
+   * doc §3, Ableton/Reaper three-way): 'auto' = hear the armed input while
+   * it captures, 'in' = always hear it (native only — the web monitor chain
+   * exists mid-take only, so web degrades 'in' to 'auto'), 'off' = never
+   * (default, feedback-safe). W3a shipped this field as a boolean;
+   * `monitorFrom` is the ONE migration point (true → 'auto', false/absent →
+   * 'off'). The AUDIBLE side is per-backend: web = the WebAudio
+   * mic→destination chain (playback.ts connectMonitor); native = the Rust
+   * MonitorBus (engine monitor.rs), whose activity gate (Auto vs In) lives
+   * in audio.rs refresh_monitor.
    */
-  monitor?: boolean;
+  monitor: MonitorMode;
 }
+
+/** ----- rec depth ----- (wave 5) Self-monitor modes, see {@link Track.monitor}. */
+export type MonitorMode = 'auto' | 'in' | 'off';
+
+/**
+ * ----- rec depth ----- (wave 5) The ONE monitor migration point: the
+ * three-way mode passes through, W3a's legacy boolean migrates
+ * (true → 'auto', false → 'off'), anything else reads OFF (feedback-safe).
+ */
+export const monitorFrom = (v: unknown): MonitorMode => {
+  if (v === 'auto' || v === 'in' || v === 'off') return v;
+  if (v === true) return 'auto';
+  return 'off';
+};
 
 /**
  * ----- record ux 1 ----- Effective monitor state (pure): ONE input stream
@@ -141,7 +157,15 @@ export interface Track {
  * mutation; per-backend Auto gating (capture-only audibility) lives host-side.
  */
 export const anyArmedMonitor = (tracks: ReadonlyArray<Track>): boolean =>
-  tracks.some((t) => t.armed && t.monitor === true);
+  tracks.some((t) => t.armed && (t.monitor ?? 'off') !== 'off');
+
+/**
+ * ----- rec depth ----- (wave 5) 'In' mode wants the input audible even
+ * while nothing is armed or capturing (native only). Armed-INDEPENDENT by
+ * definition — this is the flag the native host maps to `always`.
+ */
+export const anyMonitorAlways = (tracks: ReadonlyArray<Track>): boolean =>
+  tracks.some((t) => t.monitor === 'in');
 
 export interface LoopRegion {
   enabled: boolean;
@@ -188,8 +212,9 @@ export const makeTrack = (name: string): Track => ({
   mute: false,
   solo: false,
   armed: false,
-  // ----- record ux 1 ----- self-monitor defaults OFF (feedback-safe).
-  monitor: false,
+  // ----- rec depth ----- self-monitor defaults OFF (feedback-safe);
+  // wave 5 widened the W3a boolean to the Auto/In/Off mode.
+  monitor: 'off',
   fx: defaultFxParams(),
   clips: [],
   takes: [],
@@ -663,6 +688,37 @@ export const splitClipAt = (clip: Clip, at: number): [Clip, Clip] | null => {
     fadeInMs: 0,
   };
   return [a, b];
+};
+
+// ----- kbd qol -----
+/**
+ * Duplicate a clip so its LEFT edge lands at `at` (the caller snaps `at`
+ * to the source's right edge via snapToGrid — FL/Reaper duplicate law).
+ * Pure view change: shares the SAME pcm array by reference (copy-on-write
+ * law — nothing copied, nothing mutated in place), fresh id, every other
+ * field (name, gain, trims, fades) carried over unchanged.
+ */
+export const duplicateClipAt = (clip: Clip, at: number): Clip => ({
+  ...clip,
+  id: newClipId(),
+  start: Math.max(0, Math.round(at)),
+});
+
+/**
+ * Snap-toggle state math (research doc §5 row 5: the `G` key flips the
+ * snap selector between 'off' and its last non-off value). Pure: returns
+ * the next selector value and the value to remember — switching OFF
+ * records where we were; switching back ON restores it. A 'off' in the
+ * remembered slot (junk state) falls back to the fresh-project default
+ * so the toggle can never restore OFF onto OFF.
+ */
+export const toggleSnapMode = (
+  current: SnapMode,
+  lastNonOff: SnapMode,
+): { next: SnapMode; remember: SnapMode } => {
+  if (current !== 'off') return { next: 'off', remember: current };
+  const restore: SnapMode = lastNonOff === 'off' ? 'beat' : lastNonOff;
+  return { next: restore, remember: restore };
 };
 
 /**

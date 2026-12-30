@@ -31,6 +31,7 @@
 pub mod config;
 pub mod input;
 pub mod latency;
+pub mod loopback;
 pub mod monitor;
 pub mod output;
 pub mod stream_resampler;
@@ -41,6 +42,7 @@ pub use input::{
     PEAK_BUCKET,
 };
 pub use monitor::MonitorBus;
+pub use loopback::{click_pulse, LoopbackProbe, LoopbackReading};
 pub use output::{
     choose_input_config, list_input_devices, list_output_devices, open_output_stream,
     DeviceConfigInfo, DeviceInfo, InputPick, InputRangeSpec, NativeOutputStream, OutputCore,

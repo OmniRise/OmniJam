@@ -207,6 +207,50 @@ export interface ExportOptions {
   baseName: string;
 }
 
+// ----- export presets -----
+/** One-click settings bundle for the dialog's preset chips. `patch` never
+ * touches `baseName` — a preset must not clobber the user's file name. */
+export interface ExportPreset {
+  id: string;
+  label: string;
+  patch: Omit<ExportOptions, 'baseName'>;
+}
+
+/** The built-in chips (research doc row 3). The 'Last used' chip is NOT a
+ * constant — it reads the persisted last-run settings in the dialog. */
+export const EXPORT_PRESETS: ExportPreset[] = [
+  {
+    id: 'master-wav-48-24',
+    label: 'Master WAV 48k/24',
+    patch: { source: 'master', range: 'all', format: 'wav24', channels: 'stereo', rate: '48000' },
+  },
+  {
+    id: 'stems-wav',
+    label: 'Stems WAV',
+    // Project rate: stems go to another DAW — no resampling, full quality.
+    patch: { source: 'stems', range: 'all', format: 'wav24', channels: 'stereo', rate: 'project' },
+  },
+  {
+    id: 'mp3-320',
+    label: 'MP3 320',
+    patch: { source: 'master', range: 'all', format: 'mp3-320', channels: 'stereo', rate: 'project' },
+  },
+];
+
+/** Fill the dialog fields from a preset patch in one click. A preset cannot
+ * select the loop range without a usable loop region — it degrades to the
+ * whole project (same rule the Time-range Segmented already enforces).
+ * Manual field picks after this keep working unchanged: this returns a plain
+ * patch the dialog merges through its existing `set`. */
+export function applyExportPreset(
+  patch: Partial<Omit<ExportOptions, 'baseName'>>,
+  loopUsable: boolean,
+): Partial<ExportOptions> {
+  const out: Partial<ExportOptions> = { ...patch };
+  if (out.range === 'loop' && !loopUsable) out.range = 'all';
+  return out;
+}
+
 export interface ExportedFile {
   name: string;
   bytes: Uint8Array;

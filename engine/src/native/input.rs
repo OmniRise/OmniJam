@@ -82,12 +82,17 @@ pub struct InputCore {
     peak_buckets: usize,
     peak_grow_guard: usize,
     /// ----- record ux 1 ----- Self-monitor bus (native input monitoring).
-    /// `None` until the shell attaches one. Frames flow ONLY through the
-    /// armed paths (`push_interleaved*` return early when unarmed), so the
-    /// bus receives audio exactly while a take captures — the Auto mapping
-    /// ("hear when armed+recording") holds by construction. Activation
-    /// (wanted + rate-match) is the shell's job (`MonitorBus::set_active`).
+    /// `None` until the shell attaches one.
+    ///
+    /// ----- rec depth ----- (wave 5) the feed moved to the BLOCK-ENTRY
+    /// paths (`push_interleaved*` no longer return early before feeding):
+    /// the bus now hears every device block and `set_active` — driven by
+    /// audio.rs `refresh_monitor` at each arm/disarm boundary — is the
+    /// single Auto/In/Off arbiter ('In' stays audible between takes).
     monitor: Option<super::monitor::MonitorBus>,
+    /// ----- rec depth ----- In-app loopback probe (wave 5); feeds only
+    /// while a measurement is active.
+    loopback: Option<super::loopback::LoopbackProbe>,
 }
 
 impl InputCore {
@@ -103,6 +108,7 @@ impl InputCore {
             peak_buckets: 0,
             peak_grow_guard: 0,
             monitor: None,
+            loopback: None,
         }
     }
 
@@ -111,6 +117,13 @@ impl InputCore {
     /// Idempotent: a re-attach replaces the previous bus.
     pub fn attach_monitor(&mut self, bus: super::monitor::MonitorBus) {
         self.monitor = Some(bus);
+    }
+
+    /// ----- rec depth ----- Attach the in-app loopback probe (wave 5):
+    /// during a measurement the input side feeds the probe the same (L+R)/2
+    /// mono downmix the take lands with. Idempotent like `attach_monitor`.
+    pub fn attach_loopback(&mut self, probe: super::loopback::LoopbackProbe) {
+        self.loopback = Some(probe);
     }
 
     /// The attached monitor bus, if any (shell diagnostics).
@@ -140,15 +153,36 @@ impl InputCore {
     }
 
     /// Feed one device callback (interleaved, `channels` interleaved
-    /// channels — 1 duplicates to L and R like the worklet, 2 is taken as-is,
+    /// channels — 1 duplicates to L and R, 2 is taken as-is,
     /// more than 2 fold to one mono bus: the mean of every channel,
     /// duplicated to L and R). Ignored while unarmed.
     pub fn push_interleaved(&mut self, data: &[f32], channels: usize) {
+        let ch = channels.max(1);
+        let frames = data.len() / ch;
+        // ----- rec depth ----- Wave-5 feeds run on EVERY device block,
+        // armed or not: the monitor bus (the Auto/In gate lives audio.rs-side
+        // in refresh_monitor — bus-active is the ONLY arbiter, so 'In' mode
+        // stays audible between takes) and the loopback probe (active only
+        // during a measurement). Both no-op when inactive.
+        if let Some(bus) = &self.monitor {
+            if bus.is_active() {
+                for f in 0..frames {
+                    let (l, r) = f32_frame_l_r(data, f, ch);
+                    bus.push_mono((l + r) * 0.5);
+                }
+            }
+        }
+        if let Some(pb) = &self.loopback {
+            if pb.is_active() {
+                for f in 0..frames {
+                    let (l, r) = f32_frame_l_r(data, f, ch);
+                    pb.feed_mono((l + r) * 0.5);
+                }
+            }
+        }
         if !self.armed {
             return;
         }
-        let ch = channels.max(1);
-        let frames = data.len() / ch;
         for f in 0..frames {
             let (l, r) = f32_frame_l_r(data, f, ch);
             self.push_frame(l, r);
@@ -160,11 +194,30 @@ impl InputCore {
     /// per-frame rules as `push_interleaved` — chunk/envelope/landing
     /// semantics are byte-identical to an f32 stream of the same samples.
     pub fn push_interleaved_i16(&mut self, data: &[i16], channels: usize) {
+        let ch = channels.max(1);
+        let frames = data.len() / ch;
+        // ----- rec depth ----- same block-entry feeds as the f32 path: the
+        // i16 scaling below matches the capture conversion exactly, so the
+        // monitor and the loopback hear what the take would land with.
+        if let Some(bus) = &self.monitor {
+            if bus.is_active() {
+                for f in 0..frames {
+                    let (l, r) = i16_frame_l_r(data, f, ch);
+                    bus.push_mono((l + r) * 0.5);
+                }
+            }
+        }
+        if let Some(pb) = &self.loopback {
+            if pb.is_active() {
+                for f in 0..frames {
+                    let (l, r) = i16_frame_l_r(data, f, ch);
+                    pb.feed_mono((l + r) * 0.5);
+                }
+            }
+        }
         if !self.armed {
             return;
         }
-        let ch = channels.max(1);
-        let frames = data.len() / ch;
         for f in 0..frames {
             let (l, r) = i16_frame_l_r(data, f, ch);
             self.push_frame(l, r);
@@ -174,13 +227,9 @@ impl InputCore {
     /// One frame into the chunk assembler (4096-frame flush gate).
     #[inline]
     fn push_frame(&mut self, l: f32, r: f32) {
-        // ----- record ux 1 ----- Monitor feed rides the capture path: the
-        // bus gets the same (L+R)/2 mono mix the take will land with, and
-        // ONLY while armed (Auto mapping — see the field docs). The bus
-        // itself drops frames when inactive; this branch just skips the mix.
-        if let Some(bus) = &self.monitor {
-            bus.push_mono((l + r) * 0.5);
-        }
+        // ----- rec depth ----- (wave 5) the monitor feed moved to the
+        // block-entry paths above: armed or not, the bus decides audibility
+        // (Auto/In/Off), and the loopback probe rides the same entry point.
         self.buf_l.push(l);
         self.buf_r.push(r);
         self.captured += 1;
@@ -487,13 +536,42 @@ mod monitor_tests {
     }
 
     #[test]
-    fn unarmed_capture_feeds_nothing_auto_mapping() {
+    fn unarmed_capture_feeds_the_bus_when_active_in_mode() {
+        // ----- rec depth ----- (wave 5) 'In' monitor mode: the bus is fed
+        // on every block, armed or not. The AUTO mapping (hear only while
+        // capturing) is enforced audio.rs-side — refresh_monitor keeps the
+        // bus INACTIVE while no take captures, and an inactive bus drops
+        // everything (the next test). Here the bus is active, which in the
+        // real shell only happens in 'In' mode between takes.
         let bus = super::super::monitor::MonitorBus::new();
-        bus.set_active(true); // wanted AND active — still no audio while unarmed
+        bus.set_active(true); // 'In' mode: audible even while unarmed
         let mut core = InputCore::new(48_000);
         core.attach_monitor(bus.clone());
         core.push_interleaved(&[0.5, 0.5, 0.5, 0.5], 2);
-        assert_eq!(bus.queued(), 0);
+        assert_eq!(bus.queued(), 2);
+        let mut out = vec![0.0; 4];
+        bus.mix_into(&mut out);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn loopback_probe_hears_the_downmix_armed_or_not() {
+        // ----- rec depth ----- the probe feeds on every block too, so a
+        // measurement works whether or not a take happens to be capturing.
+        let probe = super::super::loopback::LoopbackProbe::new(48_000);
+        probe.arm();
+        let mut core = InputCore::new(48_000);
+        core.attach_loopback(probe.clone());
+        // UNARMED: the take path records nothing, the probe still hears.
+        core.push_interleaved(&[0.25, 0.75, -1.0, 1.0], 2);
+        assert_eq!(probe.captured_len(), 2);
+        core.arm();
+        core.push_interleaved_i16(&[16_384, -16_384], 2); // mono mix = 0
+        assert_eq!(probe.captured_len(), 3);
+        probe.finish();
+        // Inactive probe: further blocks feed nothing.
+        core.push_interleaved(&[0.5, 0.5], 2);
+        assert_eq!(probe.captured_len(), 3);
     }
 
     #[test]

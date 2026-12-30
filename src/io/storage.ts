@@ -10,7 +10,7 @@
  */
 
 import type { FxParams } from '../engine-bridge/types.js';
-import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, type Clip, type LoopRegion, type Project, type SnapMode } from '../state/project.js';
+import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, monitorFrom, type Clip, type LoopRegion, type Project, type SnapMode } from '../state/project.js';
 
 export const DB_NAME = 'omnijam';
 export const STORE_NAME = 'projects';
@@ -50,8 +50,12 @@ export interface SerializedTrack {
   mute: boolean;
   solo: boolean;
   armed: boolean;
-  /** ----- record ux 1 ----- self-monitor flag; absent on old slots = OFF. */
+  /** ----- record ux 1 ----- self-monitor flag; absent on old slots = OFF.
+   * ----- rec depth ----- (wave 5) LEGACY boolean, always written so pre-W5
+   * builds keep reading our slots; `monitorMode` carries the mode and wins. */
   monitor?: boolean;
+  /** ----- rec depth ----- (wave 5) 'auto' | 'in' | 'off'; junk reads OFF. */
+  monitorMode?: string;
   fx: FxParams;
   clips: SerializedClip[];
   takes?: SerializedClip[];
@@ -91,6 +95,14 @@ let notifier: Notifier = () => {};
 export function setStorageNotifier(fn: Notifier): void {
   notifier = fn;
 }
+
+// ----- autosave -----
+/** Autosave write failures (quota exceeded, private mode) must surface ONCE,
+ * not on every 5s retry: the first failed autosave notifies and latches;
+ * later failures stay silent while the latch holds. ANY successful write
+ * clears the latch, so a recovered database reports a NEW failure again.
+ * Manual slot saves never pass the once flag — they always notify. */
+let writeFailLatched = false;
 
 /** Open-failure latch: once the DB proves unreachable, stop retrying and
  * stop spamming the status line on every autosave tick. */
@@ -181,8 +193,9 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
       mute: t.mute,
       solo: t.solo,
       armed: t.armed,
-      // ----- record ux 1 ----- self-monitor flag (additive, default OFF).
-      monitor: t.monitor === true,
+      // ----- rec depth ----- (wave 5) dual-write: legacy boolean + mode.
+      monitor: t.monitor !== 'off',
+      monitorMode: t.monitor,
       fx: { ...t.fx },
       clips: t.clips.map(serializeClip),
       takes: t.takes.map(serializeClip),
@@ -193,8 +206,15 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
 }
 
 /** Save (upsert) a project into `slot`. Keeps the original createdAt when
- * the slot already exists. Resolves false instead of rejecting on failure. */
-export async function saveProject(slot: string, project: Project, name?: string): Promise<boolean> {
+ * the slot already exists. Resolves false instead of rejecting on failure.
+ * `opts.once` (the autosave) reports a failure ONLY when no failure is
+ * already latched; a success anywhere resets that latch. */
+export async function saveProject(
+  slot: string,
+  project: Project,
+  name?: string,
+  opts?: { once?: boolean },
+): Promise<boolean> {
   if (unusable) return false;
   const record = { slot, ...serializeProject(project, name) };
   try {
@@ -204,9 +224,16 @@ export async function saveProject(slot: string, project: Project, name?: string)
       record.updatedAt = Date.now();
       await reqAsPromise(store.put(record));
     });
+    writeFailLatched = false;
     return true;
   } catch (e: unknown) {
-    notifier(`Autosave failed — storage write rejected (${String(e)})`);
+    // ----- autosave ----- once-latch: repeated 5s autosave failures stay
+    // silent after the first notification (the status line keeps showing
+    // it; the note re-arms after any successful write).
+    if (!(opts?.once === true && writeFailLatched)) {
+      notifier(`Autosave failed — storage write rejected (${String(e)})`);
+    }
+    writeFailLatched = true;
     return false;
   }
 }
@@ -307,8 +334,9 @@ export async function restoreProject(slot: string): Promise<Project | null> {
           mute: t.mute === true,
           solo: t.solo === true,
           armed: t.armed === true,
-          // ----- record ux 1 ----- additive: legacy records read as OFF.
-          monitor: t.monitor === true,
+          // ----- rec depth ----- (wave 5) monitorMode wins; legacy
+          // boolean migrates through monitorFrom (true → 'auto').
+          monitor: monitorFrom(t.monitorMode ?? t.monitor),
           fx: { ...t.fx },
           clips: t.clips.filter((c) => c && typeof c === 'object' && c.pcm instanceof Float32Array).map(restoreClip),
           // Takes pool: additive — legacy records have none. Entries missing
@@ -325,9 +353,34 @@ function clampNum(v: unknown, fallback: number, min: number, max: number): numbe
   return typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
 }
 
+// ----- autosave ----- recovery-gap helpers (pure, unit-tested).
+/** Human age for the boot banner: 'Autosave from 3 min ago — Open or
+ * Discard'. Rounds down-friendly: <60s in sec, <60min in min, <48h in h,
+ * else days. */
+export function formatAutosaveAge(updatedAt: number, now: number = Date.now()): string {
+  const sec = Math.max(0, Math.round((now - updatedAt) / 1000));
+  if (sec < 60) return `${sec} sec ago`;
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min} min ago`;
+  const hours = Math.round(min / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} d ago`;
+}
+
+/** updatedAt of the NEWEST explicit slot (autosave excluded), or null when
+ * nothing was ever saved to a manual slot. The boot banner compares the
+ * autosave against this to decide whether it states a recovery gap. */
+export function newestManualUpdated(slots: SlotInfo[]): number | null {
+  const newest = slots
+    .filter((s) => s.slot !== AUTOSAVE_SLOT)
+    .reduce<number | null>((acc, s) => (acc === null || s.updatedAt > acc ? s.updatedAt : acc), null);
+  return newest;
+}
+
 /** Test-only: reset the module-level connection/latch state. */
 export function __resetStorageForTests(): void {
   unusable = false;
+  writeFailLatched = false;
   dbPromise = null;
   setStorageNotifier(() => {});
 }

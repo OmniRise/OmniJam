@@ -49,3 +49,46 @@ stream keeps playing, select reverts, status names the failure.
 5. Latency readout `latency ~N ms` shows in the transport line (native only); Buffer 64 → number drops, 2048 → rises; refreshes after each take.
 6. Armed head glows red + record button hot + lane shows the red accent; plain R click re-arms exclusively, Ctrl+click arms multiple tracks.
 7. Monitor latency ≈ one output buffer + one input buffer — with 2048-frame buffers the self-hear lag is audible; use a smaller buffer for monitoring sessions.
+
+## Recording depth (W5 — monitor Auto/In/Off + latency panel + loopback)
+Monitor is now a THREE-way cycle per armed track (research doc §3, Ableton/
+Reaper): OFF → AUTO → IN. AUTO = hear the input only while it records (the
+W3a behavior). IN = hear it ALWAYS, even when nothing is armed or recording
+(headphones mandatory). OFF = never.
+
+1. Arm a track, click the monitor button: it cycles MON OFF → MON AUTO →
+   MON IN → MON OFF. Each click states the mode in the status line.
+2. MON AUTO + record: you hear yourself only while the take captures
+   (identical to W3a step 1).
+3. MON IN with nothing recording: you hear the input continuously, transport
+   parked. This is the new 'always' mode — speakers WILL howl; headphones only.
+4. MON IN + record: input stays audible before, during and after the take;
+   the take records identically with monitoring on or off.
+5. First time monitoring turns on: a yellow warning strip appears under the
+   topbar ("Monitoring sends your input to the output live — wear
+   headphones. Speakers will feed back.") with a Got it button. Dismissing
+   it persists — it never nags again on this machine.
+6. Latency control in the transport is now a button (native only):
+   `Latency: auto (est N ms)` — clicking opens the panel. It shows the
+   measured round-trip estimate (read-only), an AUTO/MANUAL offset toggle,
+   a ±ms offset field (−500…500, saved instantly), a Run loopback test
+   button, and the note "The offset applies to the NEXT take".
+7. Manual offset: pick MANUAL, type e.g. 120 → status-ready on next take;
+   a NEGATIVE value (e.g. −100) makes the next take land LATER (less head
+   cut); the take can never start before the record position.
+8. LOOPBACK TEST (needs a real loopback: a cable from output to input, or
+   the mic close enough to hear the speakers — quiet room):
+   a. No loopback connected → after ~1.5 s the panel says "no signal
+      captured — connect a loopback (cable or speaker→mic)". Honest failure,
+      no number invented.
+   b. Cable output→input → one click sounds, then the panel shows
+      "measured N ms · confidence X%" and an `Apply N ms` button. Apply
+      saves N as the manual offset (status names it; applies to the NEXT
+      take).
+   c. Accuracy is ± one audio buffer block — measure with Buffer 64–256 for
+      a tight number, then raise the buffer for everyday work.
+   d. A take must NOT be running when the test starts (refused honestly),
+      and monitoring pauses for the ~1.5 s measurement (restored after).
+9. Mismatched rates (44.1 kHz in + 48 kHz out): MON IN/ AUTO still refuses
+   honestly (a monitor would pitch-shift); the loopback test refuses with
+   "needs equal rates".

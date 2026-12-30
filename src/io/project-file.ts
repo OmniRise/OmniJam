@@ -23,6 +23,7 @@ import {
   sanitizeClipTiming,
   snapModeFrom,
   countInBarsFrom,
+  monitorFrom,
   type Clip,
   type LoopRegion,
   type Project,
@@ -69,8 +70,18 @@ export interface SerializedTrack {
    * ----- record ux 1 ----- Per-track self-monitor flag (Auto mapping).
    * Additive: absent on older files — reads as OFF. Unknown-field readers
    * (older builds) ignore it, so new files stay loadable there too.
+   *
+   * ----- rec depth ----- (wave 5) LEGACY shape: kept as a boolean and
+   * always written, so pre-W5 builds keep reading our files. The three-way
+   * mode rides `monitorMode` (see below); on load monitorMode wins.
    */
   monitor?: boolean;
+  /**
+   * ----- rec depth ----- (wave 5) 'auto' | 'in' | 'off'. Written
+   * alongside the legacy boolean (countInBars dual-write pattern);
+   * `monitorFrom` validates on read — junk reads as OFF.
+   */
+  monitorMode?: string;
 }
 
 export interface SerializedProject {
@@ -206,8 +217,11 @@ export function serializeProject(project: Project): OmnijamFile {
     mute: t.mute,
     solo: t.solo,
     armed: t.armed,
-    // ----- record ux 1 ----- explicit false keeps older readers shape-clean.
-    monitor: t.monitor === true,
+    // ----- rec depth ----- (wave 5) dual-write: the legacy boolean keeps
+    // pre-W5 readers shape-clean; monitorMode carries Auto/In/Off and wins
+    // on load (same pattern as the countInBars migration).
+    monitor: t.monitor !== 'off',
+    monitorMode: t.monitor,
     fx: { ...t.fx },
     clips: t.clips.map(serializeClip),
     takes: t.takes.map(serializeClip),
@@ -499,8 +513,9 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       mute: t.mute,
       solo: t.solo,
       armed: t.armed,
-      // ----- record ux 1 ----- additive: absent/invalid reads as OFF.
-      monitor: t.monitor === true,
+      // ----- rec depth ----- (wave 5) monitorMode wins over the legacy
+      // boolean; monitorFrom is the ONE migration point (junk → OFF).
+      monitor: monitorFrom(t.monitorMode ?? t.monitor),
       fx,
       clips: parsedClips.clips,
       takes,

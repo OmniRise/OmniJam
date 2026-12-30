@@ -41,6 +41,10 @@ export function SlotMenu(props: {
   onSaveFile: () => void;
   /** Native shell only: recent-file rows + real open dialog instead of the hidden input. */
   nativeOpen?: NativeOpen;
+  // ----- autosave ----- delete the rolling autosave slot (Open menu, the
+  // 'Discard' half of the boot banner's "Open or Discard"). The autosave
+  // regenerates ~5 s after the session's next change.
+  onDiscardAutosave?: () => void;
 }): ReactElement {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const autosave = props.slots.find((s) => s.slot === 'autosave');
@@ -109,6 +113,19 @@ export function SlotMenu(props: {
               <span className="oj-slot-name">{slotDisplayName(s.slot)}</span>
               <span className="oj-slot-meta">saved {timeText(s.updatedAt)} · {clipText(s.clipCount)}</span>
             </div>
+            {/* ----- autosave ----- the autosave row also offers Discard:
+                deletes the slot so the boot banner stops offering a stale
+                recovery snapshot. Manual slots keep only Restore (a manual
+                slot deletion is not recoverable — never confirm-free). */}
+            {s.slot === 'autosave' && props.onDiscardAutosave && (
+              <button
+                className="oj-btn oj-btn-sm oj-slot-discard"
+                onClick={() => props.onDiscardAutosave?.()}
+                title="Delete the autosave snapshot — it rewrites about 5 s after your next change"
+              >
+                Discard
+              </button>
+            )}
             <button
               className="oj-btn oj-btn-sm"
               onClick={() => props.onRestoreSlot(s.slot, slotDisplayName(s.slot))}

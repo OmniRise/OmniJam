@@ -427,7 +427,9 @@ export class EngineHost implements StudioHost {
    * Round-trip output latency in samples: what the engine plays now reaches
    * the speakers (ctx.baseLatency + ctx.outputLatency) later, so recorded
    * takes land offset late. `omnijam-latency-ms` overrides: 'auto' (or
-   * absent) uses the computed value; a number 0-500 pins it manually.
+   * absent) uses the computed value; a number −500..500 pins it manually
+   * (wave 5 widened 0..500 to ±500 — a negative offset lands the take
+   * later; takeStartSample clamps the anchor at startPos).
    * Read at record start so a mid-session settings change applies to the
    * NEXT take, never retroactively to a running one.
    */
@@ -438,7 +440,7 @@ export class EngineHost implements StudioHost {
       const raw = localStorage.getItem('omnijam-latency-ms');
       if (raw !== null && raw !== 'auto') {
         const ms = Number(raw);
-        if (Number.isFinite(ms) && ms >= 0 && ms <= 500) {
+        if (Number.isFinite(ms) && ms >= -500 && ms <= 500) {
           offset = Math.round((ms / 1000) * ctx.sampleRate);
         }
       }

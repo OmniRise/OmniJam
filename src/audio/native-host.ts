@@ -92,9 +92,17 @@ interface DisarmJson {
 }
 /** ----- record ux 1 ----- audio_set_monitor reply: the REAL bus gate. */
 interface MonitorJson {
-  /** True when the bus is LIVE right now (wanted + capturing + rates ok). */
+  /** True when the bus is LIVE right now (wanted+capturing, or 'In'). */
   active: boolean;
   /** '' when exact; else the reason monitoring cannot go live. */
+  note: string;
+}
+
+/** ----- rec depth ----- (wave 5) One in-app loopback measurement. */
+export interface LoopbackJson {
+  ok: boolean;
+  measuredMs: number | null;
+  confidence: number;
   note: string;
 }
 
@@ -130,8 +138,11 @@ export interface NativeRpc {
   disarmInput(projectRate: number): Promise<DisarmJson>;
   takePcm(id: string): Promise<string>;
   closeInput(): Promise<void>;
-  /** ----- record ux 1 ----- Self-monitor intent; reply = the REAL gate. */
-  setMonitor(on: boolean): Promise<MonitorJson>;
+  /** ----- record ux 1 ----- Self-monitor intent; reply = the REAL gate.
+   * ----- rec depth ----- (wave 5) `always` carries the 'In' mode. */
+  setMonitor(on: boolean, always?: boolean): Promise<MonitorJson>;
+  /** ----- rec depth ----- (wave 5) In-app loopback latency test. */
+  loopbackTest?(durationMs: number): Promise<LoopbackJson>;
   roundTrip(): Promise<{ estimateMs: number }>;
   /**
    * Subscribe to the Rust-pushed position/capture events (the perf bridge).
@@ -175,7 +186,9 @@ export function defaultRpc(): NativeRpc {
     disarmInput: (projectRate) => call<DisarmJson>('audio_disarm_input', { projectRate }),
     takePcm: (id) => call<string>('audio_take_pcm', { id }),
     closeInput: () => call<void>('audio_close_input'),
-    setMonitor: (on) => call<MonitorJson>('audio_set_monitor', { on }),
+    setMonitor: (on, always) =>
+      call<MonitorJson>('audio_set_monitor', { on, always: always ?? false }),
+    loopbackTest: (durationMs) => call<LoopbackJson>('audio_loopback_test', { durationMs }),
     roundTrip: () => call<{ estimateMs: number }>('audio_round_trip'),
     subscribe: async (handlers) => {
       try {
@@ -238,13 +251,18 @@ export function mergeEnvelope(
 
 /**
  * Latency override resolution — the web `resolveLatencyOffset` rules: a
- * numeric `omnijam-latency-ms` 0–500 pins the offset; 'auto'/absent falls
- * back to `autoSamples`. Returns samples at the given rate.
+ * numeric `omnijam-latency-ms` −500..500 pins the offset; 'auto'/absent
+ * falls back to `autoSamples`. Returns samples at the given rate.
+ *
+ * ----- rec depth ----- (wave 5) NEGATIVE values now flow (research doc §3
+ * "Manual offset per input (±ms)"): a negative offset lands the take LATER
+ * (less head cut) — `takeStartSample` already clamps the anchor at
+ * startPos, so over-correction can never move a clip before its start.
  */
 export function latencyOffsetSamples(autoSamples: number, raw: string | null): number {
   if (raw !== null && raw !== 'auto') {
     const ms = Number(raw);
-    if (Number.isFinite(ms) && ms >= 0 && ms <= 500) {
+    if (Number.isFinite(ms) && ms >= -500 && ms <= 500) {
       return Math.round((ms / 1000) * SAMPLE_RATE);
     }
   }
@@ -291,6 +309,8 @@ export class NativeAudioHost implements StudioHost {
   private lastBucketPeak = 0;
   private recOffset = 0;
   private monitorWanted = false;
+  /** ----- rec depth ----- (wave 5) 'In' mode mirror: audible even between takes. */
+  private monitorAlways = false;
   // ----- record ux 1 ----- the REAL bus gate, refreshed by every setMonitor
   // reply: active = wanted AND a take capturing AND device rates matching.
   private monitorLive = false;
@@ -688,7 +708,7 @@ export class NativeAudioHost implements StudioHost {
     // returns the REAL gate so the UI can surface honest degradation.
     this.monitorWanted = on;
     this.fire(
-      this.rpc.setMonitor(on).then((res) => {
+      this.rpc.setMonitor(on, this.monitorAlways).then((res) => {
         this.monitorLive = res.active;
         this.monitorNote = res.note;
       }),
@@ -701,13 +721,31 @@ export class NativeAudioHost implements StudioHost {
    * monitoring cannot go live (rate mismatch / missing stream). The Auto
    * mapping (audible only while a take captures) is enforced Rust-side —
    * takes record with or without monitoring, identically.
+   *
+   * ----- rec depth ----- (wave 5) `always` = 'In' mode: audible even
+   * between takes (research doc §3). The reply's active reflects the REAL
+   * gate either way.
    */
-  async setMonitorState(on: boolean): Promise<{ active: boolean; note: string }> {
+  async setMonitorState(on: boolean, always = false): Promise<{ active: boolean; note: string }> {
     this.monitorWanted = on;
-    const res = await this.rpc.setMonitor(on);
+    this.monitorAlways = always;
+    const res = await this.rpc.setMonitor(on, always);
     this.monitorLive = res.active;
     this.monitorNote = res.note;
     return { active: res.active, note: res.note };
+  }
+
+  /**
+   * ----- rec depth ----- (wave 5) Run the in-app loopback test: the Rust
+   * side arms the shared probe (monitor paused for the window), ~1.5 s of
+   * click out + capture in, then correlates. The reply carries the measured
+   * round trip or the honest reason it failed.
+   */
+  async loopbackTest(): Promise<LoopbackJson> {
+    if (!this.rpc.loopbackTest) {
+      throw new Error('loopback test unavailable in this build');
+    }
+    return this.rpc.loopbackTest(1_500);
   }
 
   /** Last known gate state + note (diagnostics). */
@@ -742,7 +780,9 @@ export class NativeAudioHost implements StudioHost {
       // ----- record ux 1 ----- honest: the bus is live only while the
       // Rust gate says so AND this session is actually capturing (the
       // Rust-side armed flag flips between takes; this mirrors it).
-      monitorConnected: this.monitorLive && this.armed,
+      // ----- rec depth ----- (wave 5) 'In' mode is audible BETWEEN takes
+      // too — live + always is connected without a take.
+      monitorConnected: this.monitorLive && (this.armed || this.monitorAlways),
       offsetSamples: this.recOffset,
       meter: this.armed || this.inputOpen,
       inputDeviceId: this.inputId,

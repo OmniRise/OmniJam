@@ -6,10 +6,12 @@ import {
   clampFadeMs,
   clipOverlapsSpan,
   clampTrim,
+  clipEnd,
   countInBarsFrom,
   countInBarsRemaining,
   countInTrim,
   deleteTake,
+  duplicateClipAt,
   engineClipsOf,
   evictTakeByClipId,
   formatCountIn,
@@ -30,8 +32,12 @@ import {
   takeLaneLabel,
   takeLandedLength,
   takeStartSample,
+  toggleSnapMode,
+  anyMonitorAlways,
   type Clip,
+  type MonitorMode,
   type Project,
+  type SnapMode,
   type Track,
 } from '../state/project.js';
 import { TimelineView, TRACK_HEIGHT, RULER_H, dropLaneAt, resolveDropLane } from '../canvas/timeline.js';
@@ -71,9 +77,12 @@ import {
 import {
   AUTOSAVE_DEBOUNCE_MS,
   AUTOSAVE_SLOT,
+  deleteSlot,
+  formatAutosaveAge,
   initStorage,
   listSlots,
   loadProject,
+  newestManualUpdated,
   restoreProject,
   saveProject,
   setStorageNotifier,
@@ -260,6 +269,33 @@ export default function Studio() {
   const hostRef = useRef<StudioHost | null>(null);
   /** Native audio round-trip estimate (ms) — feeds the latency 'auto' label. */
   const [nativeEstMs, setNativeEstMs] = useState<number | null>(null);
+  // ----- rec depth ----- (wave 5) latency panel (native): open state +
+  // loopback test progress/result. The panel surfaces the round-trip
+  // estimate, a manual ±ms offset (same localStorage key as the web
+  // select), and the loopback helper; it always says the offset applies to
+  // the NEXT take (engine contract — the offset resolves at record start).
+  const [latPanelOpen, setLatPanelOpen] = useState(false);
+  /** Free-typing draft for the manual offset field (persisted when valid). */
+  const [latDraft, setLatDraft] = useState<string>('');
+  const [loopback, setLoopback] = useState<{
+    running: boolean;
+    ok?: boolean;
+    ms?: number | null;
+    confidence?: number;
+    note?: string;
+  }>({ running: false });
+  // ----- rec depth ----- (wave 5) first-time headphones warning: a
+  // dismissible chip when monitoring FIRST turns on (speaker feedback
+  // risk). The dismissal persists (localStorage) — it is a first-contact
+  // affordance, not a nag.
+  const [monWarnOpen, setMonWarnOpen] = useState(false);
+  const monWarnAcked = (): boolean => {
+    try {
+      return localStorage.getItem('omnijam-monitor-warn-acked') === '1';
+    } catch {
+      return false; // no storage: the chip still shows once per session
+    }
+  };
   /** Native output buffer preference in frames ('0' = host default). */
   const [bufferPref, setBufferPref] = useState<string>('0');
   /** Mirror for the Escape handler: the export dialog owns Escape while it
@@ -331,9 +367,19 @@ export default function Studio() {
           setStatus(`${baseLine} — autosave unavailable (IndexedDB blocked)`);
         } else {
           setStatus(baseLine);
-          void loadProject(AUTOSAVE_SLOT).then((rec) => {
-            if (!disposed && rec) {
-              setAutosaveFound(true);
+          // ----- autosave ----- crash-recovery gap: when the autosave is
+          // NEWER than the newest explicit save/load slot (or none exists),
+          // the banner states the gap and both exits — Open (restore via
+          // the Open menu) or Discard (delete the snapshot, same menu).
+          // An autosave OLDER than the newest slot is stale work the user
+          // already surpassed — the banner keeps the plain restore wording.
+          void Promise.all([loadProject(AUTOSAVE_SLOT), listSlots()]).then(([rec, slotRows]) => {
+            if (disposed || !rec) return;
+            setAutosaveFound(true);
+            const newestManual = newestManualUpdated(slotRows);
+            if (newestManual === null || rec.updatedAt > newestManual) {
+              setStatus(`Autosave from ${formatAutosaveAge(rec.updatedAt)} — Open or Discard`);
+            } else {
               setStatus('Autosave found — click Open to restore');
             }
           });
@@ -713,27 +759,86 @@ export default function Studio() {
   useEffect(() => {
     if (!/^Autosaved/.test(status)) actionStatusAtRef.current = Date.now();
   }, [status]);
+  // ----- autosave -----
+  // One write path for the rolling autosave (debounce fire + take-stop
+  // flush share it). Writes NEVER run mid-recording: a take must not
+  // stutter on a storage write, and a half-take project state must not
+  // land in the recovery slot. The latch defers a due write to the stop
+  // edge; the timer callback re-checks recRef as a belt-and-braces gate.
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autosaveDeferredRef = useRef(false);
+  const runAutosave = (): void => {
+    if (autosaveTimerRef.current !== null) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    void saveProject(AUTOSAVE_SLOT, projectRef.current, 'Autosave', { once: true }).then((ok) => {
+      if (ok) {
+        // A fresh autosave means this session now owns the autosave slot —
+        // the boot banner no longer applies.
+        setAutosaveFound(false);
+        // Yield the status line to action feedback: never overwrite a
+        // fresh Imported/Exported/error note with the rolling timestamp.
+        if (Date.now() - actionStatusAtRef.current > AUTOSAVE_STATUS_YIELD_MS) {
+          setStatus(`Autosaved ${new Date().toLocaleTimeString()}`);
+        }
+      }
+      // A failure already surfaced once via the storage once-latch — the
+      // status line keeps that note; silent retries must not spam it.
+    });
+  };
   useEffect(() => {
     if (firstProjectRender.current) {
       firstProjectRender.current = false;
       return;
     }
-    const timer = setTimeout(() => {
-      void saveProject(AUTOSAVE_SLOT, projectRef.current, 'Autosave').then((ok) => {
-        if (ok) {
-          // A fresh autosave means this session now owns the autosave slot —
-          // the boot banner no longer applies.
-          setAutosaveFound(false);
-          // Yield the status line to action feedback: never overwrite a
-          // fresh Imported/Exported/error note with the rolling timestamp.
-          if (Date.now() - actionStatusAtRef.current > AUTOSAVE_STATUS_YIELD_MS) {
-            setStatus(`Autosaved ${new Date().toLocaleTimeString()}`);
-          }
-        }
-      });
+    if (autosaveTimerRef.current !== null) clearTimeout(autosaveTimerRef.current);
+    autosaveTimerRef.current = setTimeout(() => {
+      autosaveTimerRef.current = null;
+      if (recRef.current) {
+        autosaveDeferredRef.current = true;
+        return;
+      }
+      runAutosave();
     }, AUTOSAVE_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
+    return () => {
+      if (autosaveTimerRef.current !== null) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+    };
+    // eslint-safe: runAutosave reads refs + stable setters only.
   }, [project]);
+  // The recording edge owns the gate: arming/recording cancels any pending
+  // write (it becomes deferred); stopping flushes one write immediately so
+  // the landed take is in the recovery slot seconds later, not 5 s later.
+  useEffect(() => {
+    if (recording) {
+      if (autosaveTimerRef.current !== null) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+        autosaveDeferredRef.current = true;
+      }
+      return;
+    }
+    if (autosaveDeferredRef.current) {
+      autosaveDeferredRef.current = false;
+      runAutosave();
+    }
+  }, [recording]);
+  // ----- autosave ----- warn before a close/reload loses dirty state (web
+  // tab close + F5; native window close is owned by the close guard, the
+  // listener rides along harmlessly there). dirtyRef = changed since the
+  // last explicit save/load/new — the SAME flag the native guard reads.
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent): void => {
+      if (!dirtyRef.current) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   // Read-only debug handle for headless feature probes (and pasting into the
   // console when reporting bugs). Not a public API.
@@ -741,6 +846,7 @@ export default function Studio() {
     (window as unknown as Record<string, unknown>).__oj = {
       project: () => projectRef.current,
       host: () => hostRef.current,
+      pos: () => posRef.current, // ----- kbd qol ----- read-only playhead sample
       posText: () => posLabelRef.current?.textContent ?? null,
       selected: () => selectedClipRef.current,
       recState: () => hostRef.current?.recorderState() ?? null,
@@ -841,12 +947,21 @@ export default function Studio() {
   // via the awaitable setMonitorState — a refusal (rate mismatch / no
   // stream) surfaces verbatim in the status line instead of pretending.
   // Web has no setMonitorState: host.setMonitor IS the live WebAudio chain.
-  const pushMonitor = (on: boolean): void => {
+  //
+  // ----- rec depth ----- (wave 5) the effective state is TWO flags now:
+  // `on` (any armed track in Auto/In) and `always` (any track in 'In' —
+  // audible even while nothing is armed or capturing; NATIVE only, the web
+  // chain exists mid-take and degrades 'In' to Auto). Turning monitoring on
+  // for the first time ever opens the dismissible headphones chip.
+  const pushedMonitorSig = useRef<string>('--');
+  const pushMonitor = (on: boolean, always = false): void => {
     const host = hostRef.current;
     if (!host) return;
+    pushedMonitorSig.current = `${on ? '1' : '0'}${always ? '1' : '0'}`;
+    if (on && !monWarnAcked()) setMonWarnOpen(true);
     if (host.setMonitorState) {
       void host
-        .setMonitorState(on)
+        .setMonitorState(on, always)
         .then((res) => {
           if (res.note !== '') setStatus(`Monitoring ${on ? 'ON' : 'OFF'} — unavailable: ${res.note}`);
         })
@@ -854,6 +969,61 @@ export default function Studio() {
     } else {
       host.setMonitor(on);
     }
+  };
+  // ----- rec depth ----- (wave 5) safety net for paths that change the
+  // monitor model WITHOUT the explicit handlers running — undo/redo of a
+  // monitor change, project restore, track delete. Re-push whenever the
+  // effective signature drifts from the last pushed one (the explicit
+  // handlers recorded it, so this stays one rpc per real change).
+  useEffect(() => {
+    const sig = `${anyArmedMonitor(project.tracks) ? '1' : '0'}${anyMonitorAlways(project.tracks) ? '1' : '0'}`;
+    if (sig !== pushedMonitorSig.current) {
+      pushMonitor(sig.charAt(0) === '1', sig.charAt(1) === '1');
+    }
+  }, [project.tracks]);
+
+  // ----- rec depth ----- (wave 5) latency panel helpers (native): offset
+  // persistence rides the SAME omnijam-latency-ms key the web select uses;
+  // the loopback test runs host-side and lands its result in the panel.
+  const persistLatency = (v: string): void => {
+    setLatencyMs(v);
+    try {
+      localStorage.setItem('omnijam-latency-ms', v);
+    } catch {
+      // no storage — the in-session value still applies
+    }
+  };
+  const runLoopback = (): void => {
+    const host = hostRef.current;
+    if (!host?.loopbackTest || loopback.running) return;
+    setLoopback({ running: true });
+    setStatus('Loopback test running — you will hear one click; keep quiet…');
+    host
+      .loopbackTest()
+      .then((res) => {
+        setLoopback({
+          running: false,
+          ok: res.ok,
+          ms: res.measuredMs,
+          confidence: res.confidence,
+          note: res.note,
+        });
+        setStatus(
+          res.ok
+            ? `Loopback measured ${Math.round(res.measuredMs ?? 0)} ms round trip (confidence ${(
+                res.confidence * 100
+              ).toFixed(0)}%) — Apply writes it as the offset`
+            : `Loopback failed — ${res.note}`,
+        );
+      })
+      .catch((e: unknown) => {
+        setLoopback({ running: false, note: String(e) });
+        setStatus(`Loopback failed — ${String(e)}`);
+      });
+  };
+  const applyLoopbackMs = (ms: number): void => {
+    persistLatency(String(ms));
+    setStatus(`Latency offset ${ms} ms saved — applies to the NEXT take`);
   };
 
   const moveClip = (clipId: string, fromIdx: number, toIdx: number, newStart: number): void => {
@@ -1012,6 +1182,21 @@ export default function Studio() {
       if (ok) {
         setDirty(false);
         setStatus(`Saved to ${label} — ${new Date().toLocaleTimeString()}`);
+      }
+    });
+  };
+
+  // ----- autosave ----- Discard (boot banner's "Open or Discard"): delete
+  // the recovery snapshot so the banner stops offering stale work. The slot
+  // regenerates ~5 s after the session's next change; the menu stays open —
+  // the row disappearing IS the feedback. Delete failure reports through
+  // the storage notifier.
+  const onDiscardAutosave = (): void => {
+    void deleteSlot(AUTOSAVE_SLOT).then((ok) => {
+      void listSlots().then((rows) => setSlots(rows));
+      if (ok) {
+        setAutosaveFound(false);
+        setStatus('Autosave discarded — it rewrites about 5 s after your next change');
       }
     });
   };
@@ -1565,6 +1750,110 @@ export default function Studio() {
     setStatus(wasTake ? `Split ${clip.name} at playhead — it leaves the takes pool (halves are clips now)` : `Split ${clip.name} at playhead`);
   };
 
+  // ----- kbd qol -----
+  // Keyboard QoL keys (research doc §5 rows 5–8): G snap toggle, Ctrl+D
+  // duplicate, H/Shift+H (+/−) zoom, L loop toggle. Every project mutation
+  // below routes through mutateProject with a proper actionKey (undo law);
+  // zoom is view-only (no history step) and rides the SAME setPixelsPerSecond
+  // transform as the toolbar buttons — no forked zoom path.
+
+  /** Zoom multiplier per keypress/button click — matches the existing +/− step. */
+  const ZOOM_STEP = 1.3;
+
+  /** Last non-off snap mode for the G toggle. Init = the fresh-project default. */
+  const lastSnapRef = useRef<SnapMode>('beat');
+
+  /** The ONE snap setter: selector picks and the G key both land here, so
+   * the last-non-off memory tracks whatever the user chose last. */
+  const changeSnap = (v: SnapMode): void => {
+    if (v !== 'off') lastSnapRef.current = v;
+    mutateProject((p) => ({ ...p, snap: v }), 'snap');
+  };
+
+  /** G key: flip the snap selector between 'off' and its last non-off value. */
+  const toggleSnapKey = (): void => {
+    const cur = projectRef.current.snap;
+    const { next, remember } = toggleSnapMode(cur, lastSnapRef.current);
+    lastSnapRef.current = remember;
+    mutateProject((p) => ({ ...p, snap: next }), 'snap');
+    setStatus(next === 'off' ? `Snap off — G restores ${cur}` : `Snap ${next}`);
+  };
+
+  /** Ctrl+D: duplicate the selected clip at its snapped right edge (new id,
+   * same audio). Selection model is single-clip, so one clip per press; the
+   * COPY becomes the selection so repeated presses chain rightward (FL law).
+   * Duplicating a pooled take GRADUATES it (same law as split): the pool
+   * entry leaves, so re-promote can never resurrect the whole take under
+   * its own duplicate. */
+  const duplicateSelectedClip = (): void => {
+    const clipId = selectedClipRef.current;
+    if (!clipId) {
+      setStatus('Select a clip first, then Ctrl+D duplicates it at its right edge');
+      return;
+    }
+    const hostTrack = projectRef.current.tracks.find((t) => t.clips.some((c) => c.id === clipId));
+    const clip = hostTrack?.clips.find((c) => c.id === clipId);
+    if (!hostTrack || !clip) return;
+    const at = snapToGrid(clipEnd(clip), projectRef.current.tempo, projectRef.current.snap);
+    const copy = duplicateClipAt(clip, at);
+    const trackId = hostTrack.id;
+    const wasTake = hostTrack.takes.some((k) => k.id === clip.id);
+    mutateProject(
+      (p) => ({
+        ...p,
+        tracks: p.tracks.map((t) =>
+          t.id === trackId ? { ...evictTakeByClipId(t, clip.id), clips: [...t.clips, copy] } : t,
+        ),
+      }),
+      'clip-duplicate',
+    );
+    timelineRef.current?.selectClip(copy.id);
+    setSelectedClipId(copy.id);
+    setStatus(
+      `Duplicated ${clip.name} → ${(copy.start / SAMPLE_RATE).toFixed(2)}s` +
+        (wasTake ? ' — it leaves the takes pool' : '') +
+        ' (Ctrl+Z undoes)',
+    );
+  };
+
+  /** Horizontal zoom (H in / Shift+H out, +/− keys, toolbar buttons — one
+   * path). Anchored on the PLAYHEAD: its viewport x stays fixed while the
+   * timeline rescales, so zooming never loses your place. setPixelsPerSecond
+   * clamps 25..400; the re-scroll uses the ACTUAL post-clamp scale. */
+  const zoomAtPlayhead = (factor: number): void => {
+    const tl = timelineRef.current;
+    const canvas = canvasRef.current;
+    const wrap = canvas?.parentElement;
+    if (!tl || !canvas || !wrap) return;
+    const anchor = Math.max(0, posRef.current);
+    const before = tl.pixelsPerSecond;
+    const anchorViewportX = (anchor / SAMPLE_RATE) * before - wrap.scrollLeft;
+    tl.setPixelsPerSecond(before * factor);
+    const after = tl.pixelsPerSecond;
+    wrap.scrollLeft = Math.max(0, (anchor / SAMPLE_RATE) * after - anchorViewportX);
+    setStatus(after === before ? `Zoom limit — ${after} px/s` : `Zoom ${Math.round(after)} px/s`);
+  };
+
+  /** L key: loop on/off. The [project] effect pushes it to the host and the
+   * transport checkbox reflects it (both derive from project.loop.enabled). */
+  const toggleLoopKey = (): void => {
+    const next = !projectRef.current.loop.enabled;
+    mutateProject((p) => ({ ...p, loop: { ...p.loop, enabled: !p.loop.enabled } }), 'loop');
+    setStatus(next ? 'Loop on' : 'Loop off');
+  };
+
+  // ----- kbd qol ----- selection validity: a mutation that removes the
+  // selected clip (undo of a duplicate/split/delete, take promote, …) must
+  // not leave a dangling selection — inspector + canvas highlight would
+  // target an id that no longer exists. One guard, clears once.
+  useEffect(() => {
+    const id = selectedClipId;
+    if (!id) return;
+    if (project.tracks.some((t) => t.clips.some((c) => c.id === id))) return;
+    setSelectedClipId(null);
+    timelineRef.current?.selectClip(null);
+  }, [project, selectedClipId]);
+
   const togglePlay = (): void => {
     if (recRef.current) return;
     const host = hostRef.current;
@@ -1726,7 +2015,9 @@ export default function Studio() {
     posRef.current = Math.max(0, sample);
   };
 
-  // Keyboard: space = play/pause, s = split at playhead, Delete = remove clip.
+  // Keyboard: space = play/pause, s = split at playhead, Delete = remove clip,
+  // Ctrl+D = duplicate clip, G = snap toggle, H/Shift+H and +/− = zoom,
+  // L = loop toggle (all kbd-qol keys mutate through actionKey-ed helpers).
   // Handlers read refs, so an empty dep list stays correct. Escape closes the
   // clip inspector FIRST and deliberately ignores the input-target filter —
   // focus usually sits on the inspector's slider when the user hits Escape.
@@ -1757,6 +2048,29 @@ export default function Studio() {
       } else if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
         e.preventDefault();
         doUndo();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key === 'd' || e.key === 'D')) {
+        // ----- kbd qol ----- must run before the browser's bookmark default.
+        e.preventDefault();
+        duplicateSelectedClip();
+      } else if (e.key === 'h' || e.key === 'H') {
+        // ----- kbd qol ----- H zooms IN (Reaper convention); Shift+H out.
+        e.preventDefault();
+        zoomAtPlayhead(e.shiftKey ? 1 / ZOOM_STEP : ZOOM_STEP);
+      } else if (e.key === '+' || e.key === '=') {
+        // ----- kbd qol ----- research row 8: '+'/'-' zoom centered on the playhead.
+        e.preventDefault();
+        zoomAtPlayhead(ZOOM_STEP);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        zoomAtPlayhead(1 / ZOOM_STEP);
+      } else if (e.key === 'g' || e.key === 'G') {
+        // ----- kbd qol ----- research row 5: G flips snap off/last-used.
+        e.preventDefault();
+        toggleSnapKey();
+      } else if (e.key === 'l' || e.key === 'L') {
+        // ----- kbd qol ----- research row 9: L toggles loop playback.
+        e.preventDefault();
+        toggleLoopKey();
       } else if (e.key === 's' || e.key === 'S') {
         splitSelectedClip();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -1989,6 +2303,7 @@ export default function Studio() {
                 onOpenFile={onOpenProjectFile}
                 onSaveFile={onSaveProjectFile}
                 nativeOpen={nativeOpenMenu}
+                onDiscardAutosave={onDiscardAutosave}
               />
             )}
           </div>
@@ -2045,6 +2360,34 @@ export default function Studio() {
           )}
         </div>
       </header>
+
+      {/* ----- rec depth ----- (wave 5) first-time headphones warning:
+          feedback risk on the FIRST monitoring turn-on, dismissible with a
+          persistent ack (a first-contact affordance, not a nag). */}
+      {monWarnOpen && (
+        <div className="oj-monwarn" role="alert">
+          <span>
+            Monitoring sends your input to the output live — wear headphones. Speakers will feed
+            back.
+          </span>
+          <button
+            className="oj-btn oj-monwarn-x"
+            id="oj-monwarn-ack"
+            name="oj-monwarn-ack"
+            onClick={() => {
+              try {
+                localStorage.setItem('omnijam-monitor-warn-acked', '1');
+              } catch {
+                // no storage — dismiss for this session only
+              }
+              setMonWarnOpen(false);
+            }}
+            title="Dismiss — monitoring stays on"
+          >
+            Got it
+          </button>
+        </div>
+      )}
 
       <div className="oj-body">
         <aside className={`oj-track-col${recording ? ' is-recording' : ''}`}>
@@ -2126,6 +2469,16 @@ export default function Studio() {
                         return tr;
                       }),
                     );
+                    // ----- rec depth ----- (wave 5) 'In' is armed-INDEPENDENT:
+                    // exclusive disarm of an Auto track silences the bus, but
+                    // an 'In' track keeps it live either way.
+                    const effectiveAlways = anyMonitorAlways(
+                      projectRef.current.tracks.map((tr, j) => {
+                        if (j === i) return { ...tr, armed: next };
+                        if (!additive && next && tr.armed) return { ...tr, armed: false };
+                        return tr;
+                      }),
+                    );
                     mutateProject(
                       (p) => ({
                         ...p,
@@ -2137,40 +2490,59 @@ export default function Studio() {
                       }),
                       'track-arm',
                     );
-                    pushMonitor(effective);
+                    pushMonitor(effective, effectiveAlways);
                   }}
                 >
                   R
                 </button>
-                {/* ----- record ux 1 ----- per-track self-monitor toggle
-                    (speaker icon, GarageBand pattern), Auto mapping v1:
-                    ON = hear this armed input while it captures, OFF default.
-                    WEB: the WebAudio mic→destination chain is live (zero FX,
-                    latency ≈ one output buffer — headphones required).
-                    NATIVE: the Rust MonitorBus mixes the armed input into the
-                    output stream; a refused gate (device-rate mismatch, no
-                    stream) names itself in the status line. Takes record
-                    identically with monitoring on or off. */}
-                {t.armed && (
+                {/* ----- rec depth ----- (wave 5) per-track self-monitor,
+                    research-doc §3 three-way (Ableton/Reaper): OFF → AUTO
+                    → IN. NATIVE cycles the real three-way ('In' = audible
+                    even between takes — the MonitorBus gate is
+                    armed-independent now). WEB keeps the W3a boolean path
+                    EXACTLY (the WebAudio mic→destination chain exists
+                    mid-take only, so 'In' is not offered — the audit pins
+                    this button's title and the is-on class): OFF ↔ AUTO.
+                    Takes record identically with monitoring on or off. */}
+                {t.armed && !isNative && (
                   <button
-                    className={`oj-mini${t.monitor === true ? ' is-on' : ''}`}
+                    className={`oj-mini${t.monitor !== 'off' ? ' is-on' : ''}`}
                     title="hear the armed input - headphones required, speakers will feedback"
                     onClick={(e) => {
                       e.stopPropagation();
-                      const next = !(t.monitor === true);
-                      mutateTrack(i, (tr) => ({ ...tr, monitor: next }), 'track-monitor');
-                      pushMonitor(
-                        anyArmedMonitor(
-                          projectRef.current.tracks.map((tr, j) =>
-                            j === i ? { ...tr, monitor: next } : tr,
-                          ),
-                        ),
+                      const next: MonitorMode = t.monitor === 'off' ? 'auto' : 'off';
+                      const tracks = projectRef.current.tracks.map((tr, j) =>
+                        j === i ? { ...tr, monitor: next } : tr,
                       );
-                      if (next) setStatus('Monitoring ON — wear headphones; speakers will feed back');
+                      mutateTrack(i, (tr) => ({ ...tr, monitor: next }), 'track-monitor');
+                      pushMonitor(anyArmedMonitor(tracks), anyMonitorAlways(tracks));
+                      if (next !== 'off') setStatus('Monitoring ON — wear headphones; speakers will feed back');
                       else setStatus('Monitoring OFF');
                     }}
                   >
                     monitor
+                  </button>
+                )}
+                {t.armed && isNative && (
+                  <button
+                    className={`oj-mini oj-mon-cycle${t.monitor !== 'off' ? ' is-on' : ''}`}
+                    title={`Input monitoring: ${t.monitor === 'off' ? 'OFF — never hear this input' : t.monitor === 'auto' ? 'AUTO — hear it while it records' : 'IN — always hear it (headphones!)'}. Click cycles OFF → AUTO → IN.`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const next: MonitorMode = t.monitor === 'off' ? 'auto' : t.monitor === 'auto' ? 'in' : 'off';
+                      const tracks = projectRef.current.tracks.map((tr, j) =>
+                        j === i ? { ...tr, monitor: next } : tr,
+                      );
+                      mutateTrack(i, (tr) => ({ ...tr, monitor: next }), 'track-monitor');
+                      pushMonitor(anyArmedMonitor(tracks), anyMonitorAlways(tracks));
+                      setStatus(
+                        next === 'off'
+                          ? 'Monitoring OFF'
+                          : `Monitoring ${next.toUpperCase()}${next === 'in' ? ' (always)' : ''} — wear headphones; speakers will feed back`,
+                      );
+                    }}
+                  >
+                    {t.monitor === 'off' ? 'MON OFF' : t.monitor === 'auto' ? 'MON AUTO' : 'MON IN'}
                   </button>
                 )}
                 <button
@@ -2381,29 +2753,152 @@ export default function Studio() {
             ]}
           />
         </div>
-        <label className="oj-check oj-latency" htmlFor="oj-latency" title="Recording latency compensation — shifts the take earlier by the output round-trip. Applies to the NEXT take.">
-          <span>Latency</span>
-          <select
-            id="oj-latency"
-            name="oj-latency"
-            value={latencyMs}
-            onChange={(e) => {
-              setLatencyMs(e.target.value);
-              try {
-                localStorage.setItem('omnijam-latency-ms', e.target.value);
-              } catch {
-                // No localStorage — the in-session value still applies.
-              }
-            }}
-          >
-            <option value="auto">{`auto${ready && hostRef.current?.isNative && nativeEstMs !== null ? ` (est ${Math.round(nativeEstMs)} ms)` : ''}`}</option>
-            {[0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500].map((ms) => (
-              <option key={ms} value={String(ms)}>
-                {ms} ms
-              </option>
-            ))}
-          </select>
-        </label>
+        {!isNative && (
+          /* WEB keeps the proven select (audit P11 drives this exact control). */
+          <label className="oj-check oj-latency" htmlFor="oj-latency" title="Recording latency compensation — shifts the take earlier by the output round-trip. Applies to the NEXT take.">
+            <span>Latency</span>
+            <select
+              id="oj-latency"
+              name="oj-latency"
+              value={latencyMs}
+              onChange={(e) => {
+                setLatencyMs(e.target.value);
+                try {
+                  localStorage.setItem('omnijam-latency-ms', e.target.value);
+                } catch {
+                  // No localStorage — the in-session value still applies.
+                }
+              }}
+            >
+              <option value="auto">{`auto${ready && hostRef.current?.isNative && nativeEstMs !== null ? ` (est ${Math.round(nativeEstMs)} ms)` : ''}`}</option>
+              {[0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500].map((ms) => (
+                <option key={ms} value={String(ms)}>
+                  {ms} ms
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {isNative && (
+          /* ----- rec depth ----- (wave 5) latency compensation panel
+              (research doc §3 'Latency Compensation Display'): the measured
+              round-trip estimate read-only, a manual ±ms offset persisted
+              via the SAME omnijam-latency-ms key (the engine reads it at
+              record start → applies to the NEXT take), and a loopback test
+              helper: one click out the output, captured on the input,
+              correlated — Apply writes the measured value as the manual
+              offset. The measurement is hardware-dependent (a cable
+              output→input, or the mic hearing the speakers); failures say
+              so honestly instead of inventing a number. */
+          <div className="oj-latwrap">
+            <button
+              className="oj-btn oj-lat-toggle"
+              id="oj-latency"
+              name="oj-latency"
+              onClick={() => {
+                setLatPanelOpen((v) => {
+                  if (!v) setLatDraft(latencyMs === 'auto' ? '0' : latencyMs);
+                  return !v;
+                });
+              }}
+              title="Recording latency compensation — measured round trip, manual offset, loopback test. Applies to the NEXT take."
+            >
+              {`Latency: ${
+                latencyMs === 'auto'
+                  ? `auto${nativeEstMs !== null ? ` (est ${Math.round(nativeEstMs)} ms)` : ''}`
+                  : `${latencyMs} ms`
+              }`}
+            </button>
+            {latPanelOpen && (
+              <>
+                <div className="oj-backdrop" onClick={() => setLatPanelOpen(false)} />
+                <div className="oj-latpanel" role="dialog" aria-label="Latency compensation">
+                  <div className="oj-latpanel-row">
+                    <span>Round trip (estimate)</span>
+                    <strong>{nativeEstMs !== null ? `~${Math.round(nativeEstMs)} ms` : '—'}</strong>
+                  </div>
+                  <div className="oj-latpanel-row">
+                    <span>Offset</span>
+                    <Segmented<'auto' | 'manual'>
+                      ariaLabel="Latency offset mode"
+                      className="oj-latmode-seg"
+                      value={latencyMs === 'auto' ? 'auto' : 'manual'}
+                      onChange={(v) => {
+                        if (v === 'auto') persistLatency('auto');
+                        else {
+                          const cur = latencyMs === 'auto' ? 0 : Number(latencyMs);
+                          setLatDraft(String(cur));
+                          persistLatency(String(cur));
+                        }
+                      }}
+                      options={[
+                        { value: 'auto', label: 'AUTO', hint: 'Use the measured round-trip estimate.' },
+                        { value: 'manual', label: 'MANUAL', hint: 'Pin the offset in ms (−500…500).' },
+                      ]}
+                    />
+                  </div>
+                  {latencyMs !== 'auto' && (
+                    <label className="oj-latpanel-row" htmlFor="oj-lat-offset">
+                      <span>Offset ms (−500…500)</span>
+                      <input
+                        id="oj-lat-offset"
+                        name="oj-lat-offset"
+                        type="number"
+                        min={-500}
+                        max={500}
+                        step={5}
+                        value={latDraft}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setLatDraft(raw);
+                          const n = Number(raw);
+                          if (raw !== '' && Number.isFinite(n) && n >= -500 && n <= 500) {
+                            persistLatency(String(Math.round(n)));
+                          }
+                        }}
+                      />
+                    </label>
+                  )}
+                  <div className="oj-latpanel-row">
+                    <button
+                      className="oj-btn"
+                      id="oj-lat-loopback"
+                      name="oj-lat-loopback"
+                      onClick={runLoopback}
+                      disabled={loopback.running}
+                      title="Play one click out the output, record it on the input, measure the round trip. Needs a loopback: a cable output→input, or the mic hearing the speakers."
+                    >
+                      {loopback.running ? 'Measuring…' : 'Run loopback test'}
+                    </button>
+                    {loopback.ok && loopback.ms != null && (
+                      <button
+                        className="oj-btn oj-btn-accent"
+                        id="oj-lat-apply"
+                        name="oj-lat-apply"
+                        onClick={() => applyLoopbackMs(Math.round(loopback.ms ?? 0))}
+                        title="Save the measured round trip as the manual offset"
+                      >
+                        Apply {Math.round(loopback.ms)} ms
+                      </button>
+                    )}
+                  </div>
+                  {!loopback.running && loopback.ok && (
+                    <div className="oj-latpanel-note">
+                      measured {Math.round(loopback.ms ?? 0)} ms · confidence{' '}
+                      {((loopback.confidence ?? 0) * 100).toFixed(0)}%
+                    </div>
+                  )}
+                  {!loopback.running && loopback.note && (
+                    <div className="oj-latpanel-note">{loopback.note}</div>
+                  )}
+                  <div className="oj-latpanel-note">
+                    The offset applies to the NEXT take — a running take keeps its landing.
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {ready && hostRef.current?.isNative && hostRef.current.setBufferPreference && (
           /* Native-only buffer control: the cpal stream reopens with the
              picked buffer size (clamped into the device window Rust-side).
@@ -2451,7 +2946,7 @@ export default function Studio() {
             ariaLabel="Snap grid"
             className="oj-snap-seg"
             value={project.snap}
-            onChange={(v) => mutateProject((p) => ({ ...p, snap: v }), 'snap')}
+            onChange={changeSnap}
             options={[
               {
                 value: 'off',
@@ -2567,17 +3062,19 @@ export default function Studio() {
           </select>
         </label>
         <div className="oj-zoom">
+          {/* ----- kbd qol ----- buttons share zoomAtPlayhead (playhead-anchored,
+               same setPixelsPerSecond path as the H / +/− keys). */}
           <button
             className="oj-mini"
-            title="Zoom out"
-            onClick={() => timelineRef.current?.setPixelsPerSecond(timelineRef.current.pixelsPerSecond / 1.3)}
+            title="Zoom out (Shift+H or -)"
+            onClick={() => zoomAtPlayhead(1 / ZOOM_STEP)}
           >
             −
           </button>
           <button
             className="oj-mini"
-            title="Zoom in"
-            onClick={() => timelineRef.current?.setPixelsPerSecond(timelineRef.current.pixelsPerSecond * 1.3)}
+            title="Zoom in (H or +)"
+            onClick={() => zoomAtPlayhead(ZOOM_STEP)}
           >
             +
           </button>

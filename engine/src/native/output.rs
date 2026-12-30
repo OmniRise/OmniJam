@@ -56,6 +56,10 @@ pub struct OutputCore {
     /// or parked (audibility is gated capture-side, not transport-side).
     /// Offline test paths never attach one — export math is untouched.
     monitor: Option<super::monitor::MonitorBus>,
+    /// ----- rec depth ----- In-app loopback probe (wave 5): while a
+    /// measurement runs, the click burst mixes into every rendered block —
+    /// same tail, same offline-safety rule (tests never attach one).
+    loopback: Option<super::loopback::LoopbackProbe>,
 }
 
 impl OutputCore {
@@ -81,6 +85,7 @@ impl OutputCore {
             source_pushed: 0,
             source_cap: 0,
             monitor: None,
+            loopback: None,
         }
     }
 
@@ -88,6 +93,12 @@ impl OutputCore {
     /// Arc the input core feeds). Idempotent: a re-attach replaces the bus.
     pub fn attach_monitor(&mut self, bus: super::monitor::MonitorBus) {
         self.monitor = Some(bus);
+    }
+
+    /// ----- rec depth ----- Attach the in-app loopback probe (wave 5): the
+    /// output side mixes the measurement click. Idempotent, same pattern.
+    pub fn attach_loopback(&mut self, probe: super::loopback::LoopbackProbe) {
+        self.loopback = Some(probe);
     }
 
     /// The attached monitor bus, if any (shell diagnostics).
@@ -158,6 +169,13 @@ impl OutputCore {
         // not transport-side. Inactive/absent bus mixes nothing.
         if let Some(bus) = &self.monitor {
             bus.mix_into(&mut out[..want * 2]);
+        }
+        // ----- rec depth ----- Loopback click tail (wave 5): during a
+        // measurement the burst mixes into the FULL requested block exactly
+        // like the monitor tail — the input side then hears what this
+        // callback actually produced. Inactive/absent probe mixes nothing.
+        if let Some(pb) = &self.loopback {
+            pb.mix_click(&mut out[..want * 2]);
         }
         got
     }
@@ -791,5 +809,45 @@ mod monitor_tests {
         let mut out2 = vec![0.0f32; 128 * 2];
         c.render_device_block(&mut out2);
         assert!(out2.iter().all(|v| v.abs() < 1e-6));
+    }
+
+    #[test]
+    fn loopback_click_mixes_only_when_measuring() {
+        // ----- rec depth ----- the probe attached but inactive (no
+        // measurement): the render stays untouched, export math included.
+        let mut c = fresh_core();
+        c.attach_loopback(super::super::loopback::LoopbackProbe::new(48_000));
+        let mut out = vec![0.0f32; 128 * 2];
+        c.render_device_block(&mut out);
+        assert!(out.iter().all(|v| v.abs() < 1e-6));
+
+        // Armed probe: after the 200 ms warmup (the core needs ~76 blocks
+        // at 128 frames) the click burst rides the rendered block.
+        let probe = super::super::loopback::LoopbackProbe::new(48_000);
+        probe.arm();
+        c.attach_loopback(probe.clone());
+        let peak_before_warmup = {
+            let mut peak = 0.0f32;
+            // 75 × 128 = 9600 frames — the warmup completes exactly at this
+            // boundary, so emission begins on the NEXT block and these stay
+            // silent.
+            for _ in 0..75 {
+                let mut b = vec![0.0f32; 128 * 2];
+                c.render_device_block(&mut b);
+                peak = peak.max(b.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+            }
+            peak
+        };
+        assert!(peak_before_warmup < 1e-6, "warmup stays silent");
+        // Keep rendering until the burst has fully left the probe.
+        let mut peak = 0.0f32;
+        for _ in 0..8 {
+            let mut b = vec![0.0f32; 128 * 2];
+            c.render_device_block(&mut b);
+            peak = peak.max(b.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        }
+        assert!(peak > 0.3, "click burst is audible through the callback path, peak {peak}");
+        let reading = probe.finish();
+        assert!(reading.measured_ms.is_some() || !reading.note.is_empty());
     }
 }

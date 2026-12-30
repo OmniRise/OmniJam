@@ -18,7 +18,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { anyArmedMonitor, makeTrack } from '../src/state/project.js';
+import { anyArmedMonitor, makeTrack, type MonitorMode } from '../src/state/project.js';
 import { parseProjectFileText, serializeProject } from '../src/io/project-file.js';
 import { serializeProject as storageSerialize } from '../src/io/storage.js';
 import { NativeAudioHost, type NativeRpc } from '../src/audio/native-host.js';
@@ -36,11 +36,11 @@ describe('anyArmedMonitor — the effective monitor state', () => {
   it('is true only when an ARMED track wants monitoring', () => {
     const armed = makeTrack('A');
     armed.armed = true;
-    armed.monitor = true;
+    armed.monitor = 'auto';
     expect(anyArmedMonitor([armed])).toBe(true);
 
     const disarmedButWanted = makeTrack('B');
-    disarmedButWanted.monitor = true;
+    disarmedButWanted.monitor = 'auto';
     expect(anyArmedMonitor([disarmedButWanted])).toBe(false);
 
     const armedSilent = makeTrack('C');
@@ -51,14 +51,14 @@ describe('anyArmedMonitor — the effective monitor state', () => {
   it('reads legacy tracks without the field as OFF', () => {
     const legacy = makeTrack('A');
     armed(legacy, true);
-    delete (legacy as { monitor?: boolean }).monitor;
+    delete (legacy as { monitor?: MonitorMode }).monitor;
     expect(anyArmedMonitor([legacy])).toBe(false);
   });
 
   it('flips with an exclusive disarm of the monitored track', () => {
     const monitored = makeTrack('A');
     monitored.armed = true;
-    monitored.monitor = true;
+    monitored.monitor = 'auto';
     const other = makeTrack('B');
     // Exclusive plain-click arm of `other`: monitored disarms, other arms.
     const after = [monitored, other].map((t) => ({ ...t, armed: t === other }));
@@ -78,7 +78,7 @@ describe('Track.monitor serialization migration', () => {
   it('round-trips through .omnijam files', () => {
     const t = makeTrack('Vocals');
     t.armed = true;
-    t.monitor = true;
+    t.monitor = 'auto';
     const file = serializeProject({
       tempo: 120,
       snap: 'beat',
@@ -88,10 +88,13 @@ describe('Track.monitor serialization migration', () => {
       masterGain: 1,
       tracks: [t],
     });
+    // ----- rec depth ----- dual-write: legacy boolean (true = not off) AND
+    // the mode string.
     expect(file.project.tracks[0].monitor).toBe(true);
+    expect(file.project.tracks[0].monitorMode).toBe('auto');
     const res = parseProjectFileText(JSON.stringify(file));
     if (!res.ok) throw new Error(`parse failed: ${res.error.message}`);
-    expect(res.project.tracks[0].monitor).toBe(true);
+    expect(res.project.tracks[0].monitor).toBe('auto');
   });
 
   it('reads legacy files without the field as OFF', () => {
@@ -110,12 +113,12 @@ describe('Track.monitor serialization migration', () => {
     delete (legacy.project.tracks[0] as { monitor?: boolean }).monitor;
     const res = parseProjectFileText(JSON.stringify(legacy));
     if (!res.ok) throw new Error(`parse failed: ${res.error.message}`);
-    expect(res.project.tracks[0].monitor).toBe(false);
+    expect(res.project.tracks[0].monitor).toBe('off');
   });
 
   it('IndexedDB slot records carry the flag explicitly', () => {
     const on = makeTrack('A');
-    on.monitor = true;
+    on.monitor = 'in';
     const rec = storageSerialize({
       tempo: 120,
       snap: 'beat',
@@ -125,8 +128,10 @@ describe('Track.monitor serialization migration', () => {
       masterGain: 1,
       tracks: [on, makeTrack('B')],
     });
-    expect(rec.tracks[0].monitor).toBe(true);
+    expect(rec.tracks[0].monitor).toBe(true); // legacy boolean: not off
+    expect(rec.tracks[0].monitorMode).toBe('in');
     expect(rec.tracks[1].monitor).toBe(false);
+    expect(rec.tracks[1].monitorMode).toBe('off');
   });
 });
 
@@ -191,8 +196,8 @@ function rpcWithMonitor(reply: { active: boolean; note: string }) {
     }),
     takePcm: async () => encodePcmBase64(new Float32Array(48000)),
     closeInput: async () => undefined,
-    setMonitor: async (on) => {
-      calls.push(['setMonitor', { on }]);
+    setMonitor: async (on, always) => {
+      calls.push(['setMonitor', { on, always }]);
       return reply;
     },
     roundTrip: async () => ({ estimateMs: 14 }),
@@ -210,8 +215,20 @@ describe('NativeAudioHost.setMonitorState — the REAL gate comes back', () => {
     await host.start();
     const res = await host.setMonitorState(true);
     expect(res).toEqual({ active: true, note: '' });
-    expect(calls).toEqual([['setMonitor', { on: true }]]);
+    expect(calls).toEqual([['setMonitor', { on: true, always: false }]]);
     expect(host.monitorState()).toEqual({ active: true, note: '' });
+  });
+
+  it("carries the 'In' always-flag through to the rpc", async () => {
+    const { rpc, calls } = rpcWithMonitor({ active: true, note: '' });
+    const host = new NativeAudioHost(rpc);
+    await host.start();
+    await host.setMonitorState(true, true);
+    expect(calls).toEqual([['setMonitor', { on: true, always: true }]]);
+    // ----- rec depth ----- 'In' is audible BETWEEN takes: connected even
+    // with no capture running (the Rust gate paused the monitor during a
+    // loopback test would read false — this is the model-side honest view).
+    expect(host.recorderState().monitorConnected).toBe(true);
   });
 
   it('carries an honest refusal note (rate mismatch) instead of pretending', async () => {
@@ -241,7 +258,7 @@ describe('NativeAudioHost.setMonitorState — the REAL gate comes back', () => {
     await host.start();
     host.setMonitor(false);
     await settle();
-    expect(calls).toEqual([['setMonitor', { on: false }]]);
+    expect(calls).toEqual([['setMonitor', { on: false, always: false }]]);
     expect(host.monitorWantedFlag).toBe(false);
   });
 });
@@ -268,8 +285,8 @@ describe('record-ux source contracts', () => {
     expect(stylesSrc).toContain('.oj-record.is-armed');
   });
 
-  it('the monitor toggle is per-track (t.monitor), not a global flag', () => {
-    expect(studioSrc).toContain("t.monitor === true ? ' is-on' : ''");
+  it('the monitor control is per-track (t.monitor), not a global flag', () => {
+    expect(studioSrc).toContain("t.monitor !== 'off' ? ' is-on' : ''");
     expect(studioSrc).toContain("mutateTrack(i, (tr) => ({ ...tr, monitor: next }), 'track-monitor')");
     // The old global state is gone (code-shaped absence — prose inside
     // marker comments must not false-fail).
@@ -278,7 +295,8 @@ describe('record-ux source contracts', () => {
     // The stale "not wired in native audio yet" note is gone — native IS
     // wired through the Rust MonitorBus now.
     expect(studioSrc).not.toContain('not wired in native audio yet');
-    expect(studioSrc).toContain('.setMonitorState(on)');
+    // ----- rec depth ----- (wave 5) the push carries BOTH flags now.
+    expect(studioSrc).toContain('.setMonitorState(on, always)');
   });
 
   it('every armed lane gets the canvas accent, per frame', () => {
