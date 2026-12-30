@@ -760,7 +760,6 @@ export default function Studio() {
       // (zone geometry + per-row name/active/delete-x) for the W3b probe.
       takeLane: () => timelineRef.current?.takeLaneInfo() ?? null,
       hitInfo: (x: number, y: number) => timelineRef.current?.hitInfo(x, y) ?? null,
-      __ojDbg: true,
       inject: (p: Project) => {
         applyRestoredProject(p, 'probe');
       },

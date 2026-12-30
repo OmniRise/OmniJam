@@ -1730,7 +1730,6 @@ export class TimelineView {
       }
     }
     const hit = this.hitTest(x, y);
-    if ((window as unknown as Record<string, unknown>).__ojDbg) console.log(`[dbg] pd x=${x} y=${y} hit=${hit ? hit.clip.id : 'null'} takeHit=${takeHit ? (takeHit as { kind: string }).kind : 'null'} clips=${this.tracks[0]?.clips.length} takes=${this.tracks[0]?.takes.length} pps=${this.pxPerSec}`);
     if (hit) {
       this.selectedClipId = hit.clip.id;
       this.cb.onSelect(hit.clip.id);
