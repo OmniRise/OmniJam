@@ -38,5 +38,14 @@ stream keeps playing, select reverts, status names the failure.
 13. Change the buffer preference. Expect: same-device reopen still works (audio continues).
 
 ## Later waves (extend as released)
-- (wave 2+) timeline/ruler hardware checks — pending
-- (wave 3+) self-monitor / count-in / latency readout on real mic + speakers — pending
+- (wave 2+) timeline/ruler hardware checks — ruler gestures are pointer-only, all verified headless; no Windows-specific step.
+- (v0.2.5 wave) recording UX — see below.
+
+## Recording UX (W3a — self-monitor + armed visuals + latency readout)
+1. Arm a track (R), click monitor ON, record: you hear yourself ONLY while the take captures (Auto). Speakers WILL feed back — use headphones (warning is in the status line).
+2. Monitor OFF: take records silently and lands identically — recording never depends on monitoring.
+3. Toggle monitor while NOT recording: silent (Auto gate) — the button still shows ON and arms monitoring for the next take.
+4. Input at 44.1 kHz + output at 48 kHz: status must say monitoring is unavailable (rate mismatch — a monitor would pitch-shift); takes still record.
+5. Latency readout `latency ~N ms` shows in the transport line (native only); Buffer 64 → number drops, 2048 → rises; refreshes after each take.
+6. Armed head glows red + record button hot + lane shows the red accent; plain R click re-arms exclusively, Ctrl+click arms multiple tracks.
+7. Monitor latency ≈ one output buffer + one input buffer — with 2048-frame buffers the self-hear lag is audible; use a smaller buffer for monitoring sessions.
