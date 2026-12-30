@@ -43,7 +43,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::Emitter;
+use tauri::Manager;
 
 /// IPC + event counters for the headless perf probe (env OJ_PERF=1). Always
 /// allocated; touched only from Relaxed atomics — zero-cost when off.
@@ -661,7 +663,10 @@ pub fn audio_pause_for_close(handle: &tauri::AppHandle) -> bool {
     let Some(state) = handle.try_state::<AudioState>() else {
         return false;
     };
-    run_bounded(&state.jobs, CLOSE_JOB_TIMEOUT, move |g| Ok(g.pause_for_close())).unwrap_or(false)
+    run_bounded(&state.jobs, CLOSE_JOB_TIMEOUT, move |g| Ok(g.pause_for_close()))
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// W6a TERMINATE — audio fully down before the window is destroyed: park,
