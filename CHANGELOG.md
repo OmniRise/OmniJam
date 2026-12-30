@@ -1,5 +1,12 @@
 # OmniJam changelog
 
+## v0.2.10-desktop (2026-12-30) — v0.3 synth engine (foundation release)
+- Real synth inside the engine: 64-voice polyphonic pool (musical oldest/released-first stealing), dual oscillators + wavetables, per-voice state-variable filter with resonance and keytrack, exponential ADSR, glide and pitch-bend — rendered through the same mix path as audio clips (web, native and export are bit-identical).
+- Five starter instruments wired to the MIDI graph: Grand Piano, Electric Piano, Strings, Bass (documented subtractive patches — honestly not sampled-piano quality yet) and a General-Mapped drum kit whose rows match the piano-roll drum view.
+- Sample-accurate MIDI playback: events applied per-sample (not per-block — fixes early note-offs and block-size-dependent output), sustain pedal CC64 held, CC7/CC10 volume/pan honored, panic sweep on stop/seek/loop so notes never hang.
+- Safety rails: allocation-free render loop, a synth kill switch (default on), bit-exact block-boundary invariance proven by tests (64 vs 1024 with loop wraps), NaN/∞ fuzz asserted never.
+- Piano roll editor core also ships in this release (v0.3-M2a): BandLab-style bottom drawer, note draw/drag/resize/velocity/scale-lock/drum view, full undo.
+
 ## v0.2.9-desktop (2026-12-30) — v0.3 milestone M1
 - MIDI foundation: import .mid files (format 0/1) as MIDI tracks, export MIDI tracks to a standard .mid (format 1, PPQ 480, project tempo). Mixed projects export their MIDI tracks only — stated in the export dialog.
 - MIDI clips persist inside .omnijam projects (old projects load unchanged); read-only violet note rendering on the timeline; MIDI tracks can't be armed; playback skips MIDI silently for now (synth comes in the next v0.3 milestone).
