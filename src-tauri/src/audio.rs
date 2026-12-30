@@ -1317,6 +1317,22 @@ pub struct ProbeConfigJson {
     pub perf: bool,
     pub autoplay: bool,
     pub seconds: u64,
+    /// Close-lifecycle probe mode: "" = off, else "discard" | "clean" |
+    /// "reentry" (env OJ_CLOSE_PROBE). Drives src/native/closeProbe.ts.
+    pub close_probe: String,
+}
+
+/// The close-lifecycle probe mode ("", "discard", "clean" or "reentry").
+fn close_probe_mode() -> String {
+    if perf_enabled() {
+        return String::new(); // perf run owns the process; close probe stays off
+    }
+    match std::env::var("OJ_CLOSE_PROBE").ok().as_deref() {
+        Some("discard") => "discard".to_string(),
+        Some("clean") => "clean".to_string(),
+        Some("reentry") => "reentry".to_string(),
+        _ => String::new(),
+    }
 }
 
 #[tauri::command]
@@ -1329,7 +1345,23 @@ pub fn audio_probe_config() -> ProbeConfigJson {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(12),
+        close_probe: close_probe_mode(),
     }
+}
+
+/// Probe log sink: prints one line to stdout so a headless probe can narrate
+/// its steps into the captured output (webview console is invisible there).
+/// Enabled whenever ANY probe env is on; a normal session pays nothing (the
+/// caller only invokes under probe env).
+#[tauri::command]
+pub fn audio_probe_log(payload: String) -> Result<(), String> {
+    if !perf_enabled() && close_probe_mode().is_empty() {
+        return Err("probe disabled".to_string());
+    }
+    println!("oj-probe-ui: {payload}");
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    Ok(())
 }
 
 /// One per-second UI-side report (frame stats) — printed to stdout next to

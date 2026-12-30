@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use tauri::{Emitter, Manager};
 
 mod audio;
+mod crash;
 
 /// Launch path shared with the frontend: the webview attaches its event
 /// listener after Rust setup runs, so an argv path would miss `oj://open-path`.
@@ -29,6 +30,11 @@ fn launch_project_path(state: tauri::State<'_, LaunchPath>) -> Option<String> {
 }
 
 pub fn run() {
+    // Crash hygiene FIRST: a panic before/without this hook is invisible on
+    // Windows (no console in release builds). Reports go to a file next to
+    // the app logs (refined in setup), temp fallback before setup runs.
+    crash::install_panic_hook();
+
     let launch_path = std::env::args()
         .skip(1)
         .find(|a| is_project_path(a) && std::path::Path::new(a).exists());
@@ -41,6 +47,10 @@ pub fn run() {
                 let _ = app.emit("oj://open-path", path.clone());
             }
             if let Some(window) = app.get_webview_window("main") {
+                // A minimized window does not come forward on set_focus()
+                // alone (Windows leaves it iconic) — unminimize first; it is
+                // a no-op when the window is already visible.
+                let _ = window.unminimize();
                 let _ = window.set_focus();
             }
         }))
@@ -76,6 +86,7 @@ pub fn run() {
             audio::audio_round_trip,
             audio::audio_status,
             audio::audio_probe_config,
+            audio::audio_probe_log,
             audio::audio_perf_report,
             audio::audio_probe_exit,
         ])
@@ -83,6 +94,11 @@ pub fn run() {
             // AudioState needs the AppHandle for the push-emitter thread —
             // managed here where the handle exists (before any IPC lands).
             app.manage(audio::AudioState::new(app.handle().clone()));
+            // Panic reports now land next to the app's real logs (the temp
+            // fallback covered panics before this point).
+            if let Ok(dir) = app.path().app_log_dir() {
+                crash::set_log_dir(dir);
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

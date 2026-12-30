@@ -527,8 +527,7 @@ fn i16_mono_input_matches_f32_fixture_semantics() {
         let n = 777usize;
         let device: Vec<i16> = (0..n)
             .map(|i| {
-                let v = ((i as i16) + k * 13).clamp(-9000, 9000);
-                v
+                ((i as i16) + k * 13).clamp(-9000, 9000)
             })
             .collect();
         let twin: Vec<f32> = device.iter().map(|v| *v as f32 / 32_768.0).collect();

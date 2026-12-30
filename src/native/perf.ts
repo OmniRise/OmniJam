@@ -22,6 +22,8 @@ interface ProbeConfig {
   perf: boolean;
   autoplay: boolean;
   seconds: number;
+  /** Close-lifecycle probe mode ('' = off): 'discard' | 'clean' | 'reentry'. */
+  closeProbe: string;
 }
 
 interface StudioHostLike {
@@ -131,6 +133,12 @@ export function bootPerfHarness(): void {
       cfg = await invoke<ProbeConfig>('audio_probe_config');
     } catch {
       return; // no probe env / no shell — inert
+    }
+    // Close-lifecycle probe runs STANDALONE (no OJ_PERF needed): it drives
+    // the real close path end-to-end and exits by closing the window.
+    if (cfg.closeProbe) {
+      const { runCloseProbe } = await import('./closeProbe.js');
+      void runCloseProbe(cfg.closeProbe);
     }
     if (!cfg.perf) return;
 

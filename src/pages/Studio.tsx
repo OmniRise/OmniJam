@@ -976,7 +976,13 @@ export default function Studio() {
 
   const saveProjectFileNative = async (): Promise<void> => {
     const suggested = `omnijam-${new Date().toISOString().slice(0, 10)}.omnijam`;
-    const target = await saveProjectDialog(suggested);
+    let target: string | null = null;
+    try {
+      target = await saveProjectDialog(suggested);
+    } catch (e) {
+      setStatus(`Save-as dialog failed — ${String(e)} — nothing was lost, try again`);
+      return;
+    }
     if (!target) return;
     if (!(await writeProjectTo(target))) {
       setStatus(`Save failed — could not write ${pathBasename(target)} — nothing was lost, the project stays open`);
@@ -1026,10 +1032,19 @@ export default function Studio() {
     closeConfirmResolveRef.current = null;
   };
 
-  /** Save button: write first, THEN resolve — 'cancel' keeps the app open. */
+  /** Save button: write first, THEN resolve — 'cancel' keeps the app open.
+   * Any throw (dialog plugin failing = the v0.2.0 P0 class) resolves
+   * 'cancel' too: the confirm ALWAYS settles, so the close guard never
+   * hits the watchdog while the user watches a frozen Save spinner — the
+   * project stays open and the failure is reported honestly. */
   const onCloseConfirmSave = async (): Promise<void> => {
     setCloseConfirmBusy(true);
-    const result = await saveForClose();
+    let result: CloseChoice = 'cancel';
+    try {
+      result = await saveForClose();
+    } catch (e) {
+      setStatus(`Save failed — ${String(e)} — nothing was lost, the project stays open`);
+    }
     setCloseConfirmBusy(false);
     resolveCloseConfirm(result);
   };
@@ -1105,10 +1120,20 @@ export default function Studio() {
 
   useEffect(() => {
     if (!isNative) return;
+    // Dev-only surface: webview errors + unhandled rejections get a loud
+    // console.error (devtools) — production ships untouched.
+    void import('../native/devErrors.js').then((m) => {
+      m.installDevErrorSurface(window, import.meta.env.DEV);
+    });
     // Close-confirm (P0 lifecycle): clean closes immediately; dirty opens the
     // in-page Save/Discard/Cancel dialog; watchdog closes even if it wedges.
     void installCloseGuard(() => dirtyRef.current, openCloseConfirm, {
       onGuardEvent: (why) => setStatus(why),
+    });
+    // Close-lifecycle probe (inert without OJ_CLOSE_PROBE on the shell):
+    // gets the real dirty-setter so it can drive the founder's exact repro.
+    void import('../native/closeProbe.js').then((m) => {
+      m.armCloseProbe(() => setDirty(true));
     });
     // Open-on-launch (.omnijam file association / CLI argument).
     void getLaunchProjectPath().then((p) => {
@@ -1662,11 +1687,12 @@ export default function Studio() {
               discarding closes without writing.
             </p>
             <div className="oj-modal-foot">
-              <button className="oj-btn" onClick={() => resolveCloseConfirm('cancel')} title="Keep the app open (Escape)">
+              <button className="oj-btn" data-oj-confirm="cancel" onClick={() => resolveCloseConfirm('cancel')} title="Keep the app open (Escape)">
                 Cancel
               </button>
               <button
                 className="oj-btn"
+                data-oj-confirm="discard"
                 onClick={() => resolveCloseConfirm('discard')}
                 title="Close without saving — changes are lost"
               >
@@ -1674,6 +1700,7 @@ export default function Studio() {
               </button>
               <button
                 className="oj-btn oj-btn-accent"
+                data-oj-confirm="save"
                 disabled={closeConfirmBusy}
                 onClick={() => void onCloseConfirmSave()}
                 title={nativeProjectPath ? `Save to ${nativeProjectPath} and close` : 'Choose a file, save, then close'}

@@ -83,6 +83,45 @@ Before ANY public installer ships: add GitHub Actions secrets `TAURI_SIGNING_PRI
 | **v0.5+** | Vocal tools, mastering presets, stem separation |
 | **Web** | Hosted OmniJam: accounts, sync, a real feed, artist profiles, collaboration. The engine is already WASM, so the studio code is the platform code |
 
+## 🪟 Windows shell notes (desktop hardening, punch-list C)
+
+- **WebView2 GPU flags are environment-only — never code.** If a machine shows
+  rendering artifacts (black webview, stutter), set
+  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` before launching, e.g.
+  `--disable-gpu` (software rendering), `--disable-gpu-vsync`, or
+  `--use-angle=gl`. Nothing in the app source sets WebView2 flags; the shell
+  code must stay flag-free.
+- **Updater install on Windows exits the app by design.** `downloadAndInstall`
+  spawns the NSIS installer (`/UPDATE`, restart-after-install with the
+  original arguments) and then the process exits — the installer replaces the
+  files and relaunches OmniJam. The JS `relaunch()` after it is unreachable on
+  Windows (it matters only on Linux/AppImage). A failed install (offline
+  download, signature mismatch, antivirus locking the exe) surfaces on the
+  updater chip as "Update failed — click to retry". If antivirus blocks the
+  replacement mid-install, the app may already have exited — re-run the
+  downloaded installer from `%TEMP%` or retry the update after adding an
+  antivirus exception.
+- **Single-instance × restart is safe on Windows**: the old process has fully
+  exited before the NSIS installer relaunches the app, so the relaunched
+  instance becomes the primary (no second-instance handoff to a dying
+  process). Residual (Linux/AppImage only): `relaunch()` spawns the new
+  process, then exits; in the rare case the new instance reaches its
+  single-instance check before the old process released its DBus name, the
+  new instance forwards and exits — starting the app again manually recovers.
+- **Install paths**: NSIS installs to `%LOCALAPPDATA%\Programs\OmniJam`
+  (short, ASCII-safe, under the 260-char MAX_PATH budget even with long-path
+  support off). Non-ASCII Windows usernames work — the installer is Unicode
+  and all paths flow through Rust string handling. Webview2 user data lives
+  in `%LOCALAPPDATA%\com.omnirise.omnijam`.
+- **Crash reports**: a Rust panic writes a timestamped entry to the app log
+  dir (`%APPDATA%\OmniJam\logs\panic.log`; `%TEMP%\omnijam\panic.log` for
+  panics before setup) — release builds have no console, so the file is the
+  only trace. Send it with bug reports.
+- **File association**: `.omnijam` opens cold (launch argv), warm (second
+  instance forwards the path to the running app), and from a minimized window
+  (the running instance unminimizes + focuses itself). All three load the
+  project; opening is undoable (Ctrl+Z restores the previous project).
+
 ## 🔊 Audio notes
 
 - **Output device switching is a live swap.** `setSinkId` (Chromium 110+) reroutes playback on a running `AudioContext` — no transport restart, no context recreation. See `src/audio/sink.ts`.

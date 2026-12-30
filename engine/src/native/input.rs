@@ -120,9 +120,9 @@ impl InputCore {
     }
 
     /// Feed one device callback (interleaved, `channels` interleaved
-    /// channels — 1 duplicates to L/R like the worklet, 2 is taken as-is,
-    /// >2 folds to one mono bus: the mean of every channel, duplicated to
-    /// L/R). Ignored while unarmed.
+    /// channels — 1 duplicates to L and R like the worklet, 2 is taken as-is,
+    /// more than 2 fold to one mono bus: the mean of every channel,
+    /// duplicated to L and R). Ignored while unarmed.
     pub fn push_interleaved(&mut self, data: &[f32], channels: usize) {
         if !self.armed {
             return;

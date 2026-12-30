@@ -136,7 +136,10 @@ export function NativeTopbar(props: NativeTopbarProps): ReactElement {
     };
   }, [menuOpen]);
 
-  /** One window command through the dynamic Tauri import; no-ops in web. */
+  /** One window command through the dynamic Tauri import; no-ops in web.
+   * Failures are caught: a denied/transient window command must never
+   * become an unhandled rejection (P0 sweep — every close/control path
+   * settles, and dev surfaces the reason). */
   const winCmd = (name: 'minimize' | 'toggleMaximize' | 'close'): void => {
     void (async (): Promise<void> => {
       if (!('__TAURI_INTERNALS__' in window)) return;
@@ -145,7 +148,9 @@ export function NativeTopbar(props: NativeTopbarProps): ReactElement {
       if (name === 'minimize') await win.minimize();
       else if (name === 'toggleMaximize') await win.toggleMaximize();
       else await win.close(); // onCloseRequested guard asks before destroying
-    })();
+    })().catch((e: unknown) => {
+      console.warn(`[omnijam] window command '${name}' failed:`, e);
+    });
   };
 
   return (

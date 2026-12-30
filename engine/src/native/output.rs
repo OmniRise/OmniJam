@@ -587,10 +587,13 @@ pub fn choose_input_config(
 /// format ladder. Returns the device, the stream config, the buffer window
 /// of the chosen range (when the host names one) and the sample format the
 /// caller must build the stream with.
+type PickedInputStream =
+    (cpal::Device, cpal::StreamConfig, Option<(u32, u32)>, cpal::SampleFormat);
+
 pub(crate) fn pick_input_stream(
     device_name: Option<&str>,
     requested_rate: Option<u32>,
-) -> Result<(cpal::Device, cpal::StreamConfig, Option<(u32, u32)>, cpal::SampleFormat), NativeAudioError>
+) -> Result<PickedInputStream, NativeAudioError>
 {
     use cpal::traits::DeviceTrait;
 
