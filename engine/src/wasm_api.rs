@@ -8,6 +8,8 @@
 use crate::clock::Clock;
 use crate::graph::mix_graph::{FxParams, MixGraph, TrackInput, TrackInputs};
 use crate::io::wav::{write_wav, WavBits};
+use crate::synth::bus::{midi_events_from_flat, SynthBus, PATCH_ID_COUNT};
+use crate::synth::instruments;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -18,6 +20,11 @@ pub struct Engine {
     /// Per-track mono PCM laid out on the project timeline (index = sample).
     pcm: Vec<Vec<f32>>,
     clock: Clock,
+    /// ----- synth ----- The instrument bus: voices + per-track channels +
+    /// MIDI timelines. Renders into per-track stereo scratch that the mix
+    /// graph reads as `TrackInput` L/R for MIDI tracks (same gain/pan/FX/
+    /// mute/solo chain as audio clips).
+    synth: SynthBus,
     /// Project length in samples (max over tracks; set from the UI).
     project_len: u64,
 }
@@ -48,11 +55,15 @@ impl Engine {
     #[wasm_bindgen(constructor)]
     pub fn new(sample_rate: f32, num_tracks: usize, block_size: usize) -> Engine {
         let n = num_tracks.max(1);
+        let block = block_size.max(1);
+        let sr = sample_rate.max(1.0);
         Engine {
-            graph: MixGraph::new(sample_rate, n, block_size.max(1)),
+            graph: MixGraph::new(sr, n, block),
             params: (0..n).map(|_| TrackParams::default()).collect(),
             pcm: (0..n).map(|_| Vec::new()).collect(),
-            clock: Clock::new(sample_rate.max(1.0) as f64, 120.0),
+            clock: Clock::new(sr as f64, 120.0),
+            // ----- synth -----
+            synth: SynthBus::new(sr, n, block),
             project_len: 0,
         }
     }
@@ -352,19 +363,34 @@ impl Engine {
             }
         }
 
-        // Mono PCM feeds both channels; gain/pan/FX are applied by the graph.
+        // ----- synth ----- Render MIDI voices into the per-track stereo
+        // scratch BEFORE the graph mixes. Transport continuity (sweeps,
+        // cursor seeks, loop-wrap segment math) mirrors the clock exactly
+        // inside the bus; `playing`/`pos`/`region` are the copies taken at
+        // the top of this function.
+        self.synth.render_into(playing, pos, n, region);
+
+        // Mono PCM feeds both channels; gain/pan/FX are applied by the
+        // graph. MIDI tracks read the synth's stereo scratch instead.
         let params = self.params.clone();
         let views: Vec<TrackInput> = params
             .iter()
             .enumerate()
-            .map(|(i, p)| TrackInput {
-                l: &track_bufs[i],
-                r: &track_bufs[i],
-                gain: p.gain,
-                pan: p.pan,
-                mute: p.mute,
-                solo: p.solo,
-                fx: p.fx.clone(),
+            .map(|(i, p)| {
+                let (l, r): (&[f32], &[f32]) = if self.synth.has_track(i) {
+                    (self.synth.bus_l(i), self.synth.bus_r(i))
+                } else {
+                    (&track_bufs[i], &track_bufs[i])
+                };
+                TrackInput {
+                    l,
+                    r,
+                    gain: p.gain,
+                    pan: p.pan,
+                    mute: p.mute,
+                    solo: p.solo,
+                    fx: p.fx.clone(),
+                }
             })
             .collect();
         self.graph
@@ -392,6 +418,11 @@ impl Engine {
         let num_blocks = len.div_ceil(n);
         let mut clone = self.clone();
         clone.graph.reset();
+        // ----- synth ----- The export clone must start from the SAME
+        // synth state the realtime path starts from after `Engine::reset`
+        // (swept voices, cursors at 0) — that keeps the export
+        // bit-identical to a native render of the same project state.
+        clone.synth.reset_for_render();
         clone.clock = Clock::new(sr as f64, self.clock.tempo());
         clone.clock.play(0);
         clone
@@ -445,5 +476,129 @@ impl Engine {
 
     pub fn reset(&mut self) {
         self.graph.reset();
+        // ----- synth ----- A reset is a fresh render: sweep voices, zero
+        // the scheduler cursors. Patches and channel state persist (project
+        // state, not transport state).
+        self.synth.reset_for_render();
+    }
+
+    // ----- synth api -----
+
+    /// Kill switch for the whole synth bus (default ON). When off, MIDI
+    /// tracks render silence and auditions are dropped; audio clips and the
+    /// graph are untouched. Enabling re-arms the scheduler at the current
+    /// transport position (no stale events fire).
+    pub fn set_synth_enabled(&mut self, on: bool) {
+        self.synth.set_synth_enabled(on);
+    }
+
+    /// Whether the synth bus is enabled (default true).
+    pub fn synth_enabled(&self) -> bool {
+        self.synth.synth_enabled()
+    }
+
+    /// Select a track's instrument patch (0=Grand Piano, 1=Electric Piano,
+    /// 2=Strings, 3=Bass, 4=Drum Kit). Unknown ids are ignored.
+    pub fn set_instrument(&mut self, track: usize, patch_id: u32) {
+        self.synth.set_instrument(track, patch_id);
+    }
+
+    /// The starter patch count (UI picker bounds).
+    pub fn instrument_count(&self) -> u32 {
+        PATCH_ID_COUNT as u32
+    }
+
+    /// The starter patch names, flattened NUL-separated (UI picker labels).
+    pub fn instrument_names(&self) -> String {
+        instruments::PATCH_NAMES.join("\u{0}")
+    }
+
+    /// Live filter knobs for the track's patch (Hz + 0..1 resonance).
+    pub fn set_instrument_filter(&mut self, track: usize, cutoff_hz: f32, resonance: f32) {
+        self.synth.set_instrument_filter(track, cutoff_hz, resonance);
+    }
+
+    /// Live ADSR knobs for the track's patch (seconds; sustain 0..1).
+    pub fn set_instrument_adsr(&mut self, track: usize, a: f32, d: f32, s: f32, r: f32) {
+        self.synth.set_instrument_adsr(track, a, d, s, r);
+    }
+
+    /// Semitone transpose for the track (-48..48; ignored on the Drum Kit).
+    pub fn set_instrument_transpose(&mut self, track: usize, semitones: i32) {
+        self.synth.set_instrument_transpose(track, semitones);
+    }
+
+    /// Glide/portamento seconds for the track's patch (0 = off).
+    pub fn set_instrument_glide(&mut self, track: usize, glide_s: f32) {
+        self.synth.set_instrument_glide(track, glide_s);
+    }
+
+    /// Pitch-bend range in semitones for the track's patch.
+    pub fn set_instrument_bend_range(&mut self, track: usize, semitones: f32) {
+        self.synth.set_instrument_bend_range(track, semitones);
+    }
+
+    /// Patch output level (0..1).
+    pub fn set_instrument_volume(&mut self, track: usize, volume: f32) {
+        self.synth.set_instrument_volume(track, volume);
+    }
+
+    /// Live pitch bend in [-1, 1] for the track (hardware/live input; M1
+    /// clips carry no bend events).
+    pub fn set_track_bend(&mut self, track: usize, bend: f32) {
+        self.synth.set_track_bend(track, bend);
+    }
+
+    /// Polyphony limit (1..64, default 32; the pool is preallocated at 64).
+    pub fn set_synth_max_voices(&mut self, n: usize) {
+        self.synth.set_synth_max_voices(n);
+    }
+
+    /// Active voice count (diagnostics).
+    pub fn synth_active_voices(&self) -> u32 {
+        self.synth.active_voices() as u32
+    }
+
+    /// Replace a track's scheduled MIDI timeline: `clear_track_midi` first,
+    /// then ONE call per clip. Events are flat parallel arrays of M1-model
+    /// channel events in PPQ ticks relative to the clip start (kinds:
+    /// 0=NoteOn 1=NoteOff 2=Cc 3=Program; length mismatches truncate
+    /// honestly). Ticks convert to absolute samples HERE under `tempo_bpm`
+    /// — re-push after a tempo change (the timeline is sample-based, like
+    /// the PCM one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_track_midi_clip(
+        &mut self,
+        track: usize,
+        start_sample: u64,
+        len_ticks: u32,
+        tempo_bpm: f64,
+        ticks: &[u32],
+        kinds: &[u8],
+        channels: &[u8],
+        byte1: &[u8],
+        byte2: &[u8],
+    ) {
+        let events = midi_events_from_flat(ticks, kinds, channels, byte1, byte2);
+        self.synth.add_track_midi_clip(track, start_sample, len_ticks, tempo_bpm, &events);
+    }
+
+    /// Drop a track's scheduled MIDI timeline.
+    pub fn clear_track_midi(&mut self, track: usize) {
+        self.synth.clear_track_midi(track);
+    }
+
+    /// Audition one note on a track NOW (fires at the next rendered block,
+    /// auto-releases after `dur_samples`, works while parked or playing).
+    /// Returns false when the request was refused (bad track/note, zero
+    /// duration, or the audition queue is full) — never hangs.
+    pub fn note_audition(
+        &mut self,
+        track: usize,
+        midi_note: u32,
+        velocity: u32,
+        dur_samples: u64,
+    ) -> bool {
+        self.synth.note_audition(track, midi_note, velocity, dur_samples)
     }
 }

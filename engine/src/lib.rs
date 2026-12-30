@@ -31,6 +31,12 @@ pub mod io {
     pub mod wav;
 }
 
+// ----- synth ----- The v0.3-M3 instrument engine: polyphonic subtractive
+// voices, starter patches + drum kit, and the MIDI playback scheduler. It
+// renders through `wasm_api::Engine::render_play_block` (one code path for
+// web, native, and export).
+pub mod synth;
+
 // The wasm-bindgen API also compiles natively (the attribute degrades to a
 // plain impl), so the playback/export surface is testable without a browser.
 pub mod wasm_api;
