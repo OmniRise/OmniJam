@@ -4,9 +4,12 @@
  * dynamic-imported at call time, so the web bundle never fetches them and
  * behaves byte-identically to the pre-shell build.
  *
- * Dialog-picked paths are added to the fs plugin scope automatically at
- * runtime (non-persistent) by the dialog plugin — no broad filesystem scope
- * is granted to arbitrary paths.
+ * Project disk IO does NOT go through the fs plugin: its runtime scope only
+ * holds paths picked during the CURRENT session and dies with the process,
+ * so recent files opened after a restart failed its scope check (v0.2.1's
+ * lying "missing or unreadable"). Project IO runs through the app's own
+ * Rust commands (src-tauri/src/project_fs.rs) instead — any user-granted
+ * path, atomic writes, and the REAL OS error surfaced on failure.
  */
 
 /** True when running inside the Tauri (desktop) webview. */
@@ -24,17 +27,14 @@ export type PickedText = { path: string; text: string };
 
 /** Open dialog filtered to .omnijam → file text + path (null on cancel). */
 export async function readProjectDialog(): Promise<PickedText | null> {
-  const [{ open }, fs] = await Promise.all([
-    import('@tauri-apps/plugin-dialog'),
-    import('@tauri-apps/plugin-fs'),
-  ]);
+  const { open } = await import('@tauri-apps/plugin-dialog');
   const picked = await open({
     multiple: false,
     directory: false,
     filters: [{ name: 'OmniJam project', extensions: ['omnijam'] }],
   });
   if (typeof picked !== 'string') return null;
-  return { path: picked, text: await fs.readTextFile(picked) };
+  return { path: picked, text: await readProjectPath(picked) };
 }
 
 /** Save dialog for a .omnijam project (null on cancel). */
@@ -64,19 +64,64 @@ export async function pickExportDir(): Promise<string | null> {
   return typeof picked === 'string' ? picked : null;
 }
 
-export async function readTextFile(path: string): Promise<string> {
-  const fs = await import('@tauri-apps/plugin-fs');
-  return fs.readTextFile(path);
+// ----- disk IO through the app's own Rust commands -----
+
+/**
+ * Base64 helpers: project payloads are UTF-8 JSON (any Unicode) and export
+ * payloads are binary — both cross JSON IPC as base64, byte-exact.
+ * (btoa/atob alone corrupt non-Latin1 text; the encoder path goes through
+ * UTF-8 bytes first.)
+ */
+const UTF8 = new TextEncoder();
+const UTF8_DECODER = new TextDecoder();
+
+export const bytesToBase64 = (bytes: Uint8Array): string => {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+};
+
+export const base64ToBytes = (b64: string): Uint8Array =>
+  Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+export const utf8ToBase64 = (text: string): string => bytesToBase64(UTF8.encode(text));
+
+export const base64ToUtf8 = (b64: string): string => UTF8_DECODER.decode(base64ToBytes(b64));
+
+/** Best human-readable cause from a rejected invoke (Tauri rejects with the
+ * command's string error verbatim; other hosts wrap it in an Error). */
+export const errText = (e: unknown): string =>
+  typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
+
+async function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<T>(cmd, args);
 }
 
-export async function writeText(path: string, text: string): Promise<void> {
-  const fs = await import('@tauri-apps/plugin-fs');
-  await fs.writeTextFile(path, text);
+/**
+ * Read a project file through `read_project_bytes` (std::fs in Rust). Works
+ * on ANY path the user granted through the OS dialog — including recent
+ * files re-opened after a restart, which the fs plugin's runtime scope
+ * rejected. Rejects with the REAL cause ("Failed to read '<path>': …
+ * (os error 2)") — callers surface it verbatim, never a blanket message.
+ * (Named *Path to stay distinct from io/project-file's File-based helpers.)
+ */
+export async function readProjectPath(path: string): Promise<string> {
+  return base64ToUtf8(await invokeCommand<string>('read_project_bytes', { path }));
 }
 
+/** Write project text through `write_project_bytes` (atomic in Rust: the
+ * previous file survives any failed save). Rejects with the real cause. */
+export async function writeProjectPath(path: string, text: string): Promise<void> {
+  await invokeCommand('write_project_bytes', { path, bytesB64: utf8ToBase64(text) });
+}
+
+/** Write rendered export bytes (WAV/FLAC/…) through the same command —
+ * export destinations live outside the fs plugin's runtime scope too. */
 export async function writeBytes(path: string, bytes: Uint8Array): Promise<void> {
-  const fs = await import('@tauri-apps/plugin-fs');
-  await fs.writeFile(path, bytes);
+  await invokeCommand('write_project_bytes', { path, bytesB64: bytesToBase64(bytes) });
 }
 
 // ----- recent projects (native only; lives in the webview profile) -----
@@ -181,23 +226,45 @@ export async function onOpenPathEvent(cb: (path: string) => void): Promise<() =>
   return unlisten;
 }
 
+/** Heartbeat for the Rust-side close watchdog: "the JS guard is alive and
+ * owns this held close". Best-effort — a failed ping must never become an
+ * unhandled rejection. */
+export async function closeGuardBeat(): Promise<void> {
+  if (!isNative) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('close_guard_ping');
+  } catch {
+    // watchdog ping is advisory only
+  }
+}
+
+/** Last rung of the close ladder: exit through the Rust shell, bypassing
+ * the event loop and the window layer (std::process::exit(0) Rust-side). */
+export async function forceExitApp(): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('force_exit');
+}
+
 /**
  * Close-confirm guard. THE single choke point for every close trigger —
  * topbar X, OS titlebar X, Alt-F4, taskbar close, WM_CLOSE all funnel into
  * the window's CloseRequested event, so one listener covers them all.
  *
- * Lifecycle (P0 hardening after the v0.2.0 "unkillable window" regression):
+ * Lifecycle (hardened twice: v0.2.0 "unkillable window" and the v0.2.1
+ * stuck-flag regression the founder hit on Windows):
  * 1. Clean project → return WITHOUT preventDefault: the default close
  *    proceeds immediately, no dialog, no plugin in the loop.
  * 2. Dirty project → preventDefault, then the caller's in-page confirm
- *    (Save / Discard / Cancel — see Studio). Every branch TERMINATES:
- *    'save'|'discard' → destroy; 'cancel' → explicit stay; timeout or a
- *    thrown/rejected confirm → destroy ANYWAY. An unkillable app is worse
- *    than a lost dialog (v0.2.0 swallowed closes forever when the native
- *    ask() never settled: preventDefault + a hanging promise = the handler
- *    died unhandled on every further close attempt).
- * 3. Re-entrant close requests while terminating → preventDefault + return,
- *    so destroy() is dispatched exactly once.
+ *    (Save / Discard / Cancel — see Studio). The 15s watchdog + a thrown or
+ *    rejected confirm both fall through to termination.
+ * 3. Termination is an ESCALATION LADDER, every rung time-boxed:
+ *    destroy → destroy retry → close (re-entry passes through, see below)
+ *    → 1.5s grace → Rust force_exit. A destroy() that hangs or rejects can
+ *    NEVER wedge the guard again: while the ladder runs, a further close is
+ *    let through UNPREVENTED (user retry = real close attempt, not a
+ *    swallow), and once the ladder gives up the Rust-side watchdog — fed by
+ *    closeGuardBeat pings — exits the process on guard silence.
  */
 export type CloseChoice = 'save' | 'discard' | 'cancel';
 
@@ -211,7 +278,26 @@ export interface CloseWinLike {
 }
 export interface CloseGuardOpts {
   watchdogMs?: number;
+  /** Per-attempt deadline for every destroy/close rung (default 3s). */
+  destroyTimeoutMs?: number;
   onGuardEvent?: (why: string) => void;
+  /** Hands the extend fn to the host once the guard is armed: calling it
+   * re-arms the watchdog deadline. Studio calls it while a save is in
+   * flight, so a slow native save dialog or a slow disk write never races
+   * destroy() into a half-written .omnijam (the old file is already
+   * truncated by then). Extend never resurrects a FIRED watchdog. */
+  registerExtend?: (extend: () => void) => void;
+  /** Guard-alive ping (tests inject a spy). Default: close_guard_ping IPC. */
+  beat?: () => void;
+  /** Last rung (tests inject a spy). Default: the Rust force_exit command. */
+  forceExit?: () => Promise<void>;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** Resolve 'timeout' if `p` neither resolves nor rejects within `ms`. */
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | 'timeout'> {
+  return Promise.race([p, sleep(ms).then(() => 'timeout' as const)]);
 }
 
 /**
@@ -225,11 +311,80 @@ export function closeRequestedHandler(
   opts?: CloseGuardOpts,
 ): (event: CloseEventLike) => Promise<void> {
   const watchdogMs = opts?.watchdogMs ?? 15_000;
-  let terminating = false;
+  const destroyTimeoutMs = opts?.destroyTimeoutMs ?? 3_000;
+  const beat = opts?.beat ?? closeGuardBeat;
+  const forceExit = opts?.forceExit ?? forceExitApp;
   let confirming = false;
+  let terminating = false;
+  // Latches after the FIRST failed/hung destroy: from that moment a close
+  // request is never swallowed again — it passes through unprevented (the
+  // user's retry, or the ladder's own close rung, hitting the real default
+  // close). Reset only by a successful destroy.
+  let destroyFailed = false;
+  // Watchdog state: one live timer while the confirm decision is pending.
+  // `fired` latches — extends re-arm the deadline, never undo a close that
+  // already started (every branch must terminate).
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let fireTimeout: (() => void) | null = null;
+  let fired = false;
+  const arm = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      fired = true;
+      fireTimeout?.();
+    }, watchdogMs);
+  };
+  const extend = (): void => {
+    if (fired || fireTimeout === null) return; // not waiting, or already closing
+    arm();
+    opts?.onGuardEvent?.('watchdog re-armed — save still in flight');
+  };
+  opts?.registerExtend?.(extend);
+
+  /** The escalation ladder. Every rung is time-boxed; the rungs after the
+   * destroy retries cannot be swallowed by this guard (destroyFailed makes
+   * re-entries pass through, and the final force_exit bypasses the window
+   * layer entirely). Never throws. */
+  const terminate = async (): Promise<void> => {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const r = await withTimeout(win.destroy(), destroyTimeoutMs);
+        if (r !== 'timeout') return; // resolved — the window is going away
+        opts?.onGuardEvent?.(`destroy timed out (attempt ${attempt}) — escalating`);
+      } catch (e) {
+        opts?.onGuardEvent?.(`destroy failed (${String(e)}) — escalating`);
+      }
+      destroyFailed = true;
+    }
+    // Guarded close: its CloseRequested re-entry passes through unprevented
+    // (destroyFailed), so this is not self-swallowing.
+    try {
+      const r = await withTimeout(win.close(), destroyTimeoutMs);
+      if (r !== 'timeout') {
+        await sleep(1_500); // still running JS = the close did not take effect
+        opts?.onGuardEvent?.('close fallback ineffective — force exit');
+      }
+    } catch (e) {
+      opts?.onGuardEvent?.(`close fallback failed (${String(e)}) — force exit`);
+    }
+    try {
+      await withTimeout(forceExit(), 2_000);
+      return; // the process is exiting right now
+    } catch {
+      opts?.onGuardEvent?.('force_exit failed — kill the app from the task manager');
+    }
+  };
+
   return async (event) => {
     if (terminating) {
-      event.preventDefault(); // destroy already dispatched — nothing to decide
+      if (destroyFailed) {
+        // A destroy already failed/hung: this close is the ladder's own
+        // close rung or a USER RETRY — let the default close machinery try.
+        // Never preventDefault, never swallow (the stuck-flag regression).
+        opts?.onGuardEvent?.('close while destroy-failed — default close retried');
+        return;
+      }
+      event.preventDefault(); // destroy in flight and healthy — nothing to decide
       opts?.onGuardEvent?.('close ignored: already terminating');
       return;
     }
@@ -243,32 +398,38 @@ export function closeRequestedHandler(
     }
     confirming = true;
     opts?.onGuardEvent?.('close held: dirty project');
+    // Guard-alive pings for the Rust watchdog: every 2s while this guard
+    // owns a held close (confirm + ladder). Stopping the pings is exactly
+    // what lets the Rust watchdog fire if this JS ever goes silent.
+    const beatTimer = setInterval(() => beat(), 2_000);
     let choice: CloseChoice | 'timeout';
     try {
       choice = await Promise.race([
         confirmDirty(),
-        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), watchdogMs)),
+        new Promise<'timeout'>((resolve) => {
+          fireTimeout = () => resolve('timeout');
+          arm();
+        }),
       ]);
     } catch (e) {
       opts?.onGuardEvent?.(`confirm failed (${String(e)}) — closing anyway`);
       choice = 'timeout'; // a dead confirm path must never trap the user
     }
+    if (timer !== null) clearTimeout(timer); // settled — no stray close later
+    timer = null;
+    fireTimeout = null;
     confirming = false;
-    if (choice === 'cancel') return; // explicit stay — window remains open
+    if (choice === 'cancel') {
+      clearInterval(beatTimer); // explicit stay — window remains open
+      return;
+    }
     terminating = true;
     opts?.onGuardEvent?.(
       choice === 'timeout' ? 'watchdog fired — closing anyway' : `close confirmed (${choice})`,
     );
-    try {
-      await win.destroy(); // skips onCloseRequested: no re-entry, no guard loop
-    } catch (e) {
-      opts?.onGuardEvent?.(`destroy failed (${String(e)}) — falling back to close`);
-      try {
-        await win.close();
-      } catch {
-        opts?.onGuardEvent?.('close fallback also failed — window left to the OS');
-      }
-    }
+    void terminate().finally(() => {
+      clearInterval(beatTimer); // ladder done — silence now arms the Rust watchdog
+    });
   };
 }
 

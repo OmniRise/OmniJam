@@ -81,8 +81,10 @@ import { SlotMenu, slotDisplayName, type MenuMode } from './SlotMenu.js';
 import { ClipInspector } from './ClipInspector.js';
 import type { ChangeEvent } from 'react';
 import type { FxParams } from '../engine-bridge/types.js';
-import { NativeTopbar } from '../native/NativeTopbar.js';
+import { SessionMenu, WindowButtons, dragRegion } from '../native/HeaderNative.js';
+import { UpdaterChip } from '../native/UpdaterChip.js';
 import {
+  errText,
   getLaunchProjectPath,
   installCloseGuard,
   isNative,
@@ -91,9 +93,9 @@ import {
   pathBasename,
   pushRecent,
   readProjectDialog,
-  readTextFile,
+  readProjectPath,
   saveProjectDialog,
-  writeText,
+  writeProjectPath,
   type CloseChoice,
   type RecentProject,
 } from '../native/tauri.js';
@@ -225,7 +227,9 @@ export default function Studio() {
   const sinkValueRef = useRef(sinkValue);
   const sinkStateRef = useRef(sinkState);
   /** Which topbar slot menu is open, if any. */
-  const [menu, setMenu] = useState<MenuMode | null>(null);
+  /** Which header popover is open ('session' = the native Session menu). */
+  type TopMenu = MenuMode | 'session';
+  const [menu, setMenu] = useState<TopMenu | null>(null);
   /** Track index whose comping lane popover is open (null = none open). */
   const [takesOpenIdx, setTakesOpenIdx] = useState<number | null>(null);
   /** Slot summaries for the menus, refreshed on every open. */
@@ -656,6 +660,10 @@ export default function Studio() {
   const [closeConfirmBusy, setCloseConfirmBusy] = useState(false);
   const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
   const closeConfirmResolveRef = useRef<((choice: CloseChoice) => void) | null>(null);
+  /** Re-arms the close guard's watchdog (set by the guard via registerExtend).
+   * Save-and-close calls it so a slow native save dialog or a slow write
+   * never races the watchdog into a half-written .omnijam. */
+  const closeWatchdogExtendRef = useRef<() => void>(() => {});
   const updateConfirmResolveRef = useRef<((install: boolean) => void) | null>(null);
   /** Dirty flag, once: the ref feeds the close guard, the state the topbar dot. */
   const setDirty = (v: boolean): void => {
@@ -876,7 +884,7 @@ export default function Studio() {
 
   // ---- Save / Open slot menus -------------------------------------------
 
-  const openMenu = (m: MenuMode): void => {
+  const openMenu = (m: TopMenu): void => {
     setMenu((cur) => (cur === m ? null : m));
     void listSlots().then((rows) => setSlots(rows));
   };
@@ -964,13 +972,15 @@ export default function Studio() {
     setStatus('Project downloaded as .omnijam — clips, audio, FX, loop, tempo included');
   };
 
-  /** Native save-as: dialog, then the same serializer the web download uses. */
-  const writeProjectTo = async (target: string): Promise<boolean> => {
+  /** Native save: serialize + write through the app command. Returns the
+   * REAL failure cause (the Rust io error string) or null on success —
+   * callers surface it verbatim, never a blanket "could not write". */
+  const writeProjectTo = async (target: string): Promise<string | null> => {
     try {
-      await writeText(target, JSON.stringify(serializeProject(projectRef.current)));
-      return true;
-    } catch {
-      return false;
+      await writeProjectPath(target, JSON.stringify(serializeProject(projectRef.current)));
+      return null;
+    } catch (e) {
+      return errText(e);
     }
   };
 
@@ -984,8 +994,9 @@ export default function Studio() {
       return;
     }
     if (!target) return;
-    if (!(await writeProjectTo(target))) {
-      setStatus(`Save failed — could not write ${pathBasename(target)} — nothing was lost, the project stays open`);
+    const failed = await writeProjectTo(target);
+    if (failed) {
+      setStatus(`Save failed — ${failed} — nothing was lost, the project stays open`);
       return;
     }
     setRecents(pushRecent(target));
@@ -1001,10 +1012,16 @@ export default function Studio() {
    * so a close never loses data by accident — the project stays open.
    */
   const saveForClose = async (): Promise<CloseChoice> => {
+    // The save dialog + the write happen under the guard's watchdog: re-arm
+    // around the dialog and again around the write, so a slow user or slow
+    // disk never sees destroy() fire mid-write (half-written .omnijam).
+    closeWatchdogExtendRef.current();
     const picked = nativeProjectPath || (await saveProjectDialog(`omnijam-${new Date().toISOString().slice(0, 10)}.omnijam`));
+    closeWatchdogExtendRef.current();
     if (!picked) return 'cancel';
-    if (!(await writeProjectTo(picked))) {
-      setStatus(`Save failed — could not write ${pathBasename(picked)} — nothing was lost, the project stays open`);
+    const failed = await writeProjectTo(picked);
+    if (failed) {
+      setStatus(`Save failed — ${failed} — nothing was lost, the project stays open`);
       return 'cancel';
     }
     setRecents(pushRecent(picked));
@@ -1086,9 +1103,11 @@ export default function Studio() {
     setMenu(null);
     let picked: { path: string; text: string } | null = null;
     try {
-      picked = path ? { path, text: await readTextFile(path) } : await readProjectDialog();
-    } catch {
-      setStatus(`Open failed — ${path ? pathBasename(path) : 'selected file'} is missing or unreadable`);
+      picked = path ? { path, text: await readProjectPath(path) } : await readProjectDialog();
+    } catch (e) {
+      // The REAL cause, verbatim from the Rust command ("Failed to read
+      // '<path>': … (os error 2)") — never a blanket "missing or unreadable".
+      setStatus(`Open failed — ${errText(e)}`);
       return;
     }
     if (!picked) return;
@@ -1120,30 +1139,50 @@ export default function Studio() {
 
   useEffect(() => {
     if (!isNative) return;
+    // EVERY boot-time native promise carries a catch (P0 sweep): a rejected
+    // boot promise must never become an unhandled rejection — that is the
+    // exact v0.2.0 class (a lifecycle promise nobody watched).
     // Dev-only surface: webview errors + unhandled rejections get a loud
     // console.error (devtools) — production ships untouched.
-    void import('../native/devErrors.js').then((m) => {
-      m.installDevErrorSurface(window, import.meta.env.DEV);
-    });
+    void import('../native/devErrors.js')
+      .then((m) => {
+        m.installDevErrorSurface(window, import.meta.env.DEV);
+      })
+      .catch((e: unknown) => console.error('[omnijam] dev error surface failed:', e));
     // Close-confirm (P0 lifecycle): clean closes immediately; dirty opens the
     // in-page Save/Discard/Cancel dialog; watchdog closes even if it wedges.
+    // A FAILED INSTALL is surfaced honestly: without the guard a dirty close
+    // would skip the save prompt silently.
     void installCloseGuard(() => dirtyRef.current, openCloseConfirm, {
       onGuardEvent: (why) => setStatus(why),
+      registerExtend: (extend) => {
+        closeWatchdogExtendRef.current = extend;
+      },
+    }).catch(() => {
+      const msg = 'Close guard failed to install — closing will NOT ask to save';
+      setStatus(msg);
+      console.error(`[omnijam] ${msg}`);
     });
     // Close-lifecycle probe (inert without OJ_CLOSE_PROBE on the shell):
     // gets the real dirty-setter so it can drive the founder's exact repro.
-    void import('../native/closeProbe.js').then((m) => {
-      m.armCloseProbe(() => setDirty(true));
-    });
+    void import('../native/closeProbe.js')
+      .then((m) => {
+        m.armCloseProbe(() => setDirty(true));
+      })
+      .catch((e: unknown) => console.error('[omnijam] close probe arm failed:', e));
     // Open-on-launch (.omnijam file association / CLI argument).
-    void getLaunchProjectPath().then((p) => {
-      if (p) nativeOpenRef.current(p);
-    });
+    void getLaunchProjectPath()
+      .then((p) => {
+        if (p) nativeOpenRef.current(p);
+      })
+      .catch((e: unknown) => console.error('[omnijam] launch-path open failed:', e));
     // Open requests forwarded from a second app instance.
     let unlisten: (() => void) | undefined;
-    void onOpenPathEvent((p) => nativeOpenRef.current(p)).then((f) => {
-      unlisten = f;
-    });
+    void onOpenPathEvent((p) => nativeOpenRef.current(p))
+      .then((f) => {
+        unlisten = f;
+      })
+      .catch((e: unknown) => console.error('[omnijam] open-path listener failed:', e));
     return () => {
       if (unlisten) unlisten();
     };
@@ -1335,7 +1374,10 @@ export default function Studio() {
         if (res.ok) {
           setSinkValue(deviceId);
           saveSinkId(deviceId); // '' for System default — explicit, never deleted
-          setNativeEstMs(host.roundTripEstMs ?? null);
+          // MUST call the method: a bare `host.roundTripEstMs` passed the
+          // function itself into setState — React ran it as a lazy updater
+          // with no `this` and the whole window whitescreened (v0.2.1 P0).
+          setNativeEstMs(host.roundTripEstMs?.() ?? null);
           setStatus(`Output: ${deviceId === '' ? 'System default' : deviceId} — native stream reopened`);
         } else {
           setStatus(`output device rejected (${res.error ?? 'error'}) — keeping current output`);
@@ -1663,19 +1705,6 @@ export default function Studio() {
 
   return (
     <div className="oj-root">
-      {isNative && (
-        <NativeTopbar
-          projectName={nativeProjectName}
-          dirty={nativeDirty}
-          backend={backendLabel}
-          recents={recents}
-          onNew={newSession}
-          onOpen={() => void openNativeProject()}
-          onOpenRecent={(p) => void openNativeProject(p)}
-          onSaveAs={onSaveProjectFile}
-          installGuard={confirmInstallWhileDirty}
-        />
-      )}
       {isNative && closeConfirmOpen && (
         <div className="oj-modal-overlay" role="dialog" aria-modal="true" aria-label="Unsaved changes">
           <div className="oj-modal oj-close-confirm">
@@ -1732,9 +1761,9 @@ export default function Studio() {
           </div>
         </div>
       )}
-      <header className="oj-topbar">
-        <div className="oj-logo" aria-label="OmniJam Studio">
-          <svg width="26" height="26" viewBox="0 0 32 32" role="img" aria-hidden="true">
+      <header className="oj-topbar" {...dragRegion(isNative)}>
+        <div className="oj-logo" aria-label="OmniJam Studio" {...dragRegion(isNative)}>
+          <svg width="26" height="26" viewBox="0 0 32 32" role="img" aria-hidden="true" {...dragRegion(isNative)}>
             <circle cx="16" cy="16" r="12" fill="none" stroke="#14b8a6" strokeWidth="3" strokeDasharray="58 18" strokeLinecap="round" />
             <polyline
               points="6,16 10,16 12,9 15,23 18,12 20,16 26,16"
@@ -1745,10 +1774,43 @@ export default function Studio() {
               strokeLinejoin="round"
             />
           </svg>
-          <span>OmniJam Studio</span>
+          <span {...dragRegion(isNative)}>OmniJam Studio</span>
         </div>
-        <span className={`oj-status${autosaveFound ? ' oj-banner' : ''}`}>{status}</span>
+        {/* Native only: project state lives NEXT TO the header brand (ONE
+            brandmark, no separate strip). Draggable — not interactive. */}
+        {isNative && (
+          <span className="oj-project-name" {...dragRegion(isNative)} title={nativeProjectPath || nativeProjectName}>
+            {nativeProjectName}
+            {nativeDirty && <span className="oj-project-dirty" aria-label="Unsaved changes" />}
+          </span>
+        )}
+        <span className={`oj-status${autosaveFound ? ' oj-banner' : ''}`} {...dragRegion(isNative)}>{status}</span>
         <div className="oj-topbar-actions">
+          {/* Native only: Session menu in the header's EXISTING menu row —
+              same anchor + popover language as Save/Open below. */}
+          {isNative && (
+            <div className="oj-menu-anchor">
+              <button
+                className="oj-btn"
+                onClick={() => openMenu('session')}
+                aria-haspopup="menu"
+                aria-expanded={menu === 'session'}
+                title="New / open / save-as / recent projects"
+              >
+                Session ▾
+              </button>
+              {menu === 'session' && (
+                <SessionMenu
+                  recents={recents}
+                  onNew={newSession}
+                  onOpen={() => void openNativeProject()}
+                  onOpenRecent={(p) => void openNativeProject(p)}
+                  onSaveAs={onSaveProjectFile}
+                  onClose={() => setMenu(null)}
+                />
+              )}
+            </div>
+          )}
           <div className="oj-menu-anchor">
             <button
               className="oj-btn"
@@ -1834,6 +1896,15 @@ export default function Studio() {
           <button className="oj-btn oj-btn-accent" onClick={() => void onExport()} disabled={recording || !ready} title="Export mixdown or stems (Ctrl+E)">
             Export
           </button>
+          {/* Native only: backend + updater chips and the window controls
+              docked at the header's right edge (no separate strip above). */}
+          {isNative && (
+            <>
+              <span className="oj-backend-chip" title="Audio backend in use">{backendLabel}</span>
+              <UpdaterChip confirmBeforeInstall={confirmInstallWhileDirty} />
+              <WindowButtons />
+            </>
+          )}
         </div>
       </header>
 

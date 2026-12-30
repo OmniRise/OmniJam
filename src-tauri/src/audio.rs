@@ -784,12 +784,36 @@ pub fn audio_open_output(
             .as_ref()
             .map(|o| o.core().lock().expect("output core poisoned").is_playing())
             .unwrap_or(false);
-        g.out = None; // drop the old stream first: one device claim at a time
+        // Park the playhead from the LIVE stream BEFORE anything is dropped:
+        // the reopened stream resumes exactly here (audio_close_output parks
+        // the same way; without this a device swap jumps the playhead back).
+        if let Some(out) = &g.out {
+            g.parked_pos = out.core().lock().expect("output core poisoned").engine().position();
+        }
         g.snap.rate = rate.max(8000);
-        let engine = g.build_engine();
         let name = if device.is_empty() { None } else { Some(device.as_str()) };
-        let stream =
-            open_output_stream(name, Some(g.snap.rate), buffer, engine).map_err(map_err)?;
+        // Atomic switch attempt: open the NEW stream while the old one still
+        // holds audio. A refused device then keeps the CURRENT output alive
+        // (failed switch = status line, no silent window, no dead UI). The
+        // one close-first fallback preserves the old contract for same-device
+        // reopens (buffer preference), which can refuse a second claim.
+        let stream = match open_output_stream(name, Some(g.snap.rate), buffer, g.build_engine()) {
+            Ok(s) => {
+                // The new stream owns the device — only now drop the old one.
+                drop(g.out.take());
+                s
+            }
+            Err(e) => {
+                if g.out.is_none() {
+                    return Err(map_err(e));
+                }
+                g.out = None;
+                match open_output_stream(name, Some(g.snap.rate), buffer, g.build_engine()) {
+                    Ok(s) => s,
+                    Err(e2) => return Err(map_err(e2)),
+                }
+            }
+        };
         {
             let core = stream.core();
             let mut core = core.lock().expect("output core poisoned");

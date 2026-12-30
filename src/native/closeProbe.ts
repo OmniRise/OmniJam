@@ -32,8 +32,9 @@ export function armCloseProbe(markDirty: () => void): void {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-/** Narrate one step into the captured stdout (fails soft: probe must run). */
-async function log(msg: string, invoke?: (cmd: string, args: never) => Promise<unknown>): Promise<void> {
+/** Narrate one step into the captured stdout (fails soft: probe must run).
+ * Argument order matches every call site: the invoke fn FIRST. */
+async function log(invoke?: (cmd: string, args: never) => Promise<unknown>, msg?: string): Promise<void> {
   try {
     await invoke?.('audio_probe_log', { payload: msg } as never);
   } catch {

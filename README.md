@@ -108,6 +108,22 @@ Before ANY public installer ships: add GitHub Actions secrets `TAURI_SIGNING_PRI
   process, then exits; in the rare case the new instance reaches its
   single-instance check before the old process released its DBus name, the
   new instance forwards and exits — starting the app again manually recovers.
+- **Close ladder (v0.2.1 hardening)**: every close trigger funnels into one JS
+  guard. Dirty project → in-page Save/Discard/Cancel; the confirm promise can
+  never wedge the close (15s watchdog, throw → close anyway). If `destroy()`
+  hangs or fails, the guard stops swallowing closes entirely (a further close
+  is a REAL retry, not "already terminating"), retries destroy, falls back to
+  close, then calls the Rust `force_exit` command (`std::process::exit(0)`).
+  A Rust-side watchdog backs all of this up: the guard pings while it owns a
+  held close; if a close was requested and the guard goes silent >6s, the
+  shell exits itself. Dirty state is protected by the 5s rolling autosave.
+- **Output device switch cannot kill the UI**: the selector reports
+  `roundTripEstMs()` by CALLING it (a bare method reference landed in
+  setState, React ran it as a lazy updater with no `this`, and the window
+  whitescreened — v0.2.1, fixed + pinned by a source-contract test). The
+  Rust reopen is an atomic swap: the new stream opens before the old one
+  drops, and the playhead is parked from the live stream first — a refused
+  device keeps the current output playing (status line, no silent window).
 - **Install paths**: NSIS installs to `%LOCALAPPDATA%\Programs\OmniJam`
   (short, ASCII-safe, under the 260-char MAX_PATH budget even with long-path
   support off). Non-ASCII Windows usernames work — the installer is Unicode
