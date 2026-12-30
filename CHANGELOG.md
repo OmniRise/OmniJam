@@ -1,5 +1,12 @@
 # OmniJam changelog
 
+## v0.2.5-desktop (2026-12-30)
+- Recording UX: armed tracks glow red (head, record button, lane accent); plain click arms exclusively, Ctrl+click arms multiple.
+- Per-track self-monitor (input monitoring) — first-class on both backends: native mixes the armed input into the output through a MonitorBus (honest refusal on input/output rate mismatch), web keeps a safe live monitor chain; ON = hear yourself while armed + recording; headphones warning on enable.
+- Native-only latency readout (`latency ~N ms`) in the transport line; refreshes on device/buffer change and after each take.
+- Count-in Off / 1 bar / 2 bars (legacy projects migrate automatically), exact trim for the chosen length, Ableton-style negative transport countdown (`-2.1.1 → 1.1.1`), count-in click always sounds even with the metronome off.
+- Take lanes on the canvas: stacked takes render as named sub-lane rows, active take promoted, click to promote, per-row delete — replaces the popover.
+
 ## v0.2.4-desktop (2026-12-30)
 - Timeline canvas-first: brand-new projects boot zero-track with the full-width/full-height bar·beat grid rendered immediately and a centered Add Track prompt.
 - Every lane and empty space is a live drop target — dropping a file on empty space creates the track and lands the clip in one undo step.
