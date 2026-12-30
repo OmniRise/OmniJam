@@ -31,7 +31,7 @@ import {
   type Project,
   type Track,
 } from '../state/project.js';
-import { TimelineView, TRACK_HEIGHT, dropLaneAt, resolveDropLane } from '../canvas/timeline.js';
+import { TimelineView, TRACK_HEIGHT, RULER_H, dropLaneAt, resolveDropLane } from '../canvas/timeline.js';
 import { Segmented } from '../ui/Segmented.js';
 import { createStudioHost, type StudioHost } from '../audio/host-factory.js';
 import {
@@ -726,6 +726,9 @@ export default function Studio() {
         push: { ...pushPerfRef.current },
         frames: timelineRef.current ? timelineRef.current.perf() : null,
       }),
+      // ----- time ruler -----: read-only ruler snapshot (density picker
+      // output + zoom) for the W2b headless probe.
+      ruler: () => timelineRef.current?.rulerInfo() ?? null,
       inject: (p: Project) => {
         applyRestoredProject(p, 'probe');
       },
@@ -1981,6 +1984,10 @@ export default function Studio() {
 
       <div className="oj-body">
         <aside className={`oj-track-col${recording ? ' is-recording' : ''}`}>
+          {/* ----- time ruler -----: the canvas lanes start below the ruler
+              strip, so the head column gets the SAME offset — head-to-lane
+              alignment is byte-identical to the pre-ruler layout. */}
+          <div aria-hidden style={{ height: RULER_H, flex: 'none' }} />
           {project.tracks.map((t, i) => (
             <div key={t.id} className="oj-track-head-wrap">
               <div
@@ -2178,7 +2185,8 @@ export default function Studio() {
           {dropHint && (
             <div
               className="oj-drop-hint"
-              style={{ top: dropHint.track * TRACK_HEIGHT + 4, height: TRACK_HEIGHT - 8 }}
+              // ----- time ruler -----: hint tracks the ruler-offset lanes.
+              style={{ top: RULER_H + dropHint.track * TRACK_HEIGHT + 4, height: TRACK_HEIGHT - 8 }}
             >
               <div className="oj-drop-band" />
               <div className="oj-drop-line" style={{ left: dropHint.x }} />

@@ -3,9 +3,39 @@
  * with waveform envelopes, the live recording take (growing record-red
  * region + in-flight waveform outline, recording-aware UI) and the playhead.
  * Owns pointer interactions
- * (click = seek — always free, drag clip = move with grid snap, drag edges = trim,
+ * (lane click = seek — always free, drag clip = move with grid snap, drag edges = trim,
  * drag top-corner handles = fades) and hit-testing.
  * Pure rendering + interaction — no React state inside.
+ *
+ * ----- time ruler (W2b) -----
+ * A dedicated TOP TIME RULER strip (RULER_H px, above the lanes — every lane
+ * consumer offsets by it) on the SAME canvas, so it reuses sampleToX/xToSample
+ * (never a second transform). PRIMARY labels are bars·beats (e.g. '5.3',
+ * quarter-beat zoom reaches '5.3.2'), zoom-ADAPTIVE via pickRulerDivision:
+ * zoomed out = bar labels only (+ beat ticks), mid = beat labels, zoomed in =
+ * quarter-beat subdivisions (BandLab adapts bars → beats → 1/4 → 1/8 → 1/16;
+ * OmniJam stops at quarter-beat per the W2b card). SECONDARY min:sec labels
+ * render smaller + dimmer along the top of the strip via
+ * pickSecondaryStepSec (BandLab pattern: secondary time always visible; the
+ * toggle is deferred). The strip paints into the CACHED background layer
+ * (bgKey carries pxPerSec), so ruler cost is one blit per frame.
+ *
+ * Ruler gestures (threshold-distinguished, RULER_DRAG_PX):
+ *  - CLICK (down, no real movement) = set the playhead — SNAP-AWARE (ruler
+ *    clicks respect the snap selector, consistent with clip edits; lane-body
+ *    seeks stay free — the founder's precise seeks).
+ *  - DRAG on bare ruler = SCRUB: the playhead follows the cursor continuously
+ *    while held (live transport seeks, no audio preview), and once the drag
+ *    exceeds RULER_DRAG_PX it ALSO opens a loop-brace drag anchored at the
+ *    down point (BandLab: drag on ruler = loop region).
+ *  - DRAG on the committed brace: edges resize, the middle moves the whole
+ *    region (grab-length preserved) — brace-zone drags never scrub. A brace
+ *    click that never crosses the threshold still seeks (predictable click
+ *    semantics everywhere on the strip).
+ *  - Release commits the brace through cb.onLoopRegion — the SAME Studio
+ *    callback as the lane shift-drag, so project.loop, the engine loop and
+ *    the loop checkbox stay in one state. The brace renders per-frame in the
+ *    research-doc yellow accent; opacity follows loop.enabled.
  *
  * TRIM + FADE GEOMETRY (v0.2): a clip draws only its playable WINDOW
  * (pcm minus trimStart/trimEnd — trim is a view, the audio never moves).
@@ -45,18 +75,124 @@ import {
 
 export const TRACK_HEIGHT = 96;
 
+// ----- time ruler -----
+/** Height of the top time-ruler strip (CSS px). Lanes start at y=RULER_H;
+ * every lane consumer offsets by this — ONE constant, no second number. */
+export const RULER_H = 36;
+/** Label spacing floor: the finest division whose px spacing reaches this
+ * becomes the labeled grid (zoomed out = bars, mid = beats, deep = 1/4 beat). */
+const RULER_MIN_LABEL_PX = 44;
+/** Sub-tick floor: finer unlabeled ticks render only when they keep ≥ this. */
+const RULER_MIN_TICK_PX = 12;
+/** Brace edge grab zone (px) + drag threshold separating click-scrub from
+ * loop-brace mode (the W2b "drag > threshold" rule). */
+const RULER_EDGE_HIT_PX = 8;
+const RULER_DRAG_PX = 4;
+
+/** Labeled ruler division: 'bar' = bar labels only (zoomed out), 'beat' =
+ * bars·beats ('5.3'), 'quarter' = quarter-beat ticks with bars·beats·1/16
+ * labels ('5.3.2'). tickBeats = one level FINER unlabeled ticks (0 = none). */
+export type RulerUnit = 'bar' | 'beat' | 'quarter';
+export interface RulerDivision {
+  label: RulerUnit;
+  labelBeats: number;
+  tickBeats: number;
+}
+
+const RULER_UNITS: Array<{ unit: RulerUnit; beats: number }> = [
+  { unit: 'quarter', beats: 0.25 },
+  { unit: 'beat', beats: 1 },
+  { unit: 'bar', beats: BEATS_PER_BAR },
+];
+
+/**
+ * Zoom-adaptive density picker (pure): the FINEST division whose spacing
+ * reaches minLabelPx labels the ruler; ticks run one level finer when they
+ * keep minTickPx. Falls back to bar labels when nothing fits (max zoom-out).
+ */
+export const pickRulerDivision = (
+  pxPerSec: number,
+  tempo: number,
+  minLabelPx = RULER_MIN_LABEL_PX,
+  minTickPx = RULER_MIN_TICK_PX,
+): RulerDivision => {
+  const beatsToPx = (beats: number): number =>
+    (beats * samplesPerBeat(tempo) / SAMPLE_RATE) * Math.max(0, pxPerSec);
+  let label: RulerUnit = 'bar';
+  let labelBeats = BEATS_PER_BAR;
+  for (const u of RULER_UNITS) {
+    if (beatsToPx(u.beats) >= minLabelPx) {
+      label = u.unit;
+      labelBeats = u.beats;
+      break;
+    }
+  }
+  const finer: Record<RulerUnit, number> = { bar: 1, beat: 0.25, quarter: 0 };
+  const tickBeats = finer[label];
+  return { label, labelBeats, tickBeats: tickBeats > 0 && beatsToPx(tickBeats) >= minTickPx ? tickBeats : 0 };
+};
+
+/**
+ * Secondary min:sec label step (pure): the finest step in seconds whose
+ * spacing reaches minLabelPx — 1 → 2 → 5 → 10 → 30 → 60 → 120 s, then 120.
+ */
+export const pickSecondaryStepSec = (pxPerSec: number, minLabelPx = RULER_MIN_LABEL_PX): number => {
+  const pps = Math.max(0, pxPerSec);
+  for (const step of [1, 2, 5, 10, 30, 60, 120]) {
+    if (step * pps >= minLabelPx) return step;
+  }
+  return 120;
+};
+
+/** Ruler hit zones over the committed brace: edges resize, middle moves,
+ * everywhere else starts a scrub/new-brace gesture. Edges win ties (a brace
+ * narrower than 2×edgePx is two edge zones). No brace (x1 <= x0) = all new. */
+export type RulerHit = 'brace-l' | 'brace-r' | 'brace-mid' | 'new';
+export const rulerHitKind = (x: number, braceX0: number, braceX1: number, edgePx = RULER_EDGE_HIT_PX): RulerHit => {
+  if (!(braceX1 > braceX0)) return 'new';
+  if (Math.abs(x - braceX0) <= edgePx) return 'brace-l';
+  if (Math.abs(x - braceX1) <= edgePx) return 'brace-r';
+  if (x > braceX0 && x < braceX1) return 'brace-mid';
+  return 'new';
+};
+
+/**
+ * Label text for a ruler division line (pure): 'bar' → bar number ('5'),
+ * 'beat' → bars·beats ('5.3'), 'quarter' → bars·beats·sixteenth ('5.3.2').
+ * Negative samples clamp to 0 (the ruler never labels left of 1.1.1).
+ */
+export const rulerTickLabel = (sample: number, tempo: number, unit: RulerUnit): string => {
+  const totalBeats = Math.max(0, sample) / samplesPerBeat(tempo);
+  const bar = Math.floor(totalBeats / BEATS_PER_BAR) + 1;
+  if (unit === 'bar') return `${bar}`;
+  const beatInBar = Math.floor(totalBeats % BEATS_PER_BAR) + 1;
+  if (unit === 'beat') return `${bar}.${beatInBar}`;
+  const sub = Math.floor((totalBeats * 4) % 4) + 1;
+  return `${bar}.${beatInBar}.${sub}`;
+};
+
+/** Secondary time label m:ss (floor — a label names the step it sits on). */
+export const formatSecLabel = (sec: number): string => {
+  const s = Math.max(0, Math.floor(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+// ----- end time ruler (constants) -----
+
+
 // ----- timeline grid -----
 /**
  * Lane index for a timeline Y coordinate — THE one clamp helper for drop
- * targeting (Studio's dropTargetAt is its only consumer). Real lanes
- * resolve 0..count-1; empty space BELOW the last lane resolves to the
- * VIRTUAL new-track lane (count), so a drop there creates a track and
- * lands the clip in one gesture (Ableton/FL/Reaper pattern). A full
+ * targeting (Studio's dropTargetAt is its only consumer). RULER-AWARE
+ * (W2b): y is canvas-relative, so the ruler strip is subtracted first —
+ * y inside the ruler clamps to lane 0 (synthetic drops fire at 0,0).
+ * Real lanes resolve 0..count-1; empty space BELOW the last lane resolves
+ * to the VIRTUAL new-track lane (count), so a drop there creates a track
+ * and lands the clip in one gesture (Ableton/FL/Reaper pattern). A full
  * project (count == MAX_TRACKS) has no virtual lane; negative or
- * oversized y (synthetic drops fire at 0,0) clamps into range.
+ * oversized y clamps into range.
  */
 export const dropLaneAt = (y: number, trackCount: number): number =>
-  Math.max(0, Math.min(Math.floor(y / TRACK_HEIGHT), trackCount < MAX_TRACKS ? trackCount : trackCount - 1));
+  Math.max(0, Math.min(Math.floor((y - RULER_H) / TRACK_HEIGHT), trackCount < MAX_TRACKS ? trackCount : trackCount - 1));
 
 /**
  * Drop-target resolution for a REQUESTED lane against the live track
@@ -129,6 +265,29 @@ interface LoopDrag {
   anchor: number;
 }
 
+// ----- time ruler -----
+/**
+ * Ruler gesture state (W2b). `intent` is the hit zone at pointerdown;
+ * `brace` flips non-null once the drag crosses RULER_DRAG_PX and names the
+ * live brace operation ('brace-new' anchors at the down point — bare-ruler
+ * drags keep SCRUBBING the playhead the whole time; move/resize run on the
+ * committed brace and never scrub). A gesture released with brace === null
+ * was a click (the down seek already placed the playhead).
+ */
+interface RulerGesture {
+  intent: RulerHit;
+  brace: 'brace-new' | 'brace-move' | 'brace-l' | 'brace-r' | null;
+  downX: number;
+  /** Raw (unsnapped) sample at pointerdown. */
+  downSample: number;
+  /** brace-move: committed region length (samples). */
+  grabLen: number;
+  /** brace-move: downSample - loop.start, so the region follows the cursor. */
+  grabOff: number;
+  /** brace-new anchor (snapped at down). */
+  anchor: number;
+}
+
 // ----- recording-aware UI -----
 /**
  * The in-flight recording take (recording-aware UI). Studio pushes one
@@ -185,6 +344,9 @@ export class TimelineView {
   private loopDrag: LoopDrag | null = null;
   /** Shift-drag region preview; drawn instead of the committed loop while set. */
   private loopPreview: { start: number; end: number } | null = null;
+  // ----- time ruler -----
+  /** Active ruler gesture (null when the pointer is not on a ruler drag). */
+  private ruler: RulerGesture | null = null;
   // ----- recording-aware UI (state fields; sibling cards: do not merge here) -----
   /** The in-flight recording take (null when no take is capturing). */
   private live: LiveTake | null = null;
@@ -353,7 +515,13 @@ export class TimelineView {
     this.viewportW = wrap ? wrap.clientWidth : 0;
     this.viewportH = wrap ? wrap.clientHeight : 0;
     const w = Math.max(600, this.contentWidth());
-    const h = Math.max(TRACK_HEIGHT, this.tracks.length * TRACK_HEIGHT, this.viewportH);
+    // ----- time ruler -----: the ruler strip rides on top of the lane
+    // area, so every height below gains RULER_H. The W2a invariants hold:
+    // the canvas never renders smaller than the wrap's viewport (empty
+    // project boots full-width full-height) and adding the first track
+    // keeps the transform (no re-layout jump — the ruler + lanes surface
+    // into space the grid already occupied).
+    const h = Math.max(RULER_H + TRACK_HEIGHT, RULER_H + this.tracks.length * TRACK_HEIGHT, this.viewportH);
     const dpr = window.devicePixelRatio || 1;
     // Device-exact buffer: the backing store maps 1:1 onto the element's
     // device box (fractional CSS size). ceil(w*dpr) left the buffer up to 1
@@ -429,18 +597,21 @@ export class TimelineView {
     ctx.fillStyle = '#121212';
     ctx.fillRect(0, 0, w, h);
 
-    // Loop region: a shift drag previews live and commits on release.
-    const region =
-      this.loopPreview ??
-      (this.loop.enabled && this.loop.end > this.loop.start ? this.loop : null);
+    // ----- time ruler -----: Loop region — a lane shift drag or a ruler
+    // brace drag previews live and commits on release. The tint band runs
+    // BELOW the ruler strip (the strip itself shows the yellow brace).
+    const preview = this.loopPreview;
+    const committed = this.loop.end > this.loop.start ? this.loop : null;
+    const region = preview ?? (this.loop.enabled && committed ? committed : null);
+    const braceRegion = preview ?? committed;
     if (region) {
       const x0 = this.snapPx(this.sampleToX(region.start));
       const x1 = this.snapPx(this.sampleToX(region.end));
       ctx.fillStyle = 'rgba(20, 184, 166, 0.10)';
-      ctx.fillRect(x0, 0, x1 - x0, h);
+      ctx.fillRect(x0, RULER_H, x1 - x0, h - RULER_H);
       ctx.strokeStyle = 'rgba(20, 184, 166, 0.45)';
       ctx.lineWidth = 1;
-      ctx.strokeRect(x0 - 0.5, 0.5, x1 - x0 + 1, h - 1);
+      ctx.strokeRect(x0 - 0.5, RULER_H + 0.5, x1 - x0 + 1, h - RULER_H - 1);
     }
 
     // Per-track lanes + beat grid: cached to an offscreen layer and blitted,
@@ -449,7 +620,11 @@ export class TimelineView {
     // of stroke calls). Paint order is preserved — the opaque lane fills still
     // cover the loop region exactly as before, so output is identical.
     const dpr = window.devicePixelRatio || 1;
-    const bgKey = `${w}x${h}|${this.tempo}|${this.tracks.length}|${dpr}`;
+    // ----- time ruler -----: bgKey carries pxPerSec — zoom changes the
+    // ruler density and the grid spacing even when the canvas width stays
+    // at the viewport floor (empty project), so the cached layer must
+    // repaint on zoom, not only on size/tempo/track change.
+    const bgKey = `${w}x${h}|${this.tempo}|${this.tracks.length}|${this.pxPerSec}|${dpr}`;
     // Memory guard: only cache when the layer stays under ~128 MB of pixels.
     const cacheable = w * h * dpr * dpr <= 32_000_000;
     if (cacheable) {
@@ -472,6 +647,10 @@ export class TimelineView {
       this.bgKey = '';
       this.paintLanesAndGrid(ctx, w);
     }
+
+    // ----- time ruler -----: the yellow loop brace on the strip, per-frame
+    // (it follows drags live; the cached strip under it never changes).
+    if (braceRegion && braceRegion.end > braceRegion.start) this.drawLoopBrace(braceRegion);
 
     // Clips on top of the cached background.
     this.tracks.forEach((track, i) => {
@@ -528,8 +707,11 @@ export class TimelineView {
     const fillY = (v: number) => Math.round(v * sc) / sc;
     const lineY = (v: number) => (Math.round(v * sc) + 0.5) / sc;
     const lineX = (v: number) => (Math.round(v * sc) + 0.5) / sc;
+    // ----- time ruler -----: the strip paints into the SAME cached layer
+    // (it depends only on tempo/zoom/width/dpr — all in bgKey).
+    this.paintRuler(ctx, w, sc);
     this.tracks.forEach((_track, i) => {
-      const y = i * TRACK_HEIGHT;
+      const y = RULER_H + i * TRACK_HEIGHT;
       // Lane surface + divider.
       ctx.fillStyle = '#1e1e1e';
       ctx.fillRect(0, fillY(y + 1), w, TRACK_HEIGHT - 2);
@@ -553,13 +735,14 @@ export class TimelineView {
       }
     });
 
-    // ----- timeline grid -----: the region BELOW the last lane — the whole
-    // canvas on an empty project — carries the same zoom-adaptive bar/beat
-    // grid. The canvas area is never blank: empty space stays a visible,
-    // live drop target (the virtual new-track lane). The canvas background
-    // (#121212) is already painted underneath — only the lines go here.
-    const lanesH = this.tracks.length * TRACK_HEIGHT;
-    if (this.cssH > lanesH) {
+    // ----- timeline grid -----: the region BELOW the last lane — most of
+    // the canvas on an empty project — carries the same zoom-adaptive
+    // bar/beat grid. The canvas area below the ruler is never blank: empty
+    // space stays a visible, live drop target (the virtual new-track lane).
+    // The canvas background (#121212) is already painted underneath — only
+    // the lines go here.
+    const lanesTop = RULER_H + this.tracks.length * TRACK_HEIGHT;
+    if (this.cssH > lanesTop) {
       const beat = samplesPerBeat(this.tempo);
       const startBeat = Math.floor(this.xToSample(0) / beat);
       const endSample = this.xToSample(w);
@@ -567,12 +750,155 @@ export class TimelineView {
         const x = lineX(this.sampleToX(b * beat) + HEADER_WIDTH);
         ctx.strokeStyle = b % BEATS_PER_BAR === 0 ? '#333333' : '#262626';
         ctx.beginPath();
-        ctx.moveTo(x, fillY(lanesH + 2));
+        ctx.moveTo(x, fillY(lanesTop + 2));
         ctx.lineTo(x, lineY(this.cssH - 2));
         ctx.stroke();
       }
     }
   }
+
+  // ----- time ruler -----
+  /**
+   * The top time-ruler strip, painted into the cached background layer.
+   * PRIMARY bars·beats labels via pickRulerDivision (bar → beat → quarter
+   * as zoom deepens) with one-level-finer unlabeled ticks; SECONDARY m:ss
+   * labels smaller + dimmer along the top (BandLab pattern — secondary time
+   * always visible). All x positions go through sampleToX — the one
+   * transform, never duplicated.
+   */
+  private paintRuler(ctx: CanvasRenderingContext2D, w: number, sc: number): void {
+    const fillY = (v: number) => Math.round(v * sc) / sc;
+    const lineY = (v: number) => (Math.round(v * sc) + 0.5) / sc;
+    const lineX = (v: number) => (Math.round(v * sc) + 0.5) / sc;
+    // Strip surface + bottom border (distinct tone from the lanes below).
+    ctx.fillStyle = '#181818';
+    ctx.fillRect(0, 0, w, fillY(RULER_H));
+    ctx.strokeStyle = '#2a2a2a';
+    ctx.beginPath();
+    ctx.moveTo(0, lineY(RULER_H));
+    ctx.lineTo(w, lineY(RULER_H));
+    ctx.stroke();
+
+    const div = pickRulerDivision(this.pxPerSec, this.tempo);
+    const labelPx = (beats: number): number =>
+      (beats * samplesPerBeat(this.tempo) / SAMPLE_RATE) * this.pxPerSec;
+
+    // SECONDARY min:sec labels — smaller, dimmer, along the top of the
+    // strip, at their own wall-clock density. x reuses the one transform:
+    // second s sits at sampleToX(s * SAMPLE_RATE) = s * pxPerSec.
+    const secStep = pickSecondaryStepSec(this.pxPerSec);
+    ctx.font = '9px system-ui, sans-serif';
+    ctx.textBaseline = 'alphabetic';
+    for (let s = 0; ; s += secStep) {
+      const x = this.sampleToX(s * SAMPLE_RATE);
+      if (x > w - 1) break;
+      const lx = fillXPad(x);
+      if (lx + 30 < w) {
+        ctx.fillStyle = '#6f6f6f';
+        ctx.fillText(formatSecLabel(s), lx, 11);
+        ctx.fillStyle = '#333333';
+        ctx.fillRect(lineX(x), fillY(1), 1, fillY(3));
+      }
+      if (s > 3600 * 6) break; // paranoia bound (6 h of labels)
+    }
+
+    // PRIMARY labeled divisions: full-height lines + bars·beats labels.
+    const unitPx = labelPx(div.labelBeats);
+    const first = Math.max(0, Math.floor(this.xToSample(0) / (div.labelBeats * samplesPerBeat(this.tempo))));
+    for (let k = first; ; k++) {
+      const sample = k * div.labelBeats * samplesPerBeat(this.tempo);
+      const x = lineX(this.sampleToX(sample));
+      if (this.sampleToX(sample) > w - 1) break;
+      ctx.strokeStyle = '#3d3d3d';
+      ctx.beginPath();
+      ctx.moveTo(x, fillY(0));
+      ctx.lineTo(x, lineY(RULER_H));
+      ctx.stroke();
+      const text = rulerTickLabel(sample, this.tempo, div.label);
+      ctx.font = div.label === 'bar' ? '600 10px system-ui, sans-serif' : '10px system-ui, sans-serif';
+      ctx.fillStyle = div.label === 'bar' ? '#d4d4d4' : '#a8a8a8';
+      const tx = fillXPad(this.sampleToX(sample));
+      if (tx + ctx.measureText(text).width < w - 2) ctx.fillText(text, tx, RULER_H - 9);
+      if (unitPx <= 0 || k > first + 4096) break; // paranoia bound
+    }
+
+    // Sub ticks: one level finer than the labels (unlabeled, bottom-anchored).
+    if (div.tickBeats > 0) {
+      const tickLen = 5;
+      const firstTick = Math.max(0, Math.floor(this.xToSample(0) / (div.tickBeats * samplesPerBeat(this.tempo))));
+      for (let k = firstTick; ; k++) {
+        const sample = k * div.tickBeats * samplesPerBeat(this.tempo);
+        const px = this.sampleToX(sample);
+        if (px > w - 1) break;
+        // Skip positions that coincide with a labeled division line.
+        if ((k * div.tickBeats) % div.labelBeats !== 0) {
+          ctx.strokeStyle = '#4a4a4a';
+          ctx.beginPath();
+          ctx.moveTo(lineX(px), lineY(RULER_H - 1));
+          ctx.lineTo(lineX(px), lineY(RULER_H - 1 - tickLen));
+          ctx.stroke();
+        }
+        if (k > firstTick + 8192) break; // paranoia bound
+      }
+    }
+
+    /** Left pad so a label at x=0 is not clipped against the strip edge. */
+    function fillXPad(x: number): number {
+      return Math.round(x * sc) / sc + 4;
+    }
+  }
+
+  /**
+   * The loop brace on the ruler strip (research-doc yellow accent, W2b).
+   * Drawn per-frame over the cached strip: translucent band, solid end
+   * caps (the resize grabs) and grip notches. Brighter when the loop is
+   * enabled; dim-but-visible when a region exists while loop is off, so
+   * the ruler stays in sync with the loop checkbox state.
+   */
+  private drawLoopBrace(region: { start: number; end: number }): void {
+    const { ctx } = this;
+    const x0 = this.snapPx(this.sampleToX(region.start));
+    const x1 = this.snapPx(this.sampleToX(region.end));
+    if (x1 - x0 < 2) return;
+    const hot = this.loop.enabled;
+    const bandAlpha = hot ? 0.30 : 0.14;
+    const capColor = hot ? '#eab308' : '#8a7420';
+    ctx.fillStyle = `rgba(250, 204, 21, ${bandAlpha})`;
+    ctx.fillRect(x0, 0, x1 - x0, this.snapPx(RULER_H));
+    ctx.fillStyle = capColor;
+    ctx.fillRect(x0, 0, 2, this.snapPx(RULER_H));
+    ctx.fillRect(x1 - 2, 0, 2, this.snapPx(RULER_H));
+    // Grip notches: two hairlines inside each cap — the drag affordance.
+    ctx.strokeStyle = hot ? 'rgba(253, 230, 138, 0.9)' : 'rgba(202, 178, 90, 0.6)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const gx of [x0 + 5, x0 + 8, x1 - 8, x1 - 5]) {
+      ctx.moveTo(gx + 0.5, 8);
+      ctx.lineTo(gx + 0.5, RULER_H - 8);
+    }
+    ctx.stroke();
+  }
+
+  /** Read-only ruler snapshot for the headless probe hook (__oj.ruler). */
+  rulerInfo(): {
+    rulerH: number;
+    pxPerSec: number;
+    label: RulerUnit;
+    labelBeats: number;
+    tickBeats: number;
+    secStep: number;
+  } {
+    const div = pickRulerDivision(this.pxPerSec, this.tempo);
+    return {
+      rulerH: RULER_H,
+      pxPerSec: this.pxPerSec,
+      label: div.label,
+      labelBeats: div.labelBeats,
+      tickBeats: div.tickBeats,
+      secStep: pickSecondaryStepSec(this.pxPerSec),
+    };
+  }
+  // ----- end time ruler (paint + probe) -----
 
   // ----- recording-aware UI (paint; sibling cards: do not merge here) -----
 
@@ -590,9 +916,10 @@ export class TimelineView {
       // Hover and selection restore full visibility on non-armed lanes.
       if (i === live.track || i === this.hoverLane || i === selLane) continue;
       ctx.fillStyle = REC_DIM;
-      ctx.fillRect(0, i * TRACK_HEIGHT, w, TRACK_HEIGHT);
+      ctx.fillRect(0, RULER_H + i * TRACK_HEIGHT, w, TRACK_HEIGHT);
     }
-    const laneY = live.track * TRACK_HEIGHT;
+    // ----- time ruler -----: lane surfaces sit below the ruler strip.
+    const laneY = RULER_H + live.track * TRACK_HEIGHT;
     ctx.fillStyle = REC_RED_TINT;
     ctx.fillRect(0, laneY, w, Math.min(TRACK_HEIGHT, h - laneY));
     ctx.fillStyle = REC_RED_LINE;
@@ -674,7 +1001,8 @@ export class TimelineView {
   private clipRect(clip: Clip, trackIndex: number): { x: number; y: number; w: number; h: number } {
     return {
       x: this.sampleToX(clip.start),
-      y: trackIndex * TRACK_HEIGHT + 6,
+      // ----- time ruler -----: lanes start below the ruler strip.
+      y: RULER_H + trackIndex * TRACK_HEIGHT + 6,
       w: Math.max(2, (clipLength(clip) / SAMPLE_RATE) * this.pxPerSec),
       h: TRACK_HEIGHT - 2 * 6,
     };
@@ -1027,7 +1355,9 @@ export class TimelineView {
   }
 
   private hitTest(x: number, y: number): { track: number; clip: Clip } | null {
-    const trackIndex = Math.floor(y / TRACK_HEIGHT);
+    // ----- time ruler -----: y is canvas-relative — the strip is not a lane.
+    if (y < RULER_H) return null;
+    const trackIndex = Math.floor((y - RULER_H) / TRACK_HEIGHT);
     if (trackIndex < 0 || trackIndex >= this.tracks.length) return null;
     const sample = this.xToSample(x);
     for (const clip of this.tracks[trackIndex].clips) {
@@ -1087,15 +1417,42 @@ export class TimelineView {
   }
 
   private onPointerDown = (event: PointerEvent): void => {
+    const { x, y } = this.localXY(event);
+    const raw = this.xToSample(x);
+    // ----- time ruler -----: the strip owns its gestures (snap-aware click
+    // seek, scrub, brace create/move/resize). It takes precedence over the
+    // lane shift-drag path — the ruler has its own brace semantics, so
+    // shift adds nothing there.
+    if (y < RULER_H) {
+      const snapped = snapToGrid(raw, this.tempo, this.snap);
+      // Click = set playhead, snap-aware (card contract; lane seeks stay free).
+      this.cb.onSeek(Math.max(0, Math.round(snapped)));
+      const brace = this.loop.end > this.loop.start ? this.loop : null;
+      const intent = brace
+        ? rulerHitKind(x, this.sampleToX(brace.start), this.sampleToX(brace.end))
+        : 'new';
+      this.ruler = {
+        intent,
+        brace: null,
+        downX: x,
+        downSample: raw,
+        grabLen: brace ? brace.end - brace.start : 0,
+        grabOff: brace ? raw - brace.start : 0,
+        anchor: snapped,
+      };
+      this.canvas.style.cursor =
+        intent === 'brace-l' || intent === 'brace-r' ? 'ew-resize' : intent === 'brace-mid' ? 'grabbing' : '';
+      this.canvas.setPointerCapture(event.pointerId);
+      return;
+    }
     if (event.shiftKey) {
       // Shift-drag sets the loop region: anchor here, preview until release.
-      const sample = snapToGrid(this.xToSample(this.localXY(event).x), this.tempo, this.snap);
+      const sample = snapToGrid(raw, this.tempo, this.snap);
       this.loopDrag = { anchor: sample };
       this.loopPreview = { start: sample, end: sample };
       this.canvas.setPointerCapture(event.pointerId);
       return;
     }
-    const { x, y } = this.localXY(event);
     // Trim/fade handles of the selected clip take priority over move/seek.
     const zone = this.handleHit(x, y);
     if (zone) {
@@ -1136,6 +1493,54 @@ export class TimelineView {
   };
 
   private onPointerMove = (event: PointerEvent): void => {
+    // ----- time ruler -----: live ruler gesture — scrub + brace ops.
+    if (this.ruler) {
+      const r = this.ruler;
+      const { x } = this.localXY(event);
+      const raw = this.xToSample(x);
+      const snapped = Math.max(0, Math.round(snapToGrid(raw, this.tempo, this.snap)));
+      const dx = x - r.downX;
+      if (!r.brace) {
+        if (r.intent === 'new') {
+          // SCRUB: the playhead follows the cursor while held (live
+          // transport seeks, snap-aware — consistent with the click).
+          this.cb.onSeek(snapped);
+          if (Math.abs(dx) > RULER_DRAG_PX) {
+            // Drag > threshold opens loop-brace mode (BandLab pattern):
+            // anchored at the down point, scrubbing continues.
+            r.brace = 'brace-new';
+            this.loopPreview = { start: Math.min(r.anchor, snapped), end: Math.max(r.anchor, snapped) };
+          }
+          return;
+        }
+        // Brace zones: hold past the threshold before the brace op starts,
+        // so a plain click on the brace still seeks (predictable clicks).
+        if (Math.abs(dx) > RULER_DRAG_PX) {
+          r.brace = r.intent === 'brace-mid' ? 'brace-move' : (r.intent as 'brace-l' | 'brace-r');
+        } else {
+          return; // brace-zone drags never scrub (GarageBand cycle semantics)
+        }
+      }
+      if (r.brace === 'brace-new') {
+        this.cb.onSeek(snapped); // scrub continues through a new-brace drag
+        this.loopPreview = { start: Math.min(r.anchor, snapped), end: Math.max(r.anchor, snapped) };
+        return;
+      }
+      if (r.brace === 'brace-move') {
+        const start = Math.max(0, Math.round(snapToGrid(raw - r.grabOff, this.tempo, this.snap)));
+        this.loopPreview = { start, end: start + r.grabLen };
+        return;
+      }
+      const minLen = samplesPerBeat(this.tempo);
+      if (r.brace === 'brace-l') {
+        const start = Math.min(Math.max(0, snapped), this.loop.end - minLen);
+        this.loopPreview = { start, end: this.loop.end };
+      } else {
+        const end = Math.max(snapped, this.loop.start + minLen);
+        this.loopPreview = { start: this.loop.start, end };
+      }
+      return;
+    }
     if (this.loopDrag) {
       // Live loop-region preview; committed in onPointerUp.
       const sample = snapToGrid(this.xToSample(this.localXY(event).x), this.tempo, this.snap);
@@ -1151,7 +1556,20 @@ export class TimelineView {
       // the hovered lane (recording-aware UI: a hovered non-armed lane
       // stays at full opacity while another track records).
       const { x, y } = this.localXY(event);
-      this.hoverLane = Math.floor(y / TRACK_HEIGHT); // clamped in draw; sentinel ok
+      // ----- time ruler -----: over the strip the cursor mirrors the brace
+      // zones (resize edges / move middle); no lane hover on the strip.
+      if (y < RULER_H) {
+        this.hoverLane = null;
+        this.hoverKind = null;
+        const brace = this.loop.end > this.loop.start ? this.loop : null;
+        const zone = brace
+          ? rulerHitKind(x, this.sampleToX(brace.start), this.sampleToX(brace.end))
+          : 'new';
+        this.canvas.style.cursor =
+          zone === 'brace-l' || zone === 'brace-r' ? 'ew-resize' : zone === 'brace-mid' ? 'grab' : '';
+        return;
+      }
+      this.hoverLane = Math.floor((y - RULER_H) / TRACK_HEIGHT); // clamped in draw; sentinel ok
       // ----- trim/hidpi (founder): per-zone cursor + inflation state. -----
       this.hoverKind = this.handleHit(x, y);
       this.canvas.style.cursor = this.cursorFor(this.hoverKind);
@@ -1169,7 +1587,8 @@ export class TimelineView {
     const { clip, trackIndex } = loc;
     const kind = this.drag.kind;
     if (kind === 'clip') {
-      const trackIndex2 = Math.min(this.tracks.length - 1, Math.max(0, Math.floor(y / TRACK_HEIGHT)));
+      // ----- time ruler -----: y is canvas-relative (strip above lane 0).
+      const trackIndex2 = Math.min(this.tracks.length - 1, Math.max(0, Math.floor((y - RULER_H) / TRACK_HEIGHT)));
       const raw = this.xToSample(x) - this.drag.grabOffset;
       const newStart = snapToGrid(raw, this.tempo, this.snap);
       this.cb.onMoveClip(this.drag.fromTrack, this.drag.clipId, newStart, trackIndex2);
@@ -1203,6 +1622,22 @@ export class TimelineView {
   };
 
   private onPointerUp = (): void => {
+    // ----- time ruler -----: commit a ruler brace drag through the SAME
+    // onLoopRegion callback as the lane shift-drag (one Studio mutation,
+    // loop checkbox flips on). A click (brace === null) already seeked.
+    if (this.ruler) {
+      const r = this.ruler;
+      this.ruler = null;
+      this.canvas.style.cursor = '';
+      if (r.brace) {
+        const preview = this.loopPreview;
+        this.loopPreview = null;
+        if (preview && preview.end > preview.start) {
+          this.cb.onLoopRegion(Math.round(preview.start), Math.round(preview.end));
+        }
+      }
+      return;
+    }
     if (this.loopDrag) {
       const preview = this.loopPreview;
       this.loopDrag = null;

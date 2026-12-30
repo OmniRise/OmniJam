@@ -1,41 +1,46 @@
 /**
- * ----- timeline grid ----- (W2a): drop-target lane math + the empty-project
- * boot shape. Pure helpers — no DOM — so the ONE clamped drop helper family
- * is pinned here while the browser probe proves the rendered behavior.
+ * ----- timeline grid ----- (W2a) + ----- time ruler ----- (W2b): drop-target
+ * lane math + the empty-project boot shape. Pure helpers — no DOM — so the
+ * ONE clamped drop helper family is pinned here while the browser probe
+ * proves the rendered behavior. W2b: y is CANVAS-relative and the ruler
+ * strip (RULER_H) sits above lane 0, so every lane y is offset by RULER_H.
  */
 import { describe, expect, it } from 'vitest';
-import { TRACK_HEIGHT, dropLaneAt, resolveDropLane } from '../src/canvas/timeline.js';
+import { RULER_H, TRACK_HEIGHT, dropLaneAt, resolveDropLane } from '../src/canvas/timeline.js';
 import { makeInitialProject, MAX_TRACKS } from '../src/state/project.js';
 import { trackNameFromFile } from '../src/io/import.js';
 
-describe('dropLaneAt (the one clamp helper, extended)', () => {
-  it('resolves real lanes 0..count-1', () => {
+describe('dropLaneAt (the one clamp helper, ruler-aware)', () => {
+  it('resolves real lanes 0..count-1 (canvas y, ruler offset applied)', () => {
     const n = 2;
-    expect(dropLaneAt(0, n)).toBe(0);
-    expect(dropLaneAt(TRACK_HEIGHT - 1, n)).toBe(0);
-    expect(dropLaneAt(TRACK_HEIGHT, n)).toBe(1);
-    expect(dropLaneAt(TRACK_HEIGHT * 2 - 1, n)).toBe(1);
+    expect(dropLaneAt(RULER_H, n)).toBe(0);
+    expect(dropLaneAt(RULER_H + TRACK_HEIGHT - 1, n)).toBe(0);
+    expect(dropLaneAt(RULER_H + TRACK_HEIGHT, n)).toBe(1);
+    expect(dropLaneAt(RULER_H + TRACK_HEIGHT * 2 - 1, n)).toBe(1);
   });
 
   it('resolves empty space BELOW the last lane to the virtual new-track lane', () => {
     const n = 2;
-    expect(dropLaneAt(TRACK_HEIGHT * 2, n)).toBe(2);
-    expect(dropLaneAt(TRACK_HEIGHT * 5 + 30, n)).toBe(2);
+    expect(dropLaneAt(RULER_H + TRACK_HEIGHT * 2, n)).toBe(2);
+    expect(dropLaneAt(RULER_H + TRACK_HEIGHT * 5 + 30, n)).toBe(2);
   });
 
   it('resolves ANY y to lane 0 on a zero-track project', () => {
     expect(dropLaneAt(0, 0)).toBe(0);
-    expect(dropLaneAt(TRACK_HEIGHT * 3 + 17, 0)).toBe(0);
+    expect(dropLaneAt(RULER_H + TRACK_HEIGHT * 3 + 17, 0)).toBe(0);
   });
 
-  it('clamps negative y into lane 0 (synthetic drops fire at 0,0)', () => {
+  it('clamps negative y AND ruler-strip y into lane 0 (synthetic drops fire at 0,0)', () => {
     expect(dropLaneAt(-1, 2)).toBe(0);
     expect(dropLaneAt(-5000, 0)).toBe(0);
+    // W2b: a point inside the ruler strip is not a lane — clamps to lane 0.
+    expect(dropLaneAt(RULER_H - 1, 2)).toBe(0);
+    expect(dropLaneAt(RULER_H / 2, 0)).toBe(0);
   });
 
   it('a FULL project has no virtual lane (clamps to the last track)', () => {
-    expect(dropLaneAt(TRACK_HEIGHT * MAX_TRACKS + 5, MAX_TRACKS)).toBe(MAX_TRACKS - 1);
-    expect(dropLaneAt(TRACK_HEIGHT * MAX_TRACKS - 1, MAX_TRACKS)).toBe(MAX_TRACKS - 1);
+    expect(dropLaneAt(RULER_H + TRACK_HEIGHT * MAX_TRACKS + 5, MAX_TRACKS)).toBe(MAX_TRACKS - 1);
+    expect(dropLaneAt(RULER_H + TRACK_HEIGHT * MAX_TRACKS - 1, MAX_TRACKS)).toBe(MAX_TRACKS - 1);
   });
 });
 
