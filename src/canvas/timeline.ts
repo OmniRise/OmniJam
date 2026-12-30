@@ -26,6 +26,7 @@
 
 import {
   BEATS_PER_BAR,
+  MAX_TRACKS,
   SAMPLE_RATE,
   clampFadeMs,
   clampTrim,
@@ -43,6 +44,38 @@ import {
 } from '../state/project.js';
 
 export const TRACK_HEIGHT = 96;
+
+// ----- timeline grid -----
+/**
+ * Lane index for a timeline Y coordinate — THE one clamp helper for drop
+ * targeting (Studio's dropTargetAt is its only consumer). Real lanes
+ * resolve 0..count-1; empty space BELOW the last lane resolves to the
+ * VIRTUAL new-track lane (count), so a drop there creates a track and
+ * lands the clip in one gesture (Ableton/FL/Reaper pattern). A full
+ * project (count == MAX_TRACKS) has no virtual lane; negative or
+ * oversized y (synthetic drops fire at 0,0) clamps into range.
+ */
+export const dropLaneAt = (y: number, trackCount: number): number =>
+  Math.max(0, Math.min(Math.floor(y / TRACK_HEIGHT), trackCount < MAX_TRACKS ? trackCount : trackCount - 1));
+
+/**
+ * Drop-target resolution for a REQUESTED lane against the live track
+ * count: in-range lanes land as-is; the virtual lane (requested ===
+ * count) signals CREATE — the caller appends the track and the clip
+ * lands at `idx` on the NEW array; an out-of-range request degrades to
+ * the last existing track. Pure: Studio runs it INSIDE the project
+ * updater against the fresh track count, so create + land is one atomic
+ * 'import' history step (no stale-ref race between track and clip).
+ */
+export const resolveDropLane = (
+  requested: number,
+  trackCount: number,
+): { create: boolean; idx: number } => {
+  const req = Math.max(0, Math.min(Math.round(requested), MAX_TRACKS - 1));
+  if (req < trackCount) return { create: false, idx: req };
+  if (req === trackCount) return { create: true, idx: req };
+  return { create: false, idx: Math.max(0, trackCount - 1) };
+};
 /**
  * Offscreen clip bitmaps, keyed on the clip's PCM array identity. A clip
  * MOVE keeps the same PCM (cache hit — zero redraw cost); any clip edit
@@ -169,6 +202,16 @@ export class TimelineView {
   private raf = 0;
   /** Extra tail so the last clip never abuts the right edge. */
   private tailSecs = 2;
+  // ----- timeline grid -----
+  /** Visible arrange-area box (the wrap's viewport). The canvas never
+   * renders smaller than this, so the grid fills the whole canvas area —
+   * an empty project boots full-width full-height, and adding the first
+   * track keeps the transform (no re-layout jump). */
+  private viewportW = 0;
+  private viewportH = 0;
+  /** Watches the wrap's viewport box: grid fills the visible area, so a
+   * wrap resize (window, splitter) must re-fit the canvas. */
+  private ro: ResizeObserver | null = null;
   /** Cached lanes+grid background layer (repainted on size/tempo/track change). */
   private bg: HTMLCanvasElement | null = null;
   private bgKey = '';
@@ -199,6 +242,11 @@ export class TimelineView {
     this.canvas.addEventListener('pointermove', this.onPointerMove);
     this.canvas.addEventListener('pointerup', this.onPointerUp);
     this.canvas.addEventListener('pointerleave', this.onPointerLeave);
+    const wrap = this.canvas.parentElement;
+    if (wrap && typeof ResizeObserver === 'function') {
+      this.ro = new ResizeObserver(() => this.resize());
+      this.ro.observe(wrap);
+    }
     this.scheduleFrame();
   }
 
@@ -207,6 +255,8 @@ export class TimelineView {
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerup', this.onPointerUp);
     this.canvas.removeEventListener('pointerleave', this.onPointerLeave);
+    this.ro?.disconnect();
+    this.ro = null;
     cancelAnimationFrame(this.raf);
   }
 
@@ -285,15 +335,25 @@ export class TimelineView {
     // byte-for-byte the pre-recUI formula. -----
     if (this.live && this.live.length > 0) end = Math.max(end, this.live.start + this.live.length);
     const px = Math.ceil((end / SAMPLE_RATE + this.tailSecs) * this.pxPerSec);
-    if (!this.live || this.live.length <= 0) return px;
+    // ----- timeline grid -----: never narrower than the visible arrange
+    // area — the grid spans the whole canvas width at every zoom.
+    if (!this.live || this.live.length <= 0) return Math.max(px, this.viewportW);
     const step = Math.max(1, Math.ceil(this.pxPerSec * 2));
-    return Math.ceil(px / step) * step;
+    return Math.max(Math.ceil(px / step) * step, this.viewportW);
   }
 
   // ----- hidpi (founder) -----
   private resize(): void {
+    // ----- timeline grid -----: the grid fills the WHOLE visible arrange
+    // area — never narrower or shorter than the wrap's viewport. An empty
+    // project boots full-width full-height; adding the first track keeps
+    // the same transform (same pxPerSec, same bar spacing), so there is
+    // no re-layout jump — only a lane surface appearing in the top slot.
+    const wrap = this.canvas.parentElement;
+    this.viewportW = wrap ? wrap.clientWidth : 0;
+    this.viewportH = wrap ? wrap.clientHeight : 0;
     const w = Math.max(600, this.contentWidth());
-    const h = Math.max(TRACK_HEIGHT, this.tracks.length * TRACK_HEIGHT);
+    const h = Math.max(TRACK_HEIGHT, this.tracks.length * TRACK_HEIGHT, this.viewportH);
     const dpr = window.devicePixelRatio || 1;
     // Device-exact buffer: the backing store maps 1:1 onto the element's
     // device box (fractional CSS size). ceil(w*dpr) left the buffer up to 1
@@ -492,6 +552,26 @@ export class TimelineView {
         ctx.stroke();
       }
     });
+
+    // ----- timeline grid -----: the region BELOW the last lane — the whole
+    // canvas on an empty project — carries the same zoom-adaptive bar/beat
+    // grid. The canvas area is never blank: empty space stays a visible,
+    // live drop target (the virtual new-track lane). The canvas background
+    // (#121212) is already painted underneath — only the lines go here.
+    const lanesH = this.tracks.length * TRACK_HEIGHT;
+    if (this.cssH > lanesH) {
+      const beat = samplesPerBeat(this.tempo);
+      const startBeat = Math.floor(this.xToSample(0) / beat);
+      const endSample = this.xToSample(w);
+      for (let b = startBeat; b * beat <= endSample; b++) {
+        const x = lineX(this.sampleToX(b * beat) + HEADER_WIDTH);
+        ctx.strokeStyle = b % BEATS_PER_BAR === 0 ? '#333333' : '#262626';
+        ctx.beginPath();
+        ctx.moveTo(x, fillY(lanesH + 2));
+        ctx.lineTo(x, lineY(this.cssH - 2));
+        ctx.stroke();
+      }
+    }
   }
 
   // ----- recording-aware UI (paint; sibling cards: do not merge here) -----

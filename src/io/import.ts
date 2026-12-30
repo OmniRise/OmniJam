@@ -33,6 +33,18 @@ export function isAudioFile(file: { name: string; type: string }): boolean {
   return /\.(wav|mp3|ogg|oga|flac|m4a|aac|opus|webm)$/i.test(file.name);
 }
 
+// ----- timeline grid -----
+/**
+ * Track name derived from a dropped audio file (the clip keeps the full
+ * name WITH extension — decodeFile law; the track drops the extension).
+ * Falls back when the base is empty (a '.wav' drop) and caps the length.
+ */
+export function trackNameFromFile(fileName: string): string {
+  const base = fileName.replace(/\.[^.]+$/, '').trim();
+  if (base === '') return 'Imported';
+  return base.slice(0, 32);
+}
+
 /** True when a dropped file is a saved OmniJam project (open path, not import). */
 export function isProjectFile(file: { name: string; type: string }): boolean {
   return /\.omnijam$/i.test(file.name);

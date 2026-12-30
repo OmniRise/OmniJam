@@ -177,7 +177,12 @@ export const makeInitialProject = (): Project => ({
   countIn: true,
   loop: { enabled: false, start: 0, end: 0 },
   masterGain: 1,
-  tracks: [makeTrack('Track 1'), makeTrack('Track 2')],
+  // ----- timeline grid -----: brand-new sessions boot EMPTY (BandLab
+  // canvas-first): the full-width grid renders immediately over a
+  // zero-track canvas with a centered Add Track prompt, and a drop
+  // anywhere on the grid creates the first track + clip in one gesture.
+  // Saved projects (any track count) load unchanged.
+  tracks: [],
 });
 
 /** Samples per beat at the given tempo. */

@@ -4004,6 +4004,14 @@ footer.track-extra,
 .oj-drop-band { position: absolute; inset: 0; background: rgba(20, 184, 166, 0.12); border-top: 1px dashed rgba(20, 184, 166, 0.55); border-bottom: 1px dashed rgba(20, 184, 166, 0.55); }
 .oj-drop-line { position: absolute; top: -4px; bottom: -4px; width: 2px; background: #14b8a6; box-shadow: 0 0 8px rgba(20, 184, 166, 0.65); border-radius: 1px; }
 .oj-drop-chip { position: absolute; top: 50%; transform: translateY(-50%); background: #14b8a6; color: #06251f; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; white-space: nowrap; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4); }
+/* ----- timeline grid -----: zero-track empty state. The full-width grid
+   lives on the canvas underneath; the prompt centers over it and passes
+   pointer events through (canvas seek + OS drops keep working everywhere
+   except the button). The dragover state fades it so the drop hint reads. */
+.oj-empty-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; pointer-events: none; z-index: 3; }
+.oj-empty-add { pointer-events: auto; padding: 9px 22px; font-size: 14px; font-weight: 700; }
+.oj-empty-hint { color: #9a9a9a; font-size: 12px; }
+.oj-timeline-wrap.is-dragover .oj-empty-state { opacity: 0.35; }
 .oj-modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
 .oj-modal { width: min(680px, 100%); max-width: 100%; max-height: 90vh; overflow: auto; background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 12px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5); padding: 18px 18px 14px; }
 .oj-modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }

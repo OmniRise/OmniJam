@@ -18,6 +18,9 @@ import { makeInitialProject, makeTrack, type Project } from '../src/state/projec
 const snap = (masterGain: number): Project => {
   const p = makeInitialProject();
   p.masterGain = masterGain;
+  // ----- timeline grid -----: boot is ZERO-track now (empty-state canvas);
+  // this fixture carries one track so deep-copy/leak assertions can mutate it.
+  p.tracks = [makeTrack('t')];
   return p;
 };
 

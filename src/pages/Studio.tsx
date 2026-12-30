@@ -31,7 +31,7 @@ import {
   type Project,
   type Track,
 } from '../state/project.js';
-import { TimelineView, TRACK_HEIGHT } from '../canvas/timeline.js';
+import { TimelineView, TRACK_HEIGHT, dropLaneAt, resolveDropLane } from '../canvas/timeline.js';
 import { Segmented } from '../ui/Segmented.js';
 import { createStudioHost, type StudioHost } from '../audio/host-factory.js';
 import {
@@ -54,7 +54,7 @@ import {
   subscribeMicPermission,
   type InputDevice,
 } from '../audio/input.js';
-import { downmix, isAudioFile, splitDroppedFiles } from '../io/import.js';
+import { downmix, isAudioFile, splitDroppedFiles, trackNameFromFile } from '../io/import.js';
 import { ExportDialog } from './ExportDialog.js';
 import {
   canRedo,
@@ -1260,20 +1260,30 @@ export default function Studio() {
     return { name: file.name, pcm: downmix(buffer), duration: buffer.duration };
   };
 
-  /** Import one file onto a track at `start` (snapped). Returns null on failure. */
+  /** Import one file onto a track at `start` (snapped). Returns null on failure.
+   * ----- timeline grid -----: ONE mutation creates + lands. The updater runs
+   * against the FRESH project state (React updater queue order), so a drop on
+   * the VIRTUAL new-track lane (empty space below the last lane, or a fully
+   * empty canvas) appends the track — named from the file — and lands the clip
+   * in the same atomic 'import' history step: no stale-ref race, one undo for
+   * the whole gesture. The Import button on an empty project resolves the same
+   * way (selTrack 0 === the virtual first lane). */
   const importAudioFile = async (file: File, start: number, trackOverride?: number): Promise<number | null> => {
     try {
       setStatus(`Decoding ${file.name}…`);
       const { name, pcm, duration } = await decodeFile(file);
       const startSample = snapToGrid(start, projectRef.current.tempo, projectRef.current.snap);
-      const idx = Math.min(trackOverride ?? selTrack, projectRef.current.tracks.length - 1);
-      mutateTrack(
-        idx,
-        (t) => ({
-          ...t,
-          clips: [
-            ...t.clips,
-            {
+      const requested = trackOverride ?? selTrack;
+      const len0 = projectRef.current.tracks.length;
+      mutateProject((p) => {
+        const target = resolveDropLane(requested, p.tracks.length);
+        const tracks = target.create
+          ? [...p.tracks, makeTrack(trackNameFromFile(name))]
+          : p.tracks;
+        return {
+          ...p,
+          tracks: tracks.map((t, i) =>
+            i === target.idx ? { ...t, clips: [...t.clips, {
               id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
               name,
               start: startSample,
@@ -1283,12 +1293,17 @@ export default function Studio() {
               trimEnd: 0,
               fadeInMs: 0,
               fadeOutMs: 0,
-            },
-          ],
-        }),
-        'import',
-      );
-      setStatus(`Imported ${name} (${duration.toFixed(1)}s) → ${projectRef.current.tracks[idx]?.name ?? 'track'}`);
+            }] } : t,
+          ),
+        };
+      }, 'import');
+      // Label from the same resolution (projectRef is pre-commit here — the
+      // created track's name comes from the file, not the stale ref).
+      const target = resolveDropLane(requested, len0);
+      const label = target.create
+        ? trackNameFromFile(name)
+        : (projectRef.current.tracks[target.idx]?.name ?? 'track');
+      setStatus(`Imported ${name} (${duration.toFixed(1)}s) → ${label}`);
       return startSample + pcm.length;
     } catch (e: unknown) {
       const why = `${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB): ${String(e)}`;
@@ -1302,7 +1317,10 @@ export default function Studio() {
   };
 
   /** Drop zone: import every dropped audio file onto the track under the cursor,
-   * starting at the snapped bar/beat under the cursor. */
+   * starting at the snapped bar/beat under the cursor. ----- timeline grid
+   * -----: dropTrack may be the VIRTUAL new-track lane (empty space below the
+   * last lane, or a fully empty canvas) — passed through raw;
+   * importAudioFile resolves create + landing in ONE atomic step. */
   const onDropFiles = async (files: FileList, dropTrack: number, startSample: number): Promise<void> => {
     if (files.length === 0) {
       setStatus('Drop registered but no file reached the app — use the Import button');
@@ -1313,22 +1331,22 @@ export default function Studio() {
       setStatus(`Not an audio file: ${Array.from(files).map((f) => f.name).join(', ')}`);
       return;
     }
-    const idx = Math.min(dropTrack, projectRef.current.tracks.length - 1);
     let cursor: number | null = Math.max(0, startSample);
     for (const f of audio) {
       if (cursor === null) break;
-      cursor = await importAudioFile(f, cursor, idx);
+      cursor = await importAudioFile(f, cursor, dropTrack);
     }
   };
 
-  /** Track index + snapped start sample under a drop point (scroll-aware). */
+  /** Track index + snapped start sample under a drop point (scroll-aware).
+   * ----- timeline grid -----: the ONE clamped helper, extended — y beyond
+   * the last lane (any y with zero tracks) resolves to the VIRTUAL
+   * new-track lane via dropLaneAt; the hint renders at that lane and the
+   * drop creates the track + clip in one gesture. */
   const dropTargetAt = (wrap: HTMLElement, canvas: HTMLCanvasElement, clientX: number, clientY: number): { track: number; start: number; x: number } => {
     const rect = wrap.getBoundingClientRect();
     const y = clientY - rect.top + wrap.scrollTop;
-    const track = Math.max(
-      0,
-      Math.min(Math.floor(y / TRACK_HEIGHT), projectRef.current.tracks.length - 1),
-    );
+    const track = dropLaneAt(y, projectRef.current.tracks.length);
     const raw = timelineRef.current?.sampleForX(clientX - canvas.getBoundingClientRect().left) ?? 0;
     const start = Math.max(0, snapToGrid(raw, projectRef.current.tempo, projectRef.current.snap));
     return { track, start, x: timelineRef.current?.xForSample(start) ?? 0 };
@@ -1510,6 +1528,13 @@ export default function Studio() {
     if (!host?.ready) return;
     if (recRef.current) {
       await stopRec();
+      return;
+    }
+    // ----- timeline grid -----: no track to arm — say so instead of
+    // recording into a void take (the landing would target index -1 and
+    // silently drop the capture).
+    if (projectRef.current.tracks.length === 0) {
+      setStatus('Add a track first — recording needs an armed track');
       return;
     }
     let idx = projectRef.current.tracks.findIndex((t) => t.armed);
@@ -2168,6 +2193,19 @@ export default function Studio() {
               >
                 {dropHint.name}
               </span>
+            </div>
+          )}
+          {/* ----- timeline grid -----: zero-track empty state — the grid is
+              already under it (full-width full-height canvas); the prompt
+              centers over it. Container passes pointer events through so
+              canvas click-to-seek and OS drops keep working everywhere
+              except the button itself. */}
+          {project.tracks.length === 0 && (
+            <div className="oj-empty-state">
+              <button className="oj-btn oj-btn-accent oj-empty-add" onClick={addTrack}>
+                + Add Track
+              </button>
+              <span className="oj-empty-hint">Drop an audio file anywhere on the grid — it becomes your first track.</span>
             </div>
           )}
         </div>

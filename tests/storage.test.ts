@@ -136,7 +136,9 @@ function projectWithClips(): Project {
     armed: true,
     clips: [{ id: 'clip-x', name: 'take-1.wav', start: 4800, pcm, gain: 1, trimStart: 0, trimEnd: 0, fadeInMs: 0, fadeOutMs: 0 }],
   };
-  return { ...base, tempo: 96, masterGain: 0.8, tracks: [track, { ...base.tracks[1]! }] };
+  // ----- timeline grid -----: makeInitialProject boots ZERO tracks now
+  // (empty-state canvas), so this fixture builds both tracks itself.
+  return { ...base, tempo: 96, masterGain: 0.8, tracks: [track, makeTrack('Track 2')] };
 }
 
 /* ------------------------------------------------------------------ tests */
