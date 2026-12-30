@@ -1,6 +1,6 @@
 [package]
 name = "omnijam"
-version = "0.2.5"
+version = "0.2.6"
 description = "OmniJam Studio: free multi-track DAW with a Rust WebAssembly audio core"
 edition = "2021"
 

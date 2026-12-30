@@ -1,5 +1,12 @@
 # OmniJam changelog
 
+## v0.2.6-desktop (2026-12-30)
+- Keyboard QoL: S splits at the playhead, Ctrl+D duplicates at the snapped right edge (chains, pooled takes graduate), G toggles snap off/last-used, L toggles loop, H / Shift+H / + / − zoom anchored on the playhead — every key undoable.
+- Export presets: Master WAV 48k/24, Stems WAV, MP3 320 chips + a persisted 'Last used' preset; preset export is bit-identical to the same settings applied manually.
+- Autosave hardening: autosave never writes during a take (flushes once on stop), write failures surface once (not every 5s), beforeunload warns only with unsaved changes, and the boot banner states the recovery gap ('Autosave from N — Open or Discard') with a working Discard.
+- Recording depth: per-track monitor is now Off / Auto / In on native ('In' audible even between takes; web keeps the safe Auto-only chain), with a first-time dismissible headphones warning.
+- Latency panel (native): round-trip estimate readout, ±500 ms manual offset, and an in-app loopback test helper (measures on your live input+output pair, ± one audio block; applies to the next take).
+
 ## v0.2.5-desktop (2026-12-30)
 - Recording UX: armed tracks glow red (head, record button, lane accent); plain click arms exclusively, Ctrl+click arms multiple.
 - Per-track self-monitor (input monitoring) — first-class on both backends: native mixes the armed input into the output through a MonitorBus (honest refusal on input/output rate mismatch), web keeps a safe live monitor chain; ON = hear yourself while armed + recording; headphones warning on enable.
