@@ -106,6 +106,14 @@ export interface StudioHost {
   dispose(): void;
 
   // ----- native-only extras -----
+  /**
+   * ----- record ux 1 ----- Awaitable self-monitor set (native only).
+   * Resolves with the REAL gate state: active = the bus is live right now
+   * (Auto mapping: audible while a take captures), note = honest reason
+   * when it cannot go live. The web host's setMonitor above IS the live
+   * chain, so it does not implement this.
+   */
+  setMonitorState?(on: boolean): Promise<{ active: boolean; note: string }>;
   /** Enumerated output devices ('' = System default first), native ids are names. */
   listOutputs?(): Promise<OutputDevice[]>;
   listInputs?(): Promise<InputDevice[]>;

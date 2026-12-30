@@ -90,6 +90,13 @@ interface DisarmJson {
   peaks: number[];
   bucketSamples: number;
 }
+/** ----- record ux 1 ----- audio_set_monitor reply: the REAL bus gate. */
+interface MonitorJson {
+  /** True when the bus is LIVE right now (wanted + capturing + rates ok). */
+  active: boolean;
+  /** '' when exact; else the reason monitoring cannot go live. */
+  note: string;
+}
 
 /** The transport surface native-host needs from the Rust audio bridge. */
 export interface NativeRpc {
@@ -123,6 +130,8 @@ export interface NativeRpc {
   disarmInput(projectRate: number): Promise<DisarmJson>;
   takePcm(id: string): Promise<string>;
   closeInput(): Promise<void>;
+  /** ----- record ux 1 ----- Self-monitor intent; reply = the REAL gate. */
+  setMonitor(on: boolean): Promise<MonitorJson>;
   roundTrip(): Promise<{ estimateMs: number }>;
   /**
    * Subscribe to the Rust-pushed position/capture events (the perf bridge).
@@ -166,6 +175,7 @@ export function defaultRpc(): NativeRpc {
     disarmInput: (projectRate) => call<DisarmJson>('audio_disarm_input', { projectRate }),
     takePcm: (id) => call<string>('audio_take_pcm', { id }),
     closeInput: () => call<void>('audio_close_input'),
+    setMonitor: (on) => call<MonitorJson>('audio_set_monitor', { on }),
     roundTrip: () => call<{ estimateMs: number }>('audio_round_trip'),
     subscribe: async (handlers) => {
       try {
@@ -281,6 +291,11 @@ export class NativeAudioHost implements StudioHost {
   private lastBucketPeak = 0;
   private recOffset = 0;
   private monitorWanted = false;
+  // ----- record ux 1 ----- the REAL bus gate, refreshed by every setMonitor
+  // reply: active = wanted AND a take capturing AND device rates matching.
+  private monitorLive = false;
+  /** Honest unavailability reason from the last setMonitor reply ('' = none). */
+  private monitorNote = '';
   /** Opened input shape (format ladder outcome) for honest status lines. */
   private inputFormat = '';
   private inputChannels = 0;
@@ -669,9 +684,35 @@ export class NativeAudioHost implements StudioHost {
   }
 
   setMonitor(on: boolean): void {
-    // Native capture has no WebAudio monitor chain; Studio surfaces the
-    // honest note. Recorded takes are unaffected.
+    // Fire-and-forget form (StudioHost contract). The awaitable twin below
+    // returns the REAL gate so the UI can surface honest degradation.
     this.monitorWanted = on;
+    this.fire(
+      this.rpc.setMonitor(on).then((res) => {
+        this.monitorLive = res.active;
+        this.monitorNote = res.note;
+      }),
+    );
+  }
+
+  /**
+   * ----- record ux 1 ----- Awaitable self-monitor set: resolves with the
+   * Rust gate state (active = bus live right now) plus an honest note when
+   * monitoring cannot go live (rate mismatch / missing stream). The Auto
+   * mapping (audible only while a take captures) is enforced Rust-side —
+   * takes record with or without monitoring, identically.
+   */
+  async setMonitorState(on: boolean): Promise<{ active: boolean; note: string }> {
+    this.monitorWanted = on;
+    const res = await this.rpc.setMonitor(on);
+    this.monitorLive = res.active;
+    this.monitorNote = res.note;
+    return { active: res.active, note: res.note };
+  }
+
+  /** Last known gate state + note (diagnostics). */
+  monitorState(): { active: boolean; note: string } {
+    return { active: this.monitorLive, note: this.monitorNote };
   }
 
   get monitorWantedFlag(): boolean {
@@ -698,7 +739,10 @@ export class NativeAudioHost implements StudioHost {
       chunks: this.captureEvents,
       ctxState: 'native',
       mic: this.inputOpen,
-      monitorConnected: false,
+      // ----- record ux 1 ----- honest: the bus is live only while the
+      // Rust gate says so AND this session is actually capturing (the
+      // Rust-side armed flag flips between takes; this mirrors it).
+      monitorConnected: this.monitorLive && this.armed,
       offsetSamples: this.recOffset,
       meter: this.armed || this.inputOpen,
       inputDeviceId: this.inputId,

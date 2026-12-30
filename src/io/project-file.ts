@@ -22,6 +22,7 @@ import {
   SAMPLE_RATE,
   sanitizeClipTiming,
   snapModeFrom,
+  countInBarsFrom,
   type Clip,
   type LoopRegion,
   type Project,
@@ -64,6 +65,12 @@ export interface SerializedTrack {
   clips: SerializedClip[];
   /** Comping pool. Absent on files written before takes (v1) — reads as none. */
   takes?: SerializedClip[];
+  /**
+   * ----- record ux 1 ----- Per-track self-monitor flag (Auto mapping).
+   * Additive: absent on older files — reads as OFF. Unknown-field readers
+   * (older builds) ignore it, so new files stay loadable there too.
+   */
+  monitor?: boolean;
 }
 
 export interface SerializedProject {
@@ -71,7 +78,12 @@ export interface SerializedProject {
   /** v2+ writes a SnapMode; v1 files carry a boolean — accepted on read. */
   snap: SnapMode | boolean;
   click: boolean;
-  countIn: boolean;
+  /** Legacy boolean count-in (true = 1 bar). New files still write it so
+   * pre-W3b builds keep reading our files; readers accept either field. */
+  countIn?: boolean;
+  /** Count-in length in bars, 0|1|2 (record ux 2). Absent on pre-W3b
+   * files — migrated from the boolean by countInBarsFrom. */
+  countInBars?: number;
   masterGain: number;
   loop: LoopRegion;
   tracks: SerializedTrack[];
@@ -194,6 +206,8 @@ export function serializeProject(project: Project): OmnijamFile {
     mute: t.mute,
     solo: t.solo,
     armed: t.armed,
+    // ----- record ux 1 ----- explicit false keeps older readers shape-clean.
+    monitor: t.monitor === true,
     fx: { ...t.fx },
     clips: t.clips.map(serializeClip),
     takes: t.takes.map(serializeClip),
@@ -205,7 +219,10 @@ export function serializeProject(project: Project): OmnijamFile {
       tempo: project.tempo,
       snap: project.snap,
       click: project.click,
-      countIn: project.countIn,
+      // record ux 2: BOTH fields — the legacy boolean keeps pre-W3b builds
+      // able to read our files, countInBars is the new truth (0|1|2).
+      countIn: project.countInBars > 0,
+      countInBars: project.countInBars,
       masterGain: project.masterGain,
       loop: { ...project.loop },
       tracks,
@@ -374,7 +391,10 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
     !isNum(proj.tempo) ||
     !(typeof proj.snap === 'boolean' || proj.snap === 'off' || proj.snap === 'beat' || proj.snap === 'bar') ||
     !isBool(proj.click) ||
-    !isBool(proj.countIn) ||
+    // record ux 2: legacy boolean OR the bar-count field (0|1|2) — at least
+    // one must be valid; unknown/corrupt values fail the file honestly.
+    (!isBool(proj.countIn) &&
+      !(isNum(proj.countInBars) && (proj.countInBars === 0 || proj.countInBars === 1 || proj.countInBars === 2))) ||
     !isNum(proj.masterGain)
   ) {
     return fail('shape', `Corrupt .omnijam file${label}: project settings are incomplete.`);
@@ -479,6 +499,8 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       mute: t.mute,
       solo: t.solo,
       armed: t.armed,
+      // ----- record ux 1 ----- additive: absent/invalid reads as OFF.
+      monitor: t.monitor === true,
       fx,
       clips: parsedClips.clips,
       takes,
@@ -492,7 +514,9 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       // Boolean (v1) → mode migration; corrupt values already rejected above.
       snap: snapModeFrom(proj.snap),
       click: proj.click,
-      countIn: proj.countIn,
+      // Boolean (pre-W3b) → bar-count migration; corrupt values already
+      // rejected above. countInBars wins when present.
+      countInBars: countInBarsFrom(proj.countInBars ?? proj.countIn),
       masterGain: clampNum(proj.masterGain, 1, 0, 4),
       loop: {
         enabled: loop.enabled,

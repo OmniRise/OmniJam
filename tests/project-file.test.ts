@@ -48,7 +48,7 @@ function sampleProject(): Project {
     tempo: 96,
     snap: 'off',
     click: true,
-    countIn: false,
+    countInBars: 0,
     masterGain: 0.8,
     loop: { enabled: true, start: 4800, end: 192_000 },
     tracks: [t1, t2],
@@ -71,13 +71,13 @@ function roundTrip(project: Project): Project {
 }
 
 describe('project-file round trip', () => {
-  it('restores tracks, clips, fx, loop, tempo, snap, click, countIn, masterGain exactly', () => {
+  it('restores tracks, clips, fx, loop, tempo, snap, click, countInBars, masterGain exactly', () => {
     const before = sampleProject();
     const after = roundTrip(before);
     expect(after.tempo).toBe(before.tempo);
     expect(after.snap).toBe(before.snap);
     expect(after.click).toBe(before.click);
-    expect(after.countIn).toBe(before.countIn);
+    expect(after.countInBars).toBe(before.countInBars);
     expect(after.masterGain).toBe(before.masterGain);
     expect(after.loop).toEqual(before.loop);
     expect(after.tracks.length).toBe(before.tracks.length);
@@ -343,7 +343,7 @@ describe('takes pool on disk (additive round trip)', () => {
       tempo: 120,
       snap: 'beat',
       click: false,
-      countIn: false,
+      countInBars: 0,
       loop: { enabled: false, start: 0, end: 0 },
       masterGain: 1,
       tracks: [t],

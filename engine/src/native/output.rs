@@ -49,6 +49,13 @@ pub struct OutputCore {
     offline: bool,
     source_pushed: u64,
     source_cap: u64,
+    /// ----- record ux 1 ----- Self-monitor bus (native input monitoring).
+    /// `None` until the shell attaches one; the device callback mixes queued
+    /// mic frames into EVERY rendered block at the tail of
+    /// `render_device_block`, so monitoring works with the transport rolling
+    /// or parked (audibility is gated capture-side, not transport-side).
+    /// Offline test paths never attach one — export math is untouched.
+    monitor: Option<super::monitor::MonitorBus>,
 }
 
 impl OutputCore {
@@ -73,7 +80,19 @@ impl OutputCore {
             offline: false,
             source_pushed: 0,
             source_cap: 0,
+            monitor: None,
         }
+    }
+
+    /// ----- record ux 1 ----- Attach the shared self-monitor bus (the same
+    /// Arc the input core feeds). Idempotent: a re-attach replaces the bus.
+    pub fn attach_monitor(&mut self, bus: super::monitor::MonitorBus) {
+        self.monitor = Some(bus);
+    }
+
+    /// The attached monitor bus, if any (shell diagnostics).
+    pub fn monitor_bus(&self) -> Option<&super::monitor::MonitorBus> {
+        self.monitor.as_ref()
     }
 
     /// Engine access for the shell: transport (`play_from`/`pause`), params,
@@ -133,6 +152,13 @@ impl OutputCore {
             self.render_graph_block();
         }
         self.device_frames_written += got as u64;
+        // ----- record ux 1 ----- Self-monitor tail: queued mic frames mix
+        // into the FULL requested block — silent (parked transport) blocks
+        // included, because audibility is gated capture-side (Auto mapping),
+        // not transport-side. Inactive/absent bus mixes nothing.
+        if let Some(bus) = &self.monitor {
+            bus.mix_into(&mut out[..want * 2]);
+        }
         got
     }
 
@@ -716,4 +742,54 @@ pub fn open_output_stream(
         device_rate,
         buffer_frames,
     })
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    // ----- record ux 1 ----- the output-side monitor mix, hardware-free:
+    // `render_device_block` is THE callback math, so feeding device-sized
+    // buffers directly proves the exact behavior the cpal callback gets.
+    use super::*;
+    use crate::wasm_api::Engine;
+
+    fn fresh_core() -> OutputCore {
+        let engine = Engine::new(48_000.0, 2, 128);
+        OutputCore::new(engine, 48_000)
+    }
+
+    #[test]
+    fn queued_frames_mix_into_rendered_device_blocks() {
+        let bus = super::super::monitor::MonitorBus::new();
+        bus.set_active(true);
+        bus.push_mono(0.25);
+        bus.push_mono(-0.5);
+        let mut c = fresh_core();
+        c.attach_monitor(bus);
+        // Paused engine renders silence; the only nonzero content is the
+        // monitor mix (mic centered across both channels).
+        let mut out = vec![0.0f32; 128 * 2];
+        c.render_device_block(&mut out);
+        assert!((out[0] - 0.25).abs() < 1e-6 && (out[1] - 0.25).abs() < 1e-6);
+        assert!((out[2] + 0.5).abs() < 1e-6 && (out[3] + 0.5).abs() < 1e-6);
+        // Queue drained by exactly the block's frame count: shortfall after
+        // frame 2 zero-fills (stay silent, never block the callback).
+        assert!(out[4..].iter().all(|v| v.abs() < 1e-6));
+    }
+
+    #[test]
+    fn inactive_or_missing_bus_leaves_render_untouched() {
+        // No bus attached (every offline/export path): baseline silence.
+        let mut c = fresh_core();
+        let mut out = vec![0.0f32; 128 * 2];
+        c.render_device_block(&mut out);
+        assert!(out.iter().all(|v| v.abs() < 1e-6));
+
+        // Bus attached but never activated: queued pushes drop, mix is nil.
+        let bus = super::super::monitor::MonitorBus::new();
+        bus.push_mono(0.9);
+        c.attach_monitor(bus);
+        let mut out2 = vec![0.0f32; 128 * 2];
+        c.render_device_block(&mut out2);
+        assert!(out2.iter().all(|v| v.abs() < 1e-6));
+    }
 }

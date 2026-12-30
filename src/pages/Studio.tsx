@@ -2,13 +2,17 @@ import { useEffect, useRef, useState } from 'react';
 import type { JSX, RefObject } from 'react';
 import {
   activeTakeOf,
+  anyArmedMonitor,
   clampFadeMs,
-  clipLength,
   clipOverlapsSpan,
   clampTrim,
+  countInBarsFrom,
+  countInBarsRemaining,
+  countInTrim,
   deleteTake,
   engineClipsOf,
   evictTakeByClipId,
+  formatCountIn,
   formatElapsed,
   formatPosition,
   landRecording,
@@ -20,7 +24,6 @@ import {
   promoteTake,
   reconcileTakes,
   SAMPLE_RATE,
-  samplesPerBar,
   sameClipList,
   snapToGrid,
   splitClipAt,
@@ -184,8 +187,10 @@ export default function Studio() {
   const [fxOpen, setFxOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [recording, setRecording] = useState(false);
-  /** Desired input-monitor state; the engine only wires it during an active recording. */
-  const [monitorOn, setMonitorOn] = useState(false);
+  // ----- record ux 1 ----- per-track self-monitor lives IN the project
+  // (Track.monitor, Auto mapping: audible while armed+recording) — no
+  // component-level flag. After every arm/monitor mutation the EFFECTIVE
+  // state (any armed track wants it) is pushed to the host via pushMonitor.
   const [dragOver, setDragOver] = useState(false);
   const [dropHint, setDropHint] = useState<{ track: number; x: number; name: string } | null>(null);
   const [status, setStatus] = useState('Loading engine…');
@@ -513,7 +518,18 @@ export default function Studio() {
         }
         timelineRef.current?.setPosition(pos, isPlaying);
         if (posLabelRef.current) {
-          posLabelRef.current.textContent = formatPosition(pos, project.tempo);
+          // ----- record ux 2 -----: during a count-in the transport reads
+          // as a NEGATIVE bars·beats·sixteenths countdown toward the capture
+          // downbeat (Ableton pattern). The engine clock cannot run negative
+          // (position() is a non-negative sample counter, seeks clamp at 0),
+          // so this is UI-computed over the SAME window the trim cuts —
+          // formatCountIn returns '' once the capture starts, and the
+          // regular m:ss.d position resumes.
+          const cin =
+            recRef.current && recInfoRef.current
+              ? formatCountIn(pos, recInfoRef.current.startPos, recInfoRef.current.trim, project.tempo)
+              : '';
+          posLabelRef.current.textContent = cin !== '' ? cin : formatPosition(pos, project.tempo);
         }
         // Live take visibility: the region anchor is takeStartSample — the
         // SAME computation the landing uses — so the drawn region hands off
@@ -532,8 +548,15 @@ export default function Studio() {
             peakOffset: Math.floor(info.trim / cap.bucketSamples),
           });
           if (recReadoutRef.current) {
+            // ----- record ux 2 -----: bars REMAINING during the count-in
+            // (honest fallback alongside the negative transport readout —
+            // the engine clock itself stays non-negative).
             recReadoutRef.current.textContent =
-              landed > 0 ? `● ${formatElapsed(landed)}` : '● count-in';
+              landed > 0
+                ? `● ${formatElapsed(landed)}`
+                : info.trim > 0
+                  ? `● count-in ${countInBarsRemaining(pos, info.startPos, info.trim, project.tempo)}`
+                  : '● count-in';
           }
         } else {
           timelineRef.current?.setLiveTake(null);
@@ -621,6 +644,10 @@ export default function Studio() {
       onSelect: (clipId) => setSelectedClipId(clipId),
       onLoopRegion: (start, end) =>
         mutateProject((p) => ({ ...p, loop: { ...p.loop, enabled: true, start, end } }), 'loop'),
+      // ----- record ux 2 -----: comping sub-lane rows (canvas) ride the
+      // SAME take actions as the old popover — one promote/delete path.
+      onPromoteTake: (idx, takeId) => promoteTakeAction(idx, takeId),
+      onDeleteTake: (idx, takeId) => deleteTakeAction(idx, takeId),
     });
     timelineRef.current = view;
     return () => {
@@ -729,6 +756,11 @@ export default function Studio() {
       // ----- time ruler -----: read-only ruler snapshot (density picker
       // output + zoom) for the W2b headless probe.
       ruler: () => timelineRef.current?.rulerInfo() ?? null,
+      // ----- record ux 2 -----: read-only comping sub-lane snapshot
+      // (zone geometry + per-row name/active/delete-x) for the W3b probe.
+      takeLane: () => timelineRef.current?.takeLaneInfo() ?? null,
+      hitInfo: (x: number, y: number) => timelineRef.current?.hitInfo(x, y) ?? null,
+      __ojDbg: true,
       inject: (p: Project) => {
         applyRestoredProject(p, 'probe');
       },
@@ -803,6 +835,26 @@ export default function Studio() {
       }),
       actionKey,
     );
+  };
+
+  // ----- record ux 1 ----- Push the EFFECTIVE monitor state (any armed
+  // track wants monitoring) to the host. Native answers with the REAL gate
+  // via the awaitable setMonitorState — a refusal (rate mismatch / no
+  // stream) surfaces verbatim in the status line instead of pretending.
+  // Web has no setMonitorState: host.setMonitor IS the live WebAudio chain.
+  const pushMonitor = (on: boolean): void => {
+    const host = hostRef.current;
+    if (!host) return;
+    if (host.setMonitorState) {
+      void host
+        .setMonitorState(on)
+        .then((res) => {
+          if (res.note !== '') setStatus(`Monitoring ${on ? 'ON' : 'OFF'} — unavailable: ${res.note}`);
+        })
+        .catch((e: unknown) => console.warn(`omnijam monitor: ${String(e)}`));
+    } else {
+      host.setMonitor(on);
+    }
   };
 
   const moveClip = (clipId: string, fromIdx: number, toIdx: number, newStart: number): void => {
@@ -908,18 +960,14 @@ export default function Studio() {
     return () => document.removeEventListener('mousedown', onDoc);
   }, [menu]);
 
-  // Click outside the takes lane (or its badge) closes it. Badge keeps its
-  // own stopPropagation on click, so this never re-toggles in one gesture.
+  // ----- record ux 2 -----: the takes badge toggles the comping sub-lane
+  // zone rendered by the timeline canvas (research doc take lanes — show/
+  // hide, names, active promoted, click-to-promote, per-row × delete).
+  // Mirrored into the canvas on every change so the canvas owns zero state.
+  // (The old DOM popover is gone — the lane IS the comping surface now.)
   useEffect(() => {
-    if (takesOpenIdx === null) return;
-    const onDoc = (e: MouseEvent): void => {
-      const el = e.target instanceof Element ? e.target : null;
-      if (el && (el.closest('.oj-takes-pop') || el.closest('.oj-takes-badge'))) return;
-      setTakesOpenIdx(null);
-    };
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, [takesOpenIdx]);
+    timelineRef.current?.setTakesOpen(takesOpenIdx);
+  }, [takesOpenIdx, project.tracks.length]);
 
   /** Replace the whole live project with a restored one (slot or file). */
   const applyRestoredProject = (p: Project, label: string): void => {
@@ -1546,10 +1594,12 @@ export default function Studio() {
       mutateTrack(idx, (t) => ({ ...t, armed: true }), 'track-arm');
     }
     const startPos = Math.max(0, Math.floor(posRef.current));
-    const trim = projectRef.current.countIn ? samplesPerBar(projectRef.current.tempo) : 0;
+    // ----- record ux 2 -----: trim generalizes to the configured bar count
+    // (countInTrim — the ONE trim source; was hardcoded to one bar).
+    const trim = countInTrim(projectRef.current.countInBars, projectRef.current.tempo);
     recInfoRef.current = { idx, startPos, trim };
     setRecording(true);
-    setStatus(trim > 0 ? 'Recording (count-in click)…' : 'Recording…');
+    setStatus(trim > 0 ? `Recording (count-in: ${projectRef.current.countInBars} bar${projectRef.current.countInBars > 1 ? 's' : ''} of click)…` : 'Recording…');
     host.setSuppressAutoStop(true);
     // ----- input picker (In) -----
     // The picked device travels with the take. getUserMedia applies it
@@ -1583,9 +1633,15 @@ export default function Studio() {
       // that it is applied. ms via the live SAMPLE_RATE binding (= ctx.sampleRate).
       const latMs = Math.round((host.latencyOffsetSamples / SAMPLE_RATE) * 1000);
       const latLabel = latencyMs === 'auto' ? `auto (${latMs}ms)` : `${latencyMs}ms`;
-      const recStatus = trim > 0 ? 'Recording (count-in click)…' : 'Recording…';
+      const recStatus =
+        trim > 0
+          ? `Recording (count-in: ${projectRef.current.countInBars} bar${projectRef.current.countInBars > 1 ? 's' : ''} of click)…`
+          : 'Recording…';
       const fallbackNote = fellBack ? ' · Requested mic unavailable — using System default' : '';
       setStatus(`${recStatus}${fallbackNote} · latency offset: ${latLabel}`);
+      // ----- record ux 1 ----- the native round-trip estimate refreshes at
+      // arm (the input buffer now contributes) — keep the readout in step.
+      if (host.isNative) setNativeEstMs(host.roundTripEstMs?.() ?? null);
     } catch (e: unknown) {
       host.setSuppressAutoStop(false);
       setRecording(false);
@@ -1602,6 +1658,12 @@ export default function Studio() {
       }
       return;
     }
+    // ----- record ux 2 -----: METRONOME INTEGRATION (BandLab pattern). The
+    // count-in ALWAYS sounds the click, independent of the playback
+    // metronome toggle — setClick(true) here even when project.click is
+    // false. The push effect never touches click while recRef is set (the
+    // record flow owns the transport state mid-take), and stopRec restores
+    // projectRef.current.click exactly.
     host.setClick(true, 0.7);
     host.play(startPos);
   };
@@ -1738,6 +1800,9 @@ export default function Studio() {
 
   const projectLen = projectLength(project.tracks, project.tempo);
   const selTrackData = project.tracks[Math.min(selTrack, project.tracks.length - 1)];
+  // ----- record ux 1 ----- any armed track: the transport record button
+  // shows the hot (ready-to-record) state while true and not recording.
+  const anyArmed = project.tracks.some((t) => t.armed);
 
   // ----- clip inspector (per-clip gain) -----
   // The selected clip resolved against the LIVE project (it may sit on any
@@ -1991,7 +2056,7 @@ export default function Studio() {
           {project.tracks.map((t, i) => (
             <div key={t.id} className="oj-track-head-wrap">
               <div
-                className={`oj-track-head${i === selTrack ? ' is-selected' : ''}${
+                className={`oj-track-head${i === selTrack ? ' is-selected' : ''}${t.armed ? ' is-armed' : ''}${
                   recording && recInfoRef.current?.idx === i ? ' is-recording' : ''
                 }`}
                 style={{ height: TRACK_HEIGHT }}
@@ -2038,39 +2103,72 @@ export default function Studio() {
                 >
                   S
                 </button>
+                {/* ----- record ux 1 ----- arm = the record-enable affordance
+                    (research doc §3: armed head glows red, record button
+                    unmistakable). Plain click = EXCLUSIVE arm (BandLab/
+                    GarageBand single-focus); Ctrl/Cmd+click = ADDITIVE
+                    (Ableton multi-arm — the flags model allows several armed
+                    tracks; v1 capture lands in the first armed track). The
+                    effective monitor want is recomputed after every change:
+                    exclusive disarm of a monitored track silences the bus. */}
                 <button
                   className={`oj-mini${t.armed ? ' is-armed' : ''}`}
-                  title="Arm (recording lands in the next build round)"
+                  title="Arm for recording — plain click arms only this track; Ctrl+click arms more"
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (t.armed && monitorOn) {
-                      // The toggle only exists on the armed head; going back to
-                      // OFF here keeps 'default OFF' true for the next arm.
-                      setMonitorOn(false);
-                      hostRef.current?.setMonitor(false);
-                    }
-                    mutateTrack(i, (tr) => ({ ...tr, armed: !tr.armed }), 'track-arm');
+                    const additive = e.ctrlKey || e.metaKey;
+                    const next = !t.armed;
+                    // Effective monitor state AFTER this mutation, computed
+                    // purely over the current flags (mutateProject is async).
+                    const effective = anyArmedMonitor(
+                      projectRef.current.tracks.map((tr, j) => {
+                        if (j === i) return { ...tr, armed: next };
+                        if (!additive && next && tr.armed) return { ...tr, armed: false };
+                        return tr;
+                      }),
+                    );
+                    mutateProject(
+                      (p) => ({
+                        ...p,
+                        tracks: p.tracks.map((tr, j) => {
+                          if (j === i) return { ...tr, armed: next };
+                          if (!additive && next && tr.armed) return { ...tr, armed: false };
+                          return tr;
+                        }),
+                      }),
+                      'track-arm',
+                    );
+                    pushMonitor(effective);
                   }}
                 >
                   R
                 </button>
+                {/* ----- record ux 1 ----- per-track self-monitor toggle
+                    (speaker icon, GarageBand pattern), Auto mapping v1:
+                    ON = hear this armed input while it captures, OFF default.
+                    WEB: the WebAudio mic→destination chain is live (zero FX,
+                    latency ≈ one output buffer — headphones required).
+                    NATIVE: the Rust MonitorBus mixes the armed input into the
+                    output stream; a refused gate (device-rate mismatch, no
+                    stream) names itself in the status line. Takes record
+                    identically with monitoring on or off. */}
                 {t.armed && (
                   <button
-                    className={`oj-mini${monitorOn ? ' is-on' : ''}`}
+                    className={`oj-mini${t.monitor === true ? ' is-on' : ''}`}
                     title="hear the armed input - headphones required, speakers will feedback"
                     onClick={(e) => {
                       e.stopPropagation();
-                      const next = !monitorOn;
-                      setMonitorOn(next);
-                      hostRef.current?.setMonitor(next);
-                      if (next && hostRef.current?.isNative) {
-                        // Honest gap: the cpal path has no WebAudio monitor
-                        // chain yet — takes record fine, you just cannot
-                        // hear the armed input while it captures.
-                        setStatus('Monitoring ON — not wired in native audio yet (take records, no self-hear)');
-                        return;
-                      }
+                      const next = !(t.monitor === true);
+                      mutateTrack(i, (tr) => ({ ...tr, monitor: next }), 'track-monitor');
+                      pushMonitor(
+                        anyArmedMonitor(
+                          projectRef.current.tracks.map((tr, j) =>
+                            j === i ? { ...tr, monitor: next } : tr,
+                          ),
+                        ),
+                      );
                       if (next) setStatus('Monitoring ON — wear headphones; speakers will feed back');
+                      else setStatus('Monitoring OFF');
                     }}
                   >
                     monitor
@@ -2096,39 +2194,10 @@ export default function Studio() {
                 )}
               </div>
             </div>
-              {takesOpenIdx === i && t.takes.length > 0 && (
-                <div className="oj-takes-pop" onClick={(e) => e.stopPropagation()}>
-                  <div className="oj-takes-head">Takes · {t.name}</div>
-                  {t.takes.map((k) => {
-                    const isActive = activeTakeOf(t)?.id === k.id;
-                    return (
-                      <div key={k.id} className={`oj-takes-row${isActive ? ' is-active' : ' is-inactive'}`}>
-                        <button
-                          className="oj-takes-pick"
-                          title={
-                            isActive
-                              ? 'This take is live — it plays and exports'
-                              : `Switch to ${k.name} — the whole take replaces the live one`
-                          }
-                          onClick={() => promoteTakeAction(i, k.id)}
-                        >
-                          <span className="oj-takes-label">{takeLaneLabel(t, k.id)}</span>
-                          <span className="oj-takes-name">{k.name}</span>
-                          <span className="oj-takes-len">{(clipLength(k) / SAMPLE_RATE).toFixed(1)}s</span>
-                        </button>
-                        <button
-                          className="oj-takes-del"
-                          title={`Delete ${k.name} from the pool (undoable)`}
-                          onClick={() => deleteTakeAction(i, k.id)}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    );
-                  })}
-                  <div className="oj-takes-note">v1 switches whole takes — per-section comping comes later.</div>
-                </div>
-              )}
+              {/* ----- record ux 2 -----: the DOM takes popover is GONE —
+                  stacked takes render as comping sub-lane rows on the canvas
+                  (names, active promoted, click-to-promote, per-row × delete).
+                  The badge above stays the show/hide affordance. */}
             </div>
           ))}
           <button className="oj-btn oj-add-track" onClick={addTrack} disabled={project.tracks.length >= MAX_TRACKS}>
@@ -2234,11 +2303,18 @@ export default function Studio() {
       )}
 
       <footer className="oj-transport">
+        {/* ----- record ux 1 ----- the record button is unmistakable in BOTH
+            states: ARMED (a track is record-enabled — pressing lands a take)
+            gets the solid red-tinted hot state; RECORDING keeps the blink. */}
         <button
-          className={`oj-btn oj-record${recording ? ' is-recording' : ''}`}
+          className={`oj-btn oj-record${recording ? ' is-recording' : ''}${
+            !recording && anyArmed ? ' is-armed' : ''
+          }`}
           onClick={() => void toggleRecord()}
           disabled={!ready}
-          title="Record on the armed track (R button). Count-in adds one bar of click before the take."
+          title={`Record on the armed track (R button). Count-in: ${
+            project.countInBars === 0 ? 'off' : `${project.countInBars} bar${project.countInBars > 1 ? 's' : ''} of click`
+          } before the take — set it next to the metronome. The count-in click always sounds, even with the metronome off.`}
         >
           {recording ? '■ Stop rec' : '● Record'}
         </button>
@@ -2248,6 +2324,19 @@ export default function Studio() {
         {recording && (
           <span ref={recReadoutRef} className="oj-rec-readout" aria-live="off">
             ● count-in
+          </span>
+        )}
+        {/* ----- record ux 1 ----- native round-trip readout (research doc §3
+            'Latency Compensation Display'): compact transport placement, fed
+            by host.roundTripEstMs(). Native only — web has no estimate, so
+            nothing renders there (behind isNative, never in the removed
+            backend-chip spot). */}
+        {isNative && nativeEstMs !== null && (
+          <span
+            className="oj-lat-readout"
+            title="Native round-trip estimate — output + input buffers + safety margin. Refreshes on device/buffer changes and at each take."
+          >
+            latency ~{Math.round(nativeEstMs)} ms
           </span>
         )}
         <button className="oj-btn oj-play" onClick={togglePlay} disabled={!ready || recording} title="Play / pause (space)">
@@ -2273,16 +2362,26 @@ export default function Studio() {
           />
           click
         </label>
-        <label className="oj-check" htmlFor="oj-count-in">
-          <input
-            id="oj-count-in"
-            name="oj-count-in"
-            type="checkbox"
-            checked={project.countIn}
-            onChange={(e) => mutateProject((p) => ({ ...p, countIn: e.target.checked }), 'count-in')}
+        {/* ----- record ux 2 -----: count-in length selector (Off/1/2 bars)
+            replaces the old boolean checkbox. The count-in click ALWAYS
+            sounds during the count-in, independent of the playback metronome
+            toggle (BandLab pattern) — the selector only sizes the pre-roll. */}
+        <div className="oj-check oj-countin">
+          <span>count-in</span>
+          <Segmented<'off' | '1' | '2'>
+            ariaLabel="Count-in length in bars"
+            className="oj-countin-seg"
+            value={project.countInBars === 0 ? 'off' : (`${project.countInBars}` as '1' | '2')}
+            onChange={(v) =>
+              mutateProject((p) => ({ ...p, countInBars: countInBarsFrom(v === 'off' ? false : Number(v)) }), 'count-in')
+            }
+            options={[
+              { value: 'off', label: 'OFF', hint: 'No count-in — the take captures from the first moment.' },
+              { value: '1', label: '1 BAR', hint: 'One bar of click before the take (default).' },
+              { value: '2', label: '2 BARS', hint: 'Two bars of click before the take.' },
+            ]}
           />
-          count-in
-        </label>
+        </div>
         <label className="oj-check oj-latency" htmlFor="oj-latency" title="Recording latency compensation — shifts the take earlier by the output round-trip. Applies to the NEXT take.">
           <span>Latency</span>
           <select

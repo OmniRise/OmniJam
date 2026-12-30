@@ -250,6 +250,10 @@ export interface TimelineCallbacks {
   onFadeClip(trackIndex: number, clipId: string, fadeInMs: number, fadeOutMs: number): void;
   onSelect(clipId: string | null): void;
   onLoopRegion(start: number, end: number): void;
+  // ----- record ux 2 -----: comping sub-lane rows — click promotes the
+  // whole take (v1 switch), the row's × zone deletes it from the pool.
+  onPromoteTake(trackIndex: number, takeId: string): void;
+  onDeleteTake(trackIndex: number, takeId: string): void;
 }
 
 interface DragState {
@@ -327,7 +331,65 @@ const REC_RED_LINE = 'rgba(229, 72, 77, 0.55)';
 const REC_RED_WAVE = 'rgba(255, 158, 155, 0.85)';
 /** Lane dim over non-armed tracks while recording (≈0.75 opacity look). */
 const REC_DIM = 'rgba(0, 0, 0, 0.25)';
+// ----- record ux 1 ----- armed (record-enabled) lane accent, subtly WEAKER
+// than the live-take tint so "armed" and "capturing" stay distinguishable.
+const ARMED_TINT = 'rgba(229, 72, 77, 0.045)';
+const ARMED_LINE = 'rgba(229, 72, 77, 0.40)';
 // ----- end recording-aware UI (constants) -----
+
+// ----- record ux 2 -----
+/**
+ * Comping sub-lane zone geometry (W3b take-lane clarity). The zone sits at
+ * the BOTTOM of the owning track's lane — clearly separated from clip
+ * drawing by construction: clips compress upward, the zone never overlaps
+ * them, and the LANE ITSELF NEVER GROWS (height-lock — TRACK_HEIGHT stays
+ * the one lane unit for every consumer). Rows compress as the pool grows:
+ * TAKE_LANE_ROW_H each up to TAKE_LANE_MAX_H total, then the row height
+ * divides the locked zone (Windows font metrics overflow where headless
+ * Linux fits — the CONTENT compresses: smaller type, truncated names,
+ * hairline rows; the geometry stays put).
+ */
+export const TAKE_LANE_ROW_H = 18;
+export const TAKE_LANE_MAX_H = 48;
+/** Zone height for a pool of `takeCount` takes (0 = no zone). */
+export const takeLaneZoneH = (takeCount: number): number =>
+  takeCount <= 0 ? 0 : Math.min(TAKE_LANE_MAX_H, takeCount * TAKE_LANE_ROW_H);
+/** Row height inside the zone (compresses with pool size). */
+export const takeLaneRowH = (takeCount: number): number =>
+  takeCount <= 0 ? 0 : Math.min(TAKE_LANE_ROW_H, takeLaneZoneH(takeCount) / takeCount);
+/** Zone rect in canvas coords for lane `laneIndex`, or null when closed/empty. */
+export const takeLaneZoneRect = (
+  laneIndex: number,
+  takeCount: number,
+): { y: number; h: number } | null => {
+  const h = takeLaneZoneH(takeCount);
+  if (h <= 0) return null;
+  return { y: RULER_H + laneIndex * TRACK_HEIGHT + TRACK_HEIGHT - 6 - h, h };
+};
+/** Width of the per-row × delete zone, anchored at the take's region start. */
+export const takeLaneDeleteW = 18;
+/**
+ * Hit test for the comping zone (pure). `startsX[i]` is the canvas x of
+ * take i's region start (its × anchor). Anywhere on a row = promote
+ * (whole-take switch, v1 comping); the delete zone is the first
+ * takeLaneDeleteW px from the take's region start. Outside the zone → null.
+ */
+export const takeLaneHitAt = (
+  x: number,
+  y: number,
+  laneIndex: number,
+  takeCount: number,
+  startsX: number[],
+): { index: number; kind: 'promote' | 'delete' } | null => {
+  const zone = takeLaneZoneRect(laneIndex, takeCount);
+  if (!zone) return null;
+  if (x < 0 || y < zone.y || y >= zone.y + zone.h) return null;
+  const rowH = takeLaneRowH(takeCount);
+  const index = Math.min(takeCount - 1, Math.max(0, Math.floor((y - zone.y) / rowH)));
+  const sx = startsX[index] ?? Number.NEGATIVE_INFINITY;
+  return { index, kind: x >= sx && x < sx + takeLaneDeleteW ? 'delete' : 'promote' };
+};
+// ----- end record ux 2 -----
 
 export class TimelineView {
   private canvas: HTMLCanvasElement;
@@ -350,6 +412,10 @@ export class TimelineView {
   // ----- recording-aware UI (state fields; sibling cards: do not merge here) -----
   /** The in-flight recording take (null when no take is capturing). */
   private live: LiveTake | null = null;
+  // ----- record ux 2 -----
+  /** Track whose comping sub-lane zone is open (null = none). Mirrored
+   * from Studio's takesOpenIdx so the badge stays the show/hide affordance. */
+  private takesOpen: number | null = null;
   /** Lane under the pointer (hover keeps a non-armed lane at full opacity). */
   private hoverLane: number | null = null;
   // ----- trim/hidpi (founder) -----
@@ -440,6 +506,70 @@ export class TimelineView {
       start: this.live.start,
       length: this.live.length,
       countIn: this.live.countIn,
+    };
+  }
+
+  // ----- record ux 2 -----
+  /**
+   * Open/close the comping sub-lane zone for one track (null = none).
+   * Studio mirrors its takesOpenIdx here on every render — the badge stays
+   * the single show/hide affordance (research doc: Show/Hide take lanes).
+   */
+  setTakesOpen(trackIndex: number | null): void {
+    this.takesOpen = trackIndex;
+  }
+
+  /** Zone height of an open comping lane (0 when closed or empty pool). */
+  private takeZoneHFor(trackIndex: number): number {
+    return this.takesOpen === trackIndex ? takeLaneZoneH(this.tracks[trackIndex]?.takes.length ?? 0) : 0;
+  }
+
+  /** Read-only geometry snapshot for the headless probe (__oj.takeLane). */
+  takeLaneInfo(): {
+    lane: number;
+    zoneY: number;
+    zoneH: number;
+    rowH: number;
+    rows: { name: string; active: boolean; y: number; deleteX: number }[];
+  } | null {
+    if (this.takesOpen === null) return null;
+    const track = this.tracks[this.takesOpen];
+    if (!track || track.takes.length === 0) return null;
+    const zone = takeLaneZoneRect(this.takesOpen, track.takes.length);
+    if (!zone) return null;
+    const rowH = takeLaneRowH(track.takes.length);
+    const activeId = track.clips.find((c) => track.takes.some((k) => k.id === c.id))?.id ?? null;
+    return {
+      lane: this.takesOpen,
+      zoneY: zone.y,
+      zoneH: zone.h,
+      rowH,
+      rows: track.takes.map((k, i) => ({
+        name: k.name,
+        active: k.id === activeId,
+        y: zone.y + i * rowH,
+        deleteX: this.sampleToX(k.start),
+      })),
+    };
+  }
+
+  /** Read-only hit snapshot for headless probes: what the pointer pipeline
+   * sees at canvas-local (x, y) — sample, lane, and the hit clip id. */
+  hitInfo(x: number, y: number): { x: number; y: number; sample: number; track: number; clipId: string | null; tracks: number; clipsInTrack: number } {
+    const trackIndex = y < RULER_H ? -1 : Math.floor((y - RULER_H) / TRACK_HEIGHT);
+    const sample = this.xToSample(x);
+    const inRange = trackIndex >= 0 && trackIndex < this.tracks.length;
+    const clip = inRange
+      ? this.tracks[trackIndex].clips.find((c) => sample >= c.start && sample < clipEnd(c)) ?? null
+      : null;
+    return {
+      x,
+      y,
+      sample,
+      track: trackIndex,
+      clipId: clip?.id ?? null,
+      tracks: this.tracks.length,
+      clipsInTrack: inRange ? this.tracks[trackIndex].clips.length : -1,
     };
   }
 
@@ -666,6 +796,18 @@ export class TimelineView {
     // painted with the clip stay under the dim, correctly), BEFORE the
     // playhead. -----
     if (this.live) this.drawRecordingState(w, h);
+    // ----- record ux 1 ----- armed-lane accent: EVERY armed lane carries a
+    // subtle record-red tint (not only the live one), so the record-enable
+    // state reads on the timeline before the transport rolls. While
+    // capturing, the live lane is skipped (drawRecordingState already paints
+    // it brighter); other armed lanes get this accent OVER the dim, keeping
+    // correct "these will capture too" hierarchy.
+    this.drawArmedLanes(w);
+
+    // ----- record ux 2 -----: comping sub-lane zone of the open lane —
+    // drawn after the recording state so the rows stay crisp above the
+    // armed-lane tint, before the playhead (which stays on top of all).
+    this.drawTakeLanes(w);
 
     // Playhead. Snapped to the device grid: the only full-height line on
     // the timeline, crisp at any dpr.
@@ -902,6 +1044,27 @@ export class TimelineView {
 
   // ----- recording-aware UI (paint; sibling cards: do not merge here) -----
 
+  // ----- record ux 1 -----
+  /**
+   * Armed-lane accent (record-enable affordance, research doc §3): a subtle
+   * record-red tint + top hairline per ARMED lane. Runs per-frame (armed
+   * flags arrive with every update() — no bg-cache key change, matching the
+   * per-frame loop-region band pattern). Cheap: one fillRect per armed lane.
+   */
+  private drawArmedLanes(w: number): void {
+    const { ctx } = this;
+    for (let i = 0; i < this.tracks.length; i++) {
+      if (!this.tracks[i].armed) continue;
+      if (this.live && this.live.track === i) continue; // live lane is brighter already
+      const laneY = RULER_H + i * TRACK_HEIGHT;
+      const laneH = Math.min(TRACK_HEIGHT, Math.max(0, this.cssH - laneY));
+      ctx.fillStyle = ARMED_TINT;
+      ctx.fillRect(0, laneY, w, laneH);
+      ctx.fillStyle = ARMED_LINE;
+      ctx.fillRect(0, laneY, w, 1);
+    }
+  }
+
   /**
    * Recording-aware UI (v0.2): the dim, the armed lane tint and the
    * growing live take region. Drawn AFTER the clips (the region will
@@ -926,7 +1089,9 @@ export class TimelineView {
     ctx.fillRect(0, laneY, w, 1);
 
     const top = laneY + 6;
-    const bodyH = TRACK_HEIGHT - 12;
+    // ----- record ux 2 -----: the live region respects an open comping
+    // zone (draws in the compressed body, never over the sub-lane rows).
+    const bodyH = TRACK_HEIGHT - 12 - this.takeZoneHFor(live.track);
     const x0 = this.sampleToX(live.start);
     if (live.length <= 0) {
       // Count-in: nothing has landed yet — the anchor tick marks where the
@@ -997,14 +1162,98 @@ export class TimelineView {
     }
   }
 
+  // ----- record ux 2 -----
+  /**
+   * The open lane's comping sub-lane zone: separated strip at the lane
+   * bottom, one row per pooled take — T-label (pool position), take name,
+   * length, `· live` tag + teal accent on the ACTIVE take (research doc:
+   * active take visually promoted), × at each take's region start for
+   * delete. Rows compress with pool size (see the pure helpers); the clip
+   * body above compresses by the same zone height, so the two never
+   * overlap and the lane never grows.
+   */
+  private drawTakeLanes(w: number): void {
+    if (this.takesOpen === null) return;
+    const track = this.tracks[this.takesOpen];
+    if (!track || track.takes.length === 0) return;
+    const zone = takeLaneZoneRect(this.takesOpen, track.takes.length);
+    if (!zone) return;
+    const { ctx } = this;
+    const rowH = takeLaneRowH(track.takes.length);
+    const activeId = track.clips.find((c) => track.takes.some((k) => k.id === c.id))?.id ?? null;
+    // Zone surface + top separator — clearly separated from the clip body.
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    ctx.fillRect(0, zone.y, w, zone.h);
+    ctx.fillStyle = '#3a3a3a';
+    ctx.fillRect(0, zone.y, w, 1);
+    const compact = rowH < 12;
+    const hairline = rowH < 7;
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < track.takes.length; i++) {
+      const take = track.takes[i];
+      const ry = zone.y + i * rowH;
+      const isActive = take.id === activeId;
+      if (isActive) {
+        // Active take promoted: teal wash + solid left accent bar.
+        ctx.fillStyle = 'rgba(20, 184, 166, 0.16)';
+        ctx.fillRect(0, ry, w, rowH);
+        ctx.fillStyle = '#14b8a6';
+        ctx.fillRect(0, ry, 3, rowH);
+      }
+      if (hairline) continue; // content compresses to a hairline row
+      const fontSize = compact ? 9 : 11;
+      ctx.font = `${fontSize}px system-ui, sans-serif`;
+      const midY = ry + rowH / 2 + 0.5;
+      ctx.fillStyle = isActive ? '#2dd4bf' : '#8a8a8a';
+      ctx.fillText(`T${i + 1}`, 8, midY);
+      const textX = 8 + (compact ? 18 : 22);
+      // × delete affordance at the take's region start (same anchor the
+      // hit test uses, so what you see is exactly what clicks).
+      const deleteX = this.sampleToX(take.start);
+      const showDelete = deleteX >= textX + 30 && deleteX <= w - takeLaneDeleteW;
+      const nameW = (showDelete ? deleteX - 6 : w - 8) - textX - (compact ? 0 : 36);
+      let label = take.name;
+      if (ctx.measureText(label).width > nameW) {
+        while (label.length > 1 && ctx.measureText(`${label}…`).width > nameW) label = label.slice(0, -1);
+        label = `${label}…`;
+      }
+      ctx.fillStyle = isActive ? '#e5e5e5' : '#9a9a9a';
+      ctx.fillText(label, textX, midY);
+      if (compact) continue;
+      ctx.fillStyle = '#777';
+      const len = `${(clipLength(take) / SAMPLE_RATE).toFixed(1)}s`;
+      const tag = isActive ? ' · live' : '';
+      ctx.fillText(`${len}${tag}`, textX + ctx.measureText(label).width + 10, midY);
+      if (showDelete) {
+        ctx.fillStyle = isActive ? '#d4d4d4' : '#999';
+        ctx.fillText('×', deleteX + 4, midY);
+      }
+    }
+  }
+
+  /** Comping-zone hit for pointer handlers (null outside the open zone). */
+  private takeHitAt(x: number, y: number): { lane: number; kind: 'promote' | 'delete'; takeId: string } | null {
+    if (this.takesOpen === null) return null;
+    const track = this.tracks[this.takesOpen];
+    if (!track || track.takes.length === 0) return null;
+    const startsX = track.takes.map((k) => this.sampleToX(k.start));
+    const hit = takeLaneHitAt(x, y, this.takesOpen, track.takes.length, startsX);
+    if (!hit) return null;
+    return { lane: this.takesOpen, kind: hit.kind, takeId: track.takes[hit.index].id };
+  }
+
   /** Body rectangle of a clip in canvas coordinates (the playable window). */
   private clipRect(clip: Clip, trackIndex: number): { x: number; y: number; w: number; h: number } {
+    // ----- record ux 2 -----: an open comping zone compresses the clip
+    // body upward — sub-lane rows can never overlap clip drawing, and the
+    // lane height never grows (height-lock; the content compresses).
+    const zoneH = this.takeZoneHFor(trackIndex);
     return {
       x: this.sampleToX(clip.start),
       // ----- time ruler -----: lanes start below the ruler strip.
       y: RULER_H + trackIndex * TRACK_HEIGHT + 6,
       w: Math.max(2, (clipLength(clip) / SAMPLE_RATE) * this.pxPerSec),
-      h: TRACK_HEIGHT - 2 * 6,
+      h: Math.max(20, TRACK_HEIGHT - 2 * 6 - zoneH),
     };
   }
 
@@ -1453,6 +1702,15 @@ export class TimelineView {
       this.canvas.setPointerCapture(event.pointerId);
       return;
     }
+    // ----- record ux 2 -----: comping sub-lane rows own their strip — a
+    // row click promotes the whole take (v1 switch), the row's × zone
+    // deletes it. Both commit instantly (no drag state).
+    const takeHit = this.takeHitAt(x, y);
+    if (takeHit) {
+      if (takeHit.kind === 'delete') this.cb.onDeleteTake(takeHit.lane, takeHit.takeId);
+      else this.cb.onPromoteTake(takeHit.lane, takeHit.takeId);
+      return;
+    }
     // Trim/fade handles of the selected clip take priority over move/seek.
     const zone = this.handleHit(x, y);
     if (zone) {
@@ -1472,6 +1730,7 @@ export class TimelineView {
       }
     }
     const hit = this.hitTest(x, y);
+    if ((window as unknown as Record<string, unknown>).__ojDbg) console.log(`[dbg] pd x=${x} y=${y} hit=${hit ? hit.clip.id : 'null'} takeHit=${takeHit ? (takeHit as { kind: string }).kind : 'null'} clips=${this.tracks[0]?.clips.length} takes=${this.tracks[0]?.takes.length} pps=${this.pxPerSec}`);
     if (hit) {
       this.selectedClipId = hit.clip.id;
       this.cb.onSelect(hit.clip.id);
@@ -1570,6 +1829,12 @@ export class TimelineView {
         return;
       }
       this.hoverLane = Math.floor((y - RULER_H) / TRACK_HEIGHT); // clamped in draw; sentinel ok
+      // ----- record ux 2 -----: pointer cursor over comping rows.
+      if (this.takeHitAt(x, y)) {
+        this.hoverKind = null;
+        this.canvas.style.cursor = 'pointer';
+        return;
+      }
       // ----- trim/hidpi (founder): per-zone cursor + inflation state. -----
       this.hoverKind = this.handleHit(x, y);
       this.canvas.style.cursor = this.cursorFor(this.hoverKind);

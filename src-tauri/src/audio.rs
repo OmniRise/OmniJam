@@ -33,7 +33,8 @@
 use base64::Engine as _;
 use engine::native::{
     list_input_devices, list_output_devices, open_input_stream, open_output_stream,
-    round_trip_estimate_ms, InputCore, NativeInputStream, NativeOutputStream, OutputCore,
+    round_trip_estimate_ms, InputCore, MonitorBus, NativeInputStream, NativeOutputStream,
+    OutputCore,
 };
 use engine::wasm_api::Engine;
 use serde::{Deserialize, Serialize};
@@ -283,6 +284,14 @@ struct AudioInner {
     /// Most recent take id, protected from registry pruning until its clip
     /// is pushed (undo can reference it one push later).
     recent_take: Option<String>,
+    /// ----- record ux 1 ----- Self-monitor bus: the ONE Arc shared by the
+    /// input core (producer) and the output core (consumer), re-attached on
+    /// every stream (re)open so a device swap never orphans the wiring.
+    monitor: MonitorBus,
+    /// UI intent ("some armed track wants monitoring"). The BUS is active
+    /// only when this AND a take is capturing AND the input/output device
+    /// rates match — the Auto mapping plus a pitch-shift guard.
+    monitor_wanted: bool,
     /// Cores mirrored for the push-emitter thread (Bug 3: Rust pushes the
     /// position/meter picture at ~60 Hz so the UI stops polling). The
     /// control thread writes; the emitter reads; one short-lock mutex, never
@@ -330,7 +339,49 @@ impl AudioInner {
             input_key: String::new(),
             parked_pos: 0,
             recent_take: None,
+            monitor: MonitorBus::new(),
+            monitor_wanted: false,
             live,
+        }
+    }
+
+    /// ----- record ux 1 ----- Recompute the monitor bus gate from live
+    /// state: active = wanted AND a take is capturing AND the input/output
+    /// device rates match (a mismatch would pitch-shift the monitor — the
+    /// honest note says so instead). Deactivation CLEARS the buffer, so a
+    /// disarm or toggle never replays stale audio as a burst.
+    fn refresh_monitor(&mut self) -> (bool, String) {
+        let capturing = self
+            .inp
+            .as_ref()
+            .map(|s| {
+                s.core()
+                    .lock()
+                    .expect("input core poisoned")
+                    .is_armed()
+            })
+            .unwrap_or(false);
+        let mismatch = match (&self.inp, &self.out) {
+            (Some(i), Some(o)) if i.device_rate != o.device_rate => {
+                Some(format!(
+                    "input runs at {} Hz, output at {} Hz — a monitor would pitch-shift",
+                    i.device_rate, o.device_rate
+                ))
+            }
+            (Some(_), None) => Some("no output stream is open".to_string()),
+            (None, _) => Some("no input stream is open".to_string()),
+            _ => None,
+        };
+        match mismatch {
+            Some(reason) => {
+                self.monitor.set_active(false);
+                (false, reason)
+            }
+            None => {
+                let active = self.monitor_wanted && capturing;
+                self.monitor.set_active(active);
+                (active, String::new())
+            }
         }
     }
 
@@ -851,6 +902,9 @@ pub fn audio_open_output(
         {
             let core = stream.core();
             let mut core = core.lock().expect("output core poisoned");
+            // ----- record ux 1 ----- share the monitor bus with the NEW
+            // output core (the consumer side of the input→output mix).
+            core.attach_monitor(g.monitor.clone());
             core.engine_mut().play_from(g.parked_pos);
             if !was_playing {
                 core.engine_mut().pause();
@@ -878,6 +932,9 @@ pub fn audio_open_output(
             l.out = Some(g.out.as_ref().expect("just opened").core());
             l.transport_epoch += 1;
         }
+        // ----- record ux 1 ----- the new stream may run at a different rate:
+        // re-evaluate the monitor gate against the new device pair.
+        g.refresh_monitor();
         Ok(info)
     })
 }
@@ -1167,6 +1224,11 @@ pub fn audio_arm_input(
             let want_name = if device.is_empty() { None } else { Some(device.as_str()) };
             let stream =
                 open_input_stream(want_name, Some(rate.max(8000)), None).map_err(map_err)?;
+            // ----- record ux 1 ----- share the monitor bus with the NEW
+            // input core (the producer side; the output core holds the same
+            // Arc). Re-attached on every (re)open so a device swap never
+            // leaves the bus pointing at a dropped core.
+            stream.core().lock().expect("input core poisoned").attach_monitor(g.monitor.clone());
             g.input_key = device.clone();
             g.live.lock().expect("live cores poisoned").inp = Some(stream.core());
             g.inp = Some(stream);
@@ -1185,6 +1247,9 @@ pub fn audio_arm_input(
         };
         g.cap_cursor = 0;
         let capture_epoch = g.bump_capture_epoch();
+        // ----- record ux 1 ----- capture started: the gate re-reads wanted +
+        // rate-match; with monitoring on the bus goes live from frame one.
+        g.refresh_monitor();
         Ok(ArmInputJson {
             device: if device.is_empty() {
                 format!("{name} (system default)")
@@ -1268,6 +1333,9 @@ pub fn audio_disarm_input(
         g.recent_take = Some(id.clone());
         g.cap_cursor = 0;
         g.bump_capture_epoch();
+        // ----- record ux 1 ----- capture ended: the bus goes inert AND
+        // clears, so the take's tail can never leak into the next arm.
+        g.refresh_monitor();
         Ok(DisarmJson {
             id,
             frames_captured: landing.frames_captured,
@@ -1303,7 +1371,35 @@ pub fn audio_close_input(state: tauri::State<'_, AudioState>) -> Result<(), Stri
             l.capture_epoch += 1;
             l.inp_cursor = 0;
         }
+        // ----- record ux 1 ----- no input: the bus deactivates and clears.
+        g.refresh_monitor();
         Ok(())
+    })
+}
+
+/// ----- record ux 1 ----- Set the self-monitor WANTED flag. The reply
+/// carries the REAL gate state plus an honest note when monitoring cannot
+/// go live (rate mismatch / missing stream) — the UI surfaces it verbatim
+/// instead of pretending. The Auto mapping (audible only while a take
+/// captures) is enforced in `refresh_monitor`, not here.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorJson {
+    /// True when the bus is LIVE right now (wanted + capturing + rates ok).
+    pub active: bool,
+    /// '' when live/off is exact; else the reason monitoring is unavailable.
+    pub note: String,
+}
+
+#[tauri::command]
+pub fn audio_set_monitor(
+    state: tauri::State<'_, AudioState>,
+    on: bool,
+) -> Result<MonitorJson, String> {
+    run(&state, move |g| {
+        g.monitor_wanted = on;
+        let (active, note) = g.refresh_monitor();
+        Ok(MonitorJson { active, note })
     })
 }
 

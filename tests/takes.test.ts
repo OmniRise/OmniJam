@@ -239,7 +239,7 @@ describe('reconcileTakes (pool tracks the live clip object)', () => {
     tempo: 120,
     snap: 'beat',
     click: false,
-    countIn: false,
+    countInBars: 0,
     loop: { enabled: false, start: 0, end: 0 },
     masterGain: 1,
     tracks,

@@ -10,7 +10,7 @@
  */
 
 import type { FxParams } from '../engine-bridge/types.js';
-import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, type Clip, type LoopRegion, type Project, type SnapMode } from '../state/project.js';
+import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, type Clip, type LoopRegion, type Project, type SnapMode } from '../state/project.js';
 
 export const DB_NAME = 'omnijam';
 export const STORE_NAME = 'projects';
@@ -50,6 +50,8 @@ export interface SerializedTrack {
   mute: boolean;
   solo: boolean;
   armed: boolean;
+  /** ----- record ux 1 ----- self-monitor flag; absent on old slots = OFF. */
+  monitor?: boolean;
   fx: FxParams;
   clips: SerializedClip[];
   takes?: SerializedClip[];
@@ -62,7 +64,11 @@ export interface SerializedProject {
   /** New slots write a SnapMode; old slots carry a boolean — accepted on read. */
   snap: SnapMode | boolean;
   click: boolean;
-  countIn: boolean;
+  /** Legacy boolean count-in (true = 1 bar); new slots also write
+   * countInBars. Readers accept either field. */
+  countIn?: boolean;
+  /** Count-in length in bars, 0|1|2 (record ux 2); absent on old slots. */
+  countInBars?: number;
   loop: LoopRegion;
   masterGain: number;
   tracks: SerializedTrack[];
@@ -162,7 +168,9 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
     tempo: p.tempo,
     snap: p.snap,
     click: p.click,
-    countIn: p.countIn,
+    // record ux 2: both fields — legacy boolean + bar count (see project-file).
+    countIn: p.countInBars > 0,
+    countInBars: p.countInBars,
     loop: { ...p.loop },
     masterGain: p.masterGain,
     tracks: p.tracks.map((t) => ({
@@ -173,6 +181,8 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
       mute: t.mute,
       solo: t.solo,
       armed: t.armed,
+      // ----- record ux 1 ----- self-monitor flag (additive, default OFF).
+      monitor: t.monitor === true,
       fx: { ...t.fx },
       clips: t.clips.map(serializeClip),
       takes: t.takes.map(serializeClip),
@@ -268,7 +278,9 @@ export async function restoreProject(slot: string): Promise<Project | null> {
     // Boolean (legacy slots) → mode migration: true→'beat', false→'off'.
     snap: snapModeFrom(rec.snap),
     click: typeof rec.click === 'boolean' ? rec.click : false,
-    countIn: typeof rec.countIn === 'boolean' ? rec.countIn : true,
+    // record ux 2: bar count wins; legacy boolean (true = 1 bar) migrates
+    // through the same ONE migration point as .omnijam files.
+    countInBars: countInBarsFrom(rec.countInBars ?? rec.countIn),
     loop: {
       enabled: rec.loop?.enabled === true,
       start: clampNum(rec.loop?.start, 0, 0, Number.MAX_SAFE_INTEGER),
@@ -295,6 +307,8 @@ export async function restoreProject(slot: string): Promise<Project | null> {
           mute: t.mute === true,
           solo: t.solo === true,
           armed: t.armed === true,
+          // ----- record ux 1 ----- additive: legacy records read as OFF.
+          monitor: t.monitor === true,
           fx: { ...t.fx },
           clips: t.clips.filter((c) => c && typeof c === 'object' && c.pcm instanceof Float32Array).map(restoreClip),
           // Takes pool: additive — legacy records have none. Entries missing

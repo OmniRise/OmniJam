@@ -267,7 +267,7 @@ describe('history restores trim/fade without touching audio', () => {
       tempo: 120,
       snap: 'beat',
       click: false,
-      countIn: true,
+      countInBars: 1,
       loop: { enabled: false, start: 0, end: 0 },
       masterGain: 1,
       tracks: [track],
@@ -292,7 +292,7 @@ describe('persistence: fade/trim round-trip + legacy defaults', () => {
   it('.omnijam round-trips trim and fade fields', () => {
     const track = makeTrack('t');
     track.clips = [makeClip(0, 1_000, 0.5, { trimStart: 100, trimEnd: 200, fadeInMs: 250, fadeOutMs: 750 })];
-    const project = { tempo: 120, snap: 'beat', click: false, countIn: true, loop: { enabled: false, start: 0, end: 0 }, masterGain: 1, tracks: [track] };
+    const project = { tempo: 120, snap: 'beat', click: false, countInBars: 1, loop: { enabled: false, start: 0, end: 0 }, masterGain: 1, tracks: [track] };
     const file = serializeProject(project as never);
     const res = parseProjectFileText(JSON.stringify(file));
     expect(res.ok).toBe(true);
@@ -308,7 +308,7 @@ describe('persistence: fade/trim round-trip + legacy defaults', () => {
   it('v1 files without the fields load untrimmed with no fades', () => {
     const track = makeTrack('t');
     track.clips = [makeClip(0, 1_000, 0.5)];
-    const project = { tempo: 120, snap: 'beat', click: false, countIn: true, loop: { enabled: false, start: 0, end: 0 }, masterGain: 1, tracks: [track] };
+    const project = { tempo: 120, snap: 'beat', click: false, countInBars: 1, loop: { enabled: false, start: 0, end: 0 }, masterGain: 1, tracks: [track] };
     const file = serializeProject(project as never);
     for (const t of file.project.tracks) {
       for (const c of t.clips) {
@@ -332,7 +332,7 @@ describe('persistence: fade/trim round-trip + legacy defaults', () => {
   it('clamps hostile fade/trim values instead of failing the load', () => {
     const track = makeTrack('t');
     track.clips = [makeClip(0, 1_000, 0.5)];
-    const project = { tempo: 120, snap: 'beat', click: false, countIn: true, loop: { enabled: false, start: 0, end: 0 }, masterGain: 1, tracks: [track] };
+    const project = { tempo: 120, snap: 'beat', click: false, countInBars: 1, loop: { enabled: false, start: 0, end: 0 }, masterGain: 1, tracks: [track] };
     const file = serializeProject(project as never);
     const clip = file.project.tracks[0].clips[0] as unknown as Record<string, unknown>;
     clip.trimStart = 99_000;
@@ -362,7 +362,7 @@ describe('persistence: fade/trim round-trip + legacy defaults', () => {
   it('IndexedDB serialization carries the fields (native typed-array store)', () => {
     const track = makeTrack('t');
     track.clips = [makeClip(0, 100, 0.5, { trimStart: 10, trimEnd: 20, fadeInMs: 5, fadeOutMs: 7 })];
-    const project = { tempo: 120, snap: 'beat', click: false, countIn: true, loop: { enabled: false, start: 0, end: 0 }, masterGain: 1, tracks: [track] };
+    const project = { tempo: 120, snap: 'beat', click: false, countInBars: 1, loop: { enabled: false, start: 0, end: 0 }, masterGain: 1, tracks: [track] };
     const rec = serializeStorage(project as never);
     const c = rec.tracks[0].clips[0];
     expect(c.trimStart).toBe(10);

@@ -234,6 +234,12 @@ function fakeRpc() {
       calls.push(['closeInput', {}]);
       return Promise.resolve();
     },
+    // ----- record ux 1 ----- the monitor gate: the fake Rust answers
+    // "active" (bus live) so orchestration tests can assert the reply path.
+    setMonitor: (on) => {
+      calls.push(['setMonitor', { on }]);
+      return Promise.resolve({ active: on, note: '' });
+    },
     roundTrip: () => {
       calls.push(['roundTrip', {}]);
       return Promise.resolve({ estimateMs: 13 });

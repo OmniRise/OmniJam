@@ -166,7 +166,8 @@ describe('saveProject / loadProject', () => {
     expect(loaded!.tempo).toBe(96);
     expect(loaded!.masterGain).toBe(0.8);
     expect(loaded!.snap).toBe('beat');
-    expect(loaded!.countIn).toBe(true);
+    expect(loaded!.countIn).toBe(true); // legacy field still written (pre-W3b readers)
+    expect(loaded!.countInBars).toBe(1); // W3b bar count is the new truth
     expect(loaded!.loop).toEqual({ enabled: false, start: 0, end: 0 });
 
     const track = loaded!.tracks[0]!;
@@ -374,7 +375,7 @@ describe('takes pool round trip (IndexedDB, additive)', () => {
       tempo: 120,
       snap: 'beat',
       click: false,
-      countIn: false,
+      countInBars: 0,
       loop: { enabled: false, start: 0, end: 0 },
       masterGain: 1,
       tracks: [t],

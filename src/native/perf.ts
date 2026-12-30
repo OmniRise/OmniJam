@@ -95,7 +95,7 @@ function synthProject(): Project {
     tempo: 120,
     snap: 'off',
     click: false,
-    countIn: false,
+    countInBars: 0,
     loop: { enabled: false, start: 0, end: 0 },
     masterGain: 0.9,
     tracks,

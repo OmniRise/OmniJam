@@ -81,6 +81,13 @@ pub struct InputCore {
     peaks: Vec<f32>,
     peak_buckets: usize,
     peak_grow_guard: usize,
+    /// ----- record ux 1 ----- Self-monitor bus (native input monitoring).
+    /// `None` until the shell attaches one. Frames flow ONLY through the
+    /// armed paths (`push_interleaved*` return early when unarmed), so the
+    /// bus receives audio exactly while a take captures — the Auto mapping
+    /// ("hear when armed+recording") holds by construction. Activation
+    /// (wanted + rate-match) is the shell's job (`MonitorBus::set_active`).
+    monitor: Option<super::monitor::MonitorBus>,
 }
 
 impl InputCore {
@@ -95,7 +102,20 @@ impl InputCore {
             peaks: vec![0.0; 512 * 2], // same initial capacity as the web
             peak_buckets: 0,
             peak_grow_guard: 0,
+            monitor: None,
         }
+    }
+
+    /// ----- record ux 1 ----- Attach the shared self-monitor bus (the shell
+    /// clones the same Arc into the output core, whose callback drains it).
+    /// Idempotent: a re-attach replaces the previous bus.
+    pub fn attach_monitor(&mut self, bus: super::monitor::MonitorBus) {
+        self.monitor = Some(bus);
+    }
+
+    /// The attached monitor bus, if any (shell diagnostics).
+    pub fn monitor_bus(&self) -> Option<&super::monitor::MonitorBus> {
+        self.monitor.as_ref()
     }
 
     pub fn capture_rate(&self) -> u32 {
@@ -154,6 +174,13 @@ impl InputCore {
     /// One frame into the chunk assembler (4096-frame flush gate).
     #[inline]
     fn push_frame(&mut self, l: f32, r: f32) {
+        // ----- record ux 1 ----- Monitor feed rides the capture path: the
+        // bus gets the same (L+R)/2 mono mix the take will land with, and
+        // ONLY while armed (Auto mapping — see the field docs). The bus
+        // itself drops frames when inactive; this branch just skips the mix.
+        if let Some(bus) = &self.monitor {
+            bus.push_mono((l + r) * 0.5);
+        }
         self.buf_l.push(l);
         self.buf_r.push(r);
         self.captured += 1;
@@ -435,5 +462,65 @@ fn i16_frame_l_r(data: &[i16], f: usize, ch: usize) -> (f32, f32) {
             let m = acc * SCALE / ch as f32;
             (m, m)
         }
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    // ----- record ux 1 ----- the capture→monitor-bus wiring, hardware-free.
+    use super::*;
+
+    #[test]
+    fn armed_capture_feeds_the_bus_with_the_landing_mix() {
+        let bus = super::super::monitor::MonitorBus::new();
+        bus.set_active(true);
+        let mut core = InputCore::new(48_000);
+        core.attach_monitor(bus.clone());
+        core.arm();
+        // 2 stereo frames: mono mix = 0.5 then 0.0.
+        core.push_interleaved(&[0.25, 0.75, -1.0, 1.0], 2);
+        assert_eq!(bus.queued(), 2);
+        let mut out = vec![0.0; 4];
+        bus.mix_into(&mut out);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert!(out[2].abs() < 1e-6);
+    }
+
+    #[test]
+    fn unarmed_capture_feeds_nothing_auto_mapping() {
+        let bus = super::super::monitor::MonitorBus::new();
+        bus.set_active(true); // wanted AND active — still no audio while unarmed
+        let mut core = InputCore::new(48_000);
+        core.attach_monitor(bus.clone());
+        core.push_interleaved(&[0.5, 0.5, 0.5, 0.5], 2);
+        assert_eq!(bus.queued(), 0);
+    }
+
+    #[test]
+    fn inactive_bus_receives_but_keeps_no_frames() {
+        let bus = super::super::monitor::MonitorBus::new();
+        let mut core = InputCore::new(48_000);
+        core.attach_monitor(bus.clone());
+        core.arm();
+        core.push_interleaved(&[0.5, 0.5, 0.5, 0.5], 2);
+        // Bus inactive (monitor not wanted): frames dropped at the bus.
+        assert_eq!(bus.queued(), 0);
+        core.disarm();
+    }
+
+    #[test]
+    fn i16_capture_feeds_the_same_bus_path() {
+        let bus = super::super::monitor::MonitorBus::new();
+        bus.set_active(true);
+        let mut core = InputCore::new(48_000);
+        core.attach_monitor(bus.clone());
+        core.arm();
+        core.push_interleaved_i16(&[16_384, -16_384], 2); // mono mix = 0
+        core.push_interleaved_i16(&[32_767, 32_767], 2); // mono mix ≈ 1.0
+        assert_eq!(bus.queued(), 2);
+        let mut out = vec![0.0; 4];
+        bus.mix_into(&mut out);
+        assert!(out[0].abs() < 1e-6);
+        assert!((out[2] - 32_767.0 / 32_768.0).abs() < 1e-3);
     }
 }

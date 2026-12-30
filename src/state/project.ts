@@ -121,7 +121,27 @@ export interface Track {
    * never feed playback/export (engineClipsOf reads `clips` alone).
    */
   takes: Clip[];
+  /**
+   * ----- record ux 1 ----- Per-track self-monitor (input monitoring) flag.
+   * Auto mapping (research doc §3, GarageBand/BandLab shape): ON = hear the
+   * armed input while it captures (armed + recording), OFF (default) = never.
+   * Optional here AND in every serialization (project-file/storage), so old
+   * .omnijam files and IndexedDB slots load unchanged and read as OFF. The
+   * AUDIBLE side is per-backend: web = the WebAudio mic→destination chain
+   * (playback.ts connectMonitor); native = the Rust MonitorBus (engine
+   * monitor.rs, mixed into the output callback while a take captures).
+   */
+  monitor?: boolean;
 }
+
+/**
+ * ----- record ux 1 ----- Effective monitor state (pure): ONE input stream
+ * feeds the monitor path, so the audible state is "some armed track wants
+ * monitoring". Studio pushes this to the host after every arm or monitor
+ * mutation; per-backend Auto gating (capture-only audibility) lives host-side.
+ */
+export const anyArmedMonitor = (tracks: ReadonlyArray<Track>): boolean =>
+  tracks.some((t) => t.armed && t.monitor === true);
 
 export interface LoopRegion {
   enabled: boolean;
@@ -134,7 +154,10 @@ export interface Project {
   /** Where edits land: free placement, or the tempo grid (beats / bars, 4/4). */
   snap: SnapMode;
   click: boolean;
-  countIn: boolean;
+  /** Count-in length in bars (record ux 2): 0 = off, 1/2 = that many bars
+   * of click before the capture. Migrated from the legacy boolean by
+   * countInBarsFrom (true → 1 bar, false → off). */
+  countInBars: CountInBars;
   loop: LoopRegion;
   masterGain: number;
   tracks: Track[];
@@ -165,6 +188,8 @@ export const makeTrack = (name: string): Track => ({
   mute: false,
   solo: false,
   armed: false,
+  // ----- record ux 1 ----- self-monitor defaults OFF (feedback-safe).
+  monitor: false,
   fx: defaultFxParams(),
   clips: [],
   takes: [],
@@ -174,7 +199,7 @@ export const makeInitialProject = (): Project => ({
   tempo: 120,
   snap: 'beat',
   click: false,
-  countIn: true,
+  countInBars: 1,
   loop: { enabled: false, start: 0, end: 0 },
   masterGain: 1,
   // ----- timeline grid -----: brand-new sessions boot EMPTY (BandLab
@@ -233,6 +258,50 @@ export type SnapMode = 'off' | 'beat' | 'bar';
  * 'beat' default. ONE migration point for both .omnijam files and storage. */
 export const snapModeFrom = (v: unknown): SnapMode =>
   v === 'off' || v === 'beat' || v === 'bar' ? v : v === false ? 'off' : 'beat';
+
+// ----- record ux 2 -----
+/** Count-in length in bars: 0 = off, otherwise 1 or 2 bars of click. */
+export type CountInBars = 0 | 1 | 2;
+
+/** Migrate a persisted count-in to CountInBars. Pre-W3b files/slots store a
+ * boolean (true = 1 bar, false = off); the extended field stores 0|1|2
+ * directly. Anything unrecognized reads as the boot default (1 bar). ONE
+ * migration point for .omnijam files, IndexedDB slots and probe fixtures. */
+export const countInBarsFrom = (v: unknown): CountInBars =>
+  v === 0 || v === 1 || v === 2 ? v : v === false ? 0 : 1;
+
+/** Count-in trim in samples: the configured bar count × one bar (4/4).
+ * THE generalized trim — record start, live region and the landing cut
+ * all read this instead of assuming one bar. */
+export const countInTrim = (bars: CountInBars, tempo: number): number =>
+  bars * samplesPerBar(tempo);
+
+/**
+ * Count-in transport readout (record ux 2): a UI-computed NEGATIVE
+ * bars·beats·sixteenths countdown toward the capture downbeat — Ableton's
+ * `-2.1.1 → 1.1.1` pattern. The engine clock cannot run negative
+ * (position() is a non-negative sample counter and seeks clamp at 0), so
+ * this is display-only math over the SAME window the trim cuts. Returns ''
+ * outside the count-in window (trim 0, before start, or capture started).
+ */
+export const formatCountIn = (pos: number, startPos: number, trim: number, tempo: number): string => {
+  const spbBar = samplesPerBar(tempo);
+  if (trim <= 0 || spbBar <= 0) return '';
+  const elapsed = Math.floor(pos) - Math.floor(startPos);
+  if (elapsed < 0 || elapsed >= trim) return '';
+  const spb16 = spbBar / 16;
+  const totalBars = Math.max(1, Math.round(trim / spbBar));
+  const step = Math.min(totalBars * 16 - 1, Math.max(0, Math.floor(elapsed / spb16)));
+  const bar = Math.floor(step / 16) - totalBars; // negative — bar 0 does not exist
+  const beat = Math.floor((step % 16) / 4) + 1;
+  const six = (step % 4) + 1;
+  return `${bar}.${beat}.${six} → 1.1.1`;
+};
+
+/** Whole bars of count-in left (minimum 1) — the `● count-in 2` readout. */
+export const countInBarsRemaining = (pos: number, startPos: number, trim: number, tempo: number): number =>
+  Math.max(1, Math.ceil((Math.floor(startPos) + Math.floor(trim) - Math.floor(pos)) / samplesPerBar(tempo)));
+// ----- end record ux 2 -----
 
 /**
  * Snap a sample position to the project's grid: 'beat' = nearest beat

@@ -31,6 +31,7 @@
 pub mod config;
 pub mod input;
 pub mod latency;
+pub mod monitor;
 pub mod output;
 pub mod stream_resampler;
 
@@ -39,6 +40,7 @@ pub use input::{
     open_input_stream, InputCore, NativeInputStream, TakeChunk, TakeLanding, CHUNK_FRAMES,
     PEAK_BUCKET,
 };
+pub use monitor::MonitorBus;
 pub use output::{
     choose_input_config, list_input_devices, list_output_devices, open_output_stream,
     DeviceConfigInfo, DeviceInfo, InputPick, InputRangeSpec, NativeOutputStream, OutputCore,
