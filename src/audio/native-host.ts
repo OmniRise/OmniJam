@@ -32,6 +32,12 @@ import type { ApplyResult, CaptureInfo, RecorderStateInfo, StudioHost } from './
 interface DevJson {
   name: string;
   isDefault: boolean;
+  /** The host's default config (inputs only — the picker's rate/ch annotation). */
+  defaultConfig?: {
+    sampleFormat: string;
+    channels: number;
+    rate: number;
+  } | null;
 }
 interface EnumerateJson {
   outputs: DevJson[];
@@ -51,11 +57,19 @@ interface PositionJson {
   blocks: number;
   playing: boolean;
   underruns: number;
+  /** Transport epoch (bumped on play/pause/seek/reopen) — stale pushes drop. */
+  epoch?: number;
 }
 interface ArmInputJson {
   device: string;
   rate: number;
   bufferFrames: number | null;
+  /** Channels the device opened with (1 dup, 2 as-is, >2 folded). */
+  channels?: number;
+  /** Sample format the ladder picked ("F32"/"I16"). */
+  format?: string;
+  /** Capture epoch (bumped on arm/disarm/close) — stale pushes drop. */
+  captureEpoch?: number;
 }
 interface CaptureJson {
   captured: number;
@@ -64,6 +78,8 @@ interface CaptureJson {
   newStart: number;
   pairs: number[];
   armed: boolean;
+  /** Capture epoch — stale pushes drop. */
+  epoch?: number;
 }
 interface DisarmJson {
   id: string;
@@ -80,9 +96,9 @@ export interface NativeRpc {
   enumerate(): Promise<EnumerateJson>;
   openOutput(rate: number, device: string, buffer: number | null): Promise<OpenOutputJson>;
   position(): Promise<PositionJson>;
-  play(from: number): Promise<void>;
+  play(from: number): Promise<number>;
   pause(): Promise<PositionJson>;
-  seek(pos: number): Promise<void>;
+  seek(pos: number): Promise<number>;
   setAutoStop(enabled: boolean): Promise<void>;
   setTempo(bpm: number): Promise<void>;
   setMasterGain(gain: number): Promise<void>;
@@ -108,9 +124,19 @@ export interface NativeRpc {
   takePcm(id: string): Promise<string>;
   closeInput(): Promise<void>;
   roundTrip(): Promise<{ estimateMs: number }>;
+  /**
+   * Subscribe to the Rust-pushed position/capture events (the perf bridge).
+   * Returns an unlisten fn, or null when events are unavailable — the host
+   * then falls back to the `position`/`capture` poll commands (web parity
+   * fallback). Optional so test rpcs without events still type-check.
+   */
+  subscribe?(handlers: {
+    position: (p: PositionJson) => void;
+    capture: (c: CaptureJson) => void;
+  }): Promise<(() => void) | null>;
 }
 
-/** The default rpc: Tauri `invoke` on the audio_* command surface. */
+/** The default rpc: Tauri `invoke` + `listen` on the audio_* surface. */
 export function defaultRpc(): NativeRpc {
   const call = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -121,9 +147,9 @@ export function defaultRpc(): NativeRpc {
     openOutput: (rate, device, buffer) =>
       call<OpenOutputJson>('audio_open_output', { rate, device, buffer }),
     position: () => call<PositionJson>('audio_position'),
-    play: (from) => call<void>('audio_play', { from }),
+    play: (from) => call<number>('audio_play', { from }),
     pause: () => call<PositionJson>('audio_pause'),
-    seek: (pos) => call<void>('audio_seek', { pos }),
+    seek: (pos) => call<number>('audio_seek', { pos }),
     setAutoStop: (enabled) => call<void>('audio_set_auto_stop', { enabled }),
     setTempo: (bpm) => call<void>('audio_set_tempo', { bpm }),
     setMasterGain: (gain) => call<void>('audio_set_master_gain', { gain }),
@@ -141,6 +167,25 @@ export function defaultRpc(): NativeRpc {
     takePcm: (id) => call<string>('audio_take_pcm', { id }),
     closeInput: () => call<void>('audio_close_input'),
     roundTrip: () => call<{ estimateMs: number }>('audio_round_trip'),
+    subscribe: async (handlers) => {
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        const offPos = await listen<PositionJson>('oj-position', (e) => handlers.position(e.payload));
+        let offCap: (() => void) | null = null;
+        try {
+          offCap = await listen<CaptureJson>('oj-capture', (e) => handlers.capture(e.payload));
+        } catch (err) {
+          offPos();
+          throw err;
+        }
+        return () => {
+          offPos();
+          offCap?.();
+        };
+      } catch {
+        return null; // events unavailable — the host falls back to polls
+      }
+    },
   };
 }
 
@@ -211,6 +256,16 @@ export class NativeAudioHost implements StudioHost {
   private lastPollAt = Number.NEGATIVE_INFINITY;
   private pollInFlight = false;
 
+  // push bridge (Rust-emitted oj-position / oj-capture at ~60 Hz): latest
+  // payloads wait here; the sampler rAF consumes them with ZERO IPC. The
+  // poll commands remain the fallback when events are unavailable.
+  private pushOn = false;
+  private unlisten: (() => void) | null = null;
+  private pushPos: PositionJson | null = null;
+  private pushCap: CaptureJson | null = null;
+  private posEpochSeen = 0;
+  private capEpochSeen = 0;
+
   // capture state (local mirror of the Rust InputCore envelope)
   private armed = false;
   private inputOpen = false;
@@ -226,6 +281,9 @@ export class NativeAudioHost implements StudioHost {
   private lastBucketPeak = 0;
   private recOffset = 0;
   private monitorWanted = false;
+  /** Opened input shape (format ladder outcome) for honest status lines. */
+  private inputFormat = '';
+  private inputChannels = 0;
 
   // output info
   private deviceName = '';
@@ -251,7 +309,7 @@ export class NativeAudioHost implements StudioHost {
     }
   }
 
-  /** Enumerate + open the default output. Throws when Rust reports no usable device — the factory falls back to WebAudio with the reason. */
+  /** Enumerate + open the default output, then subscribe to Rust pushes. Throws when Rust reports no usable device — the factory falls back to WebAudio with the reason. */
   async start(): Promise<void> {
     if (this.started) return;
     const devices = await this.rpc.enumerate();
@@ -267,6 +325,27 @@ export class NativeAudioHost implements StudioHost {
     this.playing = open.playing;
     this.audible = open.position;
     this.started = true;
+    // Perf bridge: Rust pushes position/meter at ~60 Hz; the sampler consumes
+    // them IPC-free. Poll commands stay the fallback when events are missing.
+    if (this.rpc.subscribe) {
+      const un = await this.rpc.subscribe({
+        position: (p) => {
+          this.pushPos = p;
+        },
+        capture: (c) => {
+          this.pushCap = c;
+        },
+      });
+      if (un) {
+        this.unlisten = un;
+        this.pushOn = true;
+      }
+    }
+  }
+
+  /** True when the Rust push bridge is live (poll fallback otherwise). */
+  pushActive(): boolean {
+    return this.pushOn;
   }
 
   get ready(): boolean {
@@ -303,9 +382,34 @@ export class NativeAudioHost implements StudioHost {
     p.catch((e) => console.warn(`omnijam native audio: ${String(e)}`));
   }
 
-  /** One in-flight position poll, riding the sampler rAF (~60 Hz while playing). */
-  private pollPosition(): void {
-    if (this.pollInFlight || !this.outputOpen) return;
+  /**
+   * Advance the transport picture once per sampler tick. Push mode: drain
+   * the latest Rust-emitted payloads — ZERO IPC on this path. Fallback (no
+   * events): one in-flight position poll riding the rAF, exactly like the
+   * pre-push host.
+   */
+  private tickPosition(): void {
+    if (this.pushOn) {
+      const p = this.pushPos;
+      if (p) {
+        this.pushPos = null;
+        this.applyPosition(p);
+      }
+      if (this.armed) {
+        const c = this.pushCap;
+        if (c) {
+          this.pushCap = null;
+          this.acceptCapture(c);
+        }
+      }
+      return;
+    }
+    if (!this.outputOpen) return;
+    // Poll fallback keeps pre-push parity exactly: the transport only polls
+    // while PLAYING (parked = zero IPC). Push mode above consumes capture
+    // events whenever armed, so a parked-transport take still grows live.
+    if (!this.playing) return;
+    if (this.pollInFlight) return;
     const now = performance.now();
     if (now - this.lastPollAt < 8) return;
     this.pollInFlight = true;
@@ -313,16 +417,45 @@ export class NativeAudioHost implements StudioHost {
     this.rpc
       .position()
       .then((p) => {
-        this.playing = p.playing;
-        if (p.playing) {
-          this.audible = audiblePosition(p, this.anchorBlocks, this.anchorSrc);
-        }
+        this.applyPosition(p);
         if (this.armed) void this.pollCapture();
       })
       .catch((e) => console.warn(`omnijam native audio: ${String(e)}`))
       .finally(() => {
         this.pollInFlight = false;
       });
+  }
+
+  /** Apply one position payload (poll reply or pushed event) with epoch drop. */
+  private applyPosition(p: PositionJson): void {
+    if (typeof p.epoch === 'number') {
+      if (p.epoch < this.posEpochSeen) return; // stale pre-seek push
+      this.posEpochSeen = p.epoch;
+    }
+    this.playing = p.playing;
+    if (p.playing) {
+      this.audible = audiblePosition(p, this.anchorBlocks, this.anchorSrc);
+    }
+  }
+
+  /** Accept one capture delta with epoch drop; shared by poll and push. */
+  private acceptCapture(c: CaptureJson): void {
+    if (c.pairs.length > 0) {
+      const merged = mergeEnvelope(this.recPeaks, this.recBuckets, c.newStart, c.pairs);
+      this.recPeaks = merged.peaks;
+      this.recBuckets = merged.buckets;
+      this.captureEvents += 1;
+      // Input meter approximation: strongest peak of the newest pairs.
+      let m = 0;
+      for (let i = 0; i < c.pairs.length; i += 2) {
+        m = Math.max(m, Math.abs(c.pairs[i]), Math.abs(c.pairs[i + 1]));
+      }
+      this.lastBucketPeak = m;
+    }
+    this.recSamplesRaw = c.captured;
+    if (c.bucketSamples > 0) {
+      this.recBucketSamples = Math.max(1, Math.round(c.bucketSamples * this.capRatio));
+    }
   }
 
   /**
@@ -336,22 +469,11 @@ export class NativeAudioHost implements StudioHost {
     return this.rpc
       .capture()
       .then((c) => {
-        if (c.pairs.length > 0) {
-          const merged = mergeEnvelope(this.recPeaks, this.recBuckets, c.newStart, c.pairs);
-          this.recPeaks = merged.peaks;
-          this.recBuckets = merged.buckets;
-          this.captureEvents += 1;
-          // Input meter approximation: strongest peak of the newest pairs.
-          let m = 0;
-          for (let i = 0; i < c.pairs.length; i += 2) {
-            m = Math.max(m, Math.abs(c.pairs[i]), Math.abs(c.pairs[i + 1]));
-          }
-          this.lastBucketPeak = m;
+        if (typeof c.epoch === 'number') {
+          if (c.epoch < this.capEpochSeen) return; // stale pre-arm delta
+          this.capEpochSeen = c.epoch;
         }
-        this.recSamplesRaw = c.captured;
-        if (c.bucketSamples > 0) {
-          this.recBucketSamples = Math.max(1, Math.round(c.bucketSamples * this.capRatio));
-        }
+        this.acceptCapture(c);
       })
       .catch((e) => console.warn(`omnijam native audio: ${String(e)}`))
       .finally(() => {
@@ -367,8 +489,12 @@ export class NativeAudioHost implements StudioHost {
     this.anchorBlocks = 0;
     this.anchorSrc = 0;
     this.audible = start;
-    this.fire(this.rpc.play(start));
-    this.pollPosition();
+    this.fire(
+      this.rpc.play(start).then((epoch) => {
+        if (epoch > this.posEpochSeen) this.posEpochSeen = epoch;
+      }),
+    );
+    this.tickPosition();
   }
 
   /** Pause: park the playhead at the live audible position. */
@@ -377,6 +503,9 @@ export class NativeAudioHost implements StudioHost {
     this.rpc
       .pause()
       .then((p) => {
+        if (typeof p.epoch === 'number' && p.epoch > this.posEpochSeen) {
+          this.posEpochSeen = p.epoch;
+        }
         this.audible = audiblePosition(p, this.anchorBlocks, this.anchorSrc);
         this.anchorBlocks = 0;
         this.anchorSrc = 0;
@@ -389,12 +518,16 @@ export class NativeAudioHost implements StudioHost {
     this.audible = pos;
     this.anchorBlocks = 0;
     this.anchorSrc = 0;
-    this.fire(this.rpc.seek(pos));
-    this.pollPosition();
+    this.fire(
+      this.rpc.seek(pos).then((epoch) => {
+        if (epoch > this.posEpochSeen) this.posEpochSeen = epoch;
+      }),
+    );
+    this.tickPosition();
   }
 
   position(): number {
-    if (this.playing) this.pollPosition();
+    this.tickPosition();
     return this.audible;
   }
 
@@ -488,6 +621,12 @@ export class NativeAudioHost implements StudioHost {
     this.inputId = inputId;
     this.armed = true;
     this.capRatio = arm.rate === SAMPLE_RATE ? 1 : SAMPLE_RATE / arm.rate;
+    if (typeof arm.captureEpoch === 'number' && arm.captureEpoch > this.capEpochSeen) {
+      this.capEpochSeen = arm.captureEpoch;
+    }
+    this.pushCap = null; // never merge a stale pre-arm delta
+    this.inputFormat = arm.format ?? '';
+    this.inputChannels = arm.channels ?? 0;
     this.recSamplesRaw = 0;
     this.recBuckets = 0;
     this.recPeaks = new Float32Array(512);
@@ -564,6 +703,9 @@ export class NativeAudioHost implements StudioHost {
       meter: this.armed || this.inputOpen,
       inputDeviceId: this.inputId,
       captureSamples: this.recSamplesRaw,
+      inputFormat: this.inputFormat,
+      inputChannels: this.inputChannels,
+      pushActive: this.pushOn,
     };
   }
 
@@ -581,7 +723,16 @@ export class NativeAudioHost implements StudioHost {
     const devices = await this.rpc.enumerate();
     return [
       { deviceId: '', label: 'System default' },
-      ...devices.inputs.map((d) => ({ deviceId: d.name, label: d.name })),
+      ...devices.inputs.map((d) => ({
+        deviceId: d.name,
+        label: d.defaultConfig
+          ? `${d.name} — ${d.defaultConfig.rate} Hz ${
+              d.defaultConfig.channels === 1
+                ? 'mono'
+                : `${d.defaultConfig.channels}-ch`
+            } (${d.defaultConfig.sampleFormat})`
+          : d.name,
+      })),
     ];
   }
 
@@ -622,6 +773,16 @@ export class NativeAudioHost implements StudioHost {
   dispose(): void {
     this.armed = false;
     this.playing = false;
+    if (this.unlisten) {
+      const un = this.unlisten;
+      this.unlisten = null;
+      this.pushOn = false;
+      try {
+        un();
+      } catch {
+        // already gone with the webview
+      }
+    }
     this.fire(this.rpc.closeInput());
     // The audio control thread outlives the webview session (it is process
     // state); dropping the output on app exit is Rust's lifecycle.

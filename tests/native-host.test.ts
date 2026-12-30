@@ -135,7 +135,7 @@ function fakeRpc() {
     },
     play: (from) => {
       calls.push(['play', { from }]);
-      return Promise.resolve();
+      return Promise.resolve(1);
     },
     pause: () => {
       calls.push(['pause', {}]);
@@ -143,7 +143,7 @@ function fakeRpc() {
     },
     seek: (pos) => {
       calls.push(['seek', { pos }]);
-      return Promise.resolve();
+      return Promise.resolve(1);
     },
     setAutoStop: (enabled) => {
       calls.push(['setAutoStop', { enabled }]);
@@ -410,5 +410,114 @@ describe('NativeAudioHost orchestration', () => {
     for (let i = 0; i < samples.length; i++) {
       expect(back![i] === samples[i]).toBe(true);
     }
+  });
+});
+
+describe('push bridge (Rust-emitted events)', () => {
+  /** fakeRpc plus a live subscribe channel the test fires manually. */
+  function pushRpc() {
+    const base = fakeRpc();
+    const handlers: {
+      position?: (p: Record<string, unknown>) => void;
+      capture?: (c: Record<string, unknown>) => void;
+    } = {};
+    let state = 0; // 1 = subscribed, -1 = unlistened
+    base.rpc.subscribe = async (h) => {
+      state = 1;
+      handlers.position = h.position as unknown as (p: Record<string, unknown>) => void;
+      handlers.capture = h.capture as unknown as (c: Record<string, unknown>) => void;
+      return () => {
+        state = -1;
+      };
+    };
+    return { ...base, handlers, subState: () => state };
+  }
+
+  it('position pushes drive the playhead with ZERO position IPC', async () => {
+    const { rpc, calls, handlers } = pushRpc();
+    const host = new NativeAudioHost(rpc);
+    await host.start();
+    expect(host.pushActive!()).toBe(true);
+    host.play(1000);
+    await settle();
+    handlers.position!({ src: 2500, enginePos: 4000, blocks: 20, playing: true, underruns: 0, epoch: 2 });
+    host.position(); // consumes the pushed payload; no rpc.position call
+    await settle();
+    expect(host.position()).toBe(4000 - 60);
+    expect(calls.some((c) => c[0] === 'position')).toBe(false);
+  });
+
+  it('drops stale pushes whose epoch predates the last transport command', async () => {
+    const { rpc, handlers } = pushRpc();
+    const host = new NativeAudioHost(rpc);
+    await host.start();
+    rpc.play = () => Promise.resolve(5); // seek-class transport epoch
+    host.play(0);
+    await settle();
+    handlers.position!({ src: 100, enginePos: 9000, blocks: 5, playing: true, underruns: 0, epoch: 4 });
+    host.position();
+    await settle();
+    expect(host.position()).toBe(0); // epoch 4 < 5 — dropped, playhead unchanged
+    handlers.position!({ src: 100, enginePos: 9000, blocks: 5, playing: true, underruns: 0, epoch: 5 });
+    host.position();
+    await settle();
+    const lead = 5 * BLOCK_SIZE - 100;
+    expect(host.position()).toBe(9000 - lead); // current-epoch push applies
+  });
+
+  it('capture pushes merge while armed — no capture IPC', async () => {
+    const { rpc, calls, handlers, pushCapture } = pushRpc();
+    const host = new NativeAudioHost(rpc);
+    await host.start();
+    await host.startRecording('');
+    pushCapture(4096);
+    handlers.capture!({
+      captured: 4096,
+      buckets: 4,
+      bucketSamples: 1024,
+      newStart: 0,
+      pairs: [0.5, -0.5, 0.25, -0.25, 0.125, -0.125, 0.0625, -0.0625],
+      armed: true,
+      epoch: 9,
+    });
+    host.position(); // consumes the pushed delta
+    await settle();
+    const info = host.captureInfo();
+    expect(info.samples).toBe(4096);
+    expect(info.peakBuckets).toBe(4);
+    expect(calls.some((c) => c[0] === 'capture')).toBe(true); // arm-time poll only
+    const captureCalls = calls.filter((c) => c[0] === 'capture').length;
+    host.position();
+    host.position();
+    await settle();
+    expect(calls.filter((c) => c[0] === 'capture').length).toBe(captureCalls); // pushes feed it
+  });
+
+  it('dispose detaches the event subscription', async () => {
+    const { rpc, subState } = pushRpc();
+    const host = new NativeAudioHost(rpc);
+    await host.start();
+    expect(subState()).toBe(1);
+    host.dispose();
+    expect(subState()).toBe(-1);
+    expect(host.pushActive!()).toBe(false);
+  });
+
+  it('falls back to polls when events are unavailable (no subscribe)', async () => {
+    const { rpc, calls } = fakeRpc();
+    const host = new NativeAudioHost(rpc);
+    await host.start();
+    expect(host.pushActive!()).toBe(false);
+    const reply = poll(2500, 4000, 20, true);
+    rpc.position = () => {
+      calls.push(['position', {}]);
+      return Promise.resolve(reply);
+    };
+    host.play(1000);
+    await new Promise((r) => setTimeout(r, 12)); // past the 8 ms poll gate
+    host.position();
+    await settle();
+    expect(host.position()).toBe(4000 - 60);
+    expect(calls.some((c) => c[0] === 'position')).toBe(true);
   });
 });

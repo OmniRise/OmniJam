@@ -33,6 +33,24 @@ export function isAudioFile(file: { name: string; type: string }): boolean {
   return /\.(wav|mp3|ogg|oga|flac|m4a|aac|opus|webm)$/i.test(file.name);
 }
 
+/** True when a dropped file is a saved OmniJam project (open path, not import). */
+export function isProjectFile(file: { name: string; type: string }): boolean {
+  return /\.omnijam$/i.test(file.name);
+}
+
+/**
+ * Split a dropped FileList into project files (open path) and audio files
+ * (import path), order preserved within each group. The first project file
+ * wins when several are dropped at once — a window drop opens ONE project.
+ */
+export function splitDroppedFiles(files: ArrayLike<File>): { projects: File[]; audio: File[] } {
+  const list = Array.from(files);
+  return {
+    projects: list.filter(isProjectFile),
+    audio: list.filter((f) => !isProjectFile(f) && isAudioFile(f)),
+  };
+}
+
 /** Average all channels of an AudioBuffer into one mono Float32Array. */
 export function downmix(buffer: AudioBuffer): Float32Array {
   const channels = buffer.numberOfChannels;

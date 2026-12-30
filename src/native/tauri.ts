@@ -182,25 +182,103 @@ export async function onOpenPathEvent(cb: (path: string) => void): Promise<() =>
 }
 
 /**
- * Close-confirm guard: intercepts window close while the project is dirty
- * and asks via a native dialog before destroying the window.
+ * Close-confirm guard. THE single choke point for every close trigger —
+ * topbar X, OS titlebar X, Alt-F4, taskbar close, WM_CLOSE all funnel into
+ * the window's CloseRequested event, so one listener covers them all.
+ *
+ * Lifecycle (P0 hardening after the v0.2.0 "unkillable window" regression):
+ * 1. Clean project → return WITHOUT preventDefault: the default close
+ *    proceeds immediately, no dialog, no plugin in the loop.
+ * 2. Dirty project → preventDefault, then the caller's in-page confirm
+ *    (Save / Discard / Cancel — see Studio). Every branch TERMINATES:
+ *    'save'|'discard' → destroy; 'cancel' → explicit stay; timeout or a
+ *    thrown/rejected confirm → destroy ANYWAY. An unkillable app is worse
+ *    than a lost dialog (v0.2.0 swallowed closes forever when the native
+ *    ask() never settled: preventDefault + a hanging promise = the handler
+ *    died unhandled on every further close attempt).
+ * 3. Re-entrant close requests while terminating → preventDefault + return,
+ *    so destroy() is dispatched exactly once.
  */
-export async function installCloseGuard(isDirty: () => boolean): Promise<void> {
-  if (!isNative) return;
-  const [{ getCurrentWindow }, { ask }] = await Promise.all([
-    import('@tauri-apps/api/window'),
-    import('@tauri-apps/plugin-dialog'),
-  ]);
-  const win = getCurrentWindow();
-  await win.onCloseRequested(async (event) => {
-    if (!isDirty()) return;
+export type CloseChoice = 'save' | 'discard' | 'cancel';
+
+/** Structural types so the handler is unit-testable without Tauri. */
+export interface CloseEventLike {
+  preventDefault(): void;
+}
+export interface CloseWinLike {
+  destroy(): Promise<void>;
+  close(): Promise<void>;
+}
+export interface CloseGuardOpts {
+  watchdogMs?: number;
+  onGuardEvent?: (why: string) => void;
+}
+
+/**
+ * The CloseRequested handler (pure logic, no Tauri imports — unit-tested in
+ * tests/native-close-guard.test.ts). See installCloseGuard for the contract.
+ */
+export function closeRequestedHandler(
+  win: CloseWinLike,
+  isDirty: () => boolean,
+  confirmDirty: () => Promise<CloseChoice>,
+  opts?: CloseGuardOpts,
+): (event: CloseEventLike) => Promise<void> {
+  const watchdogMs = opts?.watchdogMs ?? 15_000;
+  let terminating = false;
+  let confirming = false;
+  return async (event) => {
+    if (terminating) {
+      event.preventDefault(); // destroy already dispatched — nothing to decide
+      opts?.onGuardEvent?.('close ignored: already terminating');
+      return;
+    }
+    if (!isDirty()) return; // clean: default close, no dialog
     event.preventDefault();
-    const quit = await ask('The project has changes not saved to a file or slot. Quit anyway?', {
-      title: 'OmniJam Studio',
-      kind: 'warning',
-      okLabel: 'Quit',
-      cancelLabel: 'Stay',
-    });
-    if (quit) await win.destroy();
-  });
+    if (confirming) {
+      // The confirm dialog owns the decision — extra X presses (Alt-F4 spam)
+      // must not stack second dialogs on top of it.
+      opts?.onGuardEvent?.('close ignored: confirm already open');
+      return;
+    }
+    confirming = true;
+    opts?.onGuardEvent?.('close held: dirty project');
+    let choice: CloseChoice | 'timeout';
+    try {
+      choice = await Promise.race([
+        confirmDirty(),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), watchdogMs)),
+      ]);
+    } catch (e) {
+      opts?.onGuardEvent?.(`confirm failed (${String(e)}) — closing anyway`);
+      choice = 'timeout'; // a dead confirm path must never trap the user
+    }
+    confirming = false;
+    if (choice === 'cancel') return; // explicit stay — window remains open
+    terminating = true;
+    opts?.onGuardEvent?.(
+      choice === 'timeout' ? 'watchdog fired — closing anyway' : `close confirmed (${choice})`,
+    );
+    try {
+      await win.destroy(); // skips onCloseRequested: no re-entry, no guard loop
+    } catch (e) {
+      opts?.onGuardEvent?.(`destroy failed (${String(e)}) — falling back to close`);
+      try {
+        await win.close();
+      } catch {
+        opts?.onGuardEvent?.('close fallback also failed — window left to the OS');
+      }
+    }
+  };
+}
+
+export async function installCloseGuard(
+  isDirty: () => boolean,
+  confirmDirty: () => Promise<CloseChoice>,
+  opts?: CloseGuardOpts,
+): Promise<void> {
+  if (!isNative) return;
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  const win = getCurrentWindow();
+  await win.onCloseRequested(closeRequestedHandler(win, isDirty, confirmDirty, opts));
 }

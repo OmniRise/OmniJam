@@ -2,11 +2,13 @@
  * Native-only updater affordance for the topbar: a quiet chip that appears
  * when a new version is published on GitHub Releases. Click = download +
  * install + relaunch. Never rendered in web builds (isNative gate).
+ * confirmBeforeInstall: Studio's dirty-project gate — an update restarts the
+ * app, so unsaved changes must be confirmed away first (P0 lifecycle).
  */
 import { useEffect, useState, type ReactElement } from 'react';
 import { checkForUpdate, installUpdateAndRelaunch, isNative, type NativeUpdate } from './tauri.js';
 
-export function UpdaterChip(): ReactElement | null {
+export function UpdaterChip(props: { confirmBeforeInstall?: () => Promise<boolean> }): ReactElement | null {
   const [update, setUpdate] = useState<NativeUpdate | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -24,8 +26,15 @@ export function UpdaterChip(): ReactElement | null {
       disabled={busy}
       title={`OmniJam ${update.version} is available — installs, then relaunches`}
       onClick={() => {
-        setBusy(true);
-        void installUpdateAndRelaunch().finally(() => setBusy(false));
+        void (async (): Promise<void> => {
+          try {
+            if (props.confirmBeforeInstall && !(await props.confirmBeforeInstall())) return;
+            setBusy(true);
+            await installUpdateAndRelaunch();
+          } finally {
+            setBusy(false);
+          }
+        })();
       }}
     >
       {busy ? 'Updating…' : 'Update available — Restart to update'}

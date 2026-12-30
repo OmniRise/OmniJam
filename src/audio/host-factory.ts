@@ -34,6 +34,11 @@ export interface RecorderStateInfo {
   meter: boolean;
   inputDeviceId: string;
   captureSamples: number;
+  /** Native-only: the format-ladder outcome for the open input. */
+  inputFormat?: string;
+  inputChannels?: number;
+  /** Native-only: true when the Rust push bridge is live (poll fallback otherwise). */
+  pushActive?: boolean;
 }
 
 /** The live-capture snapshot the recording-aware UI consumes per frame. */
@@ -139,6 +144,10 @@ export async function createStudioHost(): Promise<PickedHost> {
       note: isNative ? 'native audio disabled (omnijam-native-audio=off) — WebAudio backend' : '',
     };
   }
+  // Probe-only perf harness (inert without the OJ_PERF env on the shell) —
+  // starts BEFORE host boot so the frame sampler covers startup too.
+  const { bootPerfHarness } = await import('../native/perf.js');
+  bootPerfHarness();
   const { NativeAudioHost } = await import('./native-host.js');
   const nat = new NativeAudioHost();
   try {

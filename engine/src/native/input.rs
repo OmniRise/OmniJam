@@ -121,7 +121,8 @@ impl InputCore {
 
     /// Feed one device callback (interleaved, `channels` interleaved
     /// channels — 1 duplicates to L/R like the worklet, 2 is taken as-is,
-    /// >2 takes the first two and ignores the rest). Ignored while unarmed.
+    /// >2 folds to one mono bus: the mean of every channel, duplicated to
+    /// L/R). Ignored while unarmed.
     pub fn push_interleaved(&mut self, data: &[f32], channels: usize) {
         if !self.armed {
             return;
@@ -129,14 +130,35 @@ impl InputCore {
         let ch = channels.max(1);
         let frames = data.len() / ch;
         for f in 0..frames {
-            let l = data[f * ch];
-            let r = if ch == 1 { l } else { data[f * ch + 1] };
-            self.buf_l.push(l);
-            self.buf_r.push(r);
-            self.captured += 1;
-            if self.buf_l.len() >= CHUNK_FRAMES {
-                self.flush_chunk();
-            }
+            let (l, r) = f32_frame_l_r(data, f, ch);
+            self.push_frame(l, r);
+        }
+    }
+
+    /// i16 device callback (format ladder step: real headset mics expose
+    /// i16). Samples convert exactly (`v / 32768.0`), then follow the SAME
+    /// per-frame rules as `push_interleaved` — chunk/envelope/landing
+    /// semantics are byte-identical to an f32 stream of the same samples.
+    pub fn push_interleaved_i16(&mut self, data: &[i16], channels: usize) {
+        if !self.armed {
+            return;
+        }
+        let ch = channels.max(1);
+        let frames = data.len() / ch;
+        for f in 0..frames {
+            let (l, r) = i16_frame_l_r(data, f, ch);
+            self.push_frame(l, r);
+        }
+    }
+
+    /// One frame into the chunk assembler (4096-frame flush gate).
+    #[inline]
+    fn push_frame(&mut self, l: f32, r: f32) {
+        self.buf_l.push(l);
+        self.buf_r.push(r);
+        self.captured += 1;
+        if self.buf_l.len() >= CHUNK_FRAMES {
+            self.flush_chunk();
         }
     }
 
@@ -270,6 +292,11 @@ pub struct NativeInputStream {
     pub device_name: String,
     pub device_rate: u32,
     pub buffer_frames: Option<u32>,
+    /// Channels the device was opened with (1 = duplicated, 2 = as-is,
+    /// >2 = folded to mono).
+    pub device_channels: u16,
+    /// Sample format the ladder picked ("F32" or "I16").
+    pub device_format: String,
 }
 
 impl NativeInputStream {
@@ -287,23 +314,20 @@ impl NativeInputStream {
 }
 
 /// Open a real input stream feeding a fresh armed-later `InputCore`.
-/// `device_name = None` uses the default input device. f32 mono or stereo
-/// (worklet parity: mono duplicates to L/R); other channel counts are an
-/// error rather than a silent fold.
+/// `device_name = None` uses the default input device. The INPUT FORMAT
+/// LADDER picks the config (f32 mono/stereo → f32 native default → i16
+/// mono/stereo → i16 native default); i16 streams convert in the chunk
+/// builder, channels beyond stereo fold to one mono bus.
 pub fn open_input_stream(
     device_name: Option<&str>,
     requested_rate: Option<u32>,
     requested_buffer: Option<u32>,
 ) -> Result<NativeInputStream, super::NativeAudioError> {
     use cpal::traits::{DeviceTrait, StreamTrait};
-    use cpal::BufferSize;
+    use cpal::SampleFormat;
 
-    let (device, mut stream_config, window) = super::output::pick_device_and_config(
-        super::output::Direction::Input,
-        device_name,
-        requested_rate,
-        &[1, 2],
-    )?;
+    let (device, mut stream_config, window, format) =
+        super::output::pick_input_stream(device_name, requested_rate)?;
     let buffer_frames = match (requested_buffer, window) {
         (Some(req), Some((min, max))) => {
             let clamped = super::config::BufferConfig {
@@ -311,32 +335,53 @@ pub fn open_input_stream(
                 max_frames: max,
             }
             .clamp(req);
-            stream_config.buffer_size = BufferSize::Fixed(clamped);
+            stream_config.buffer_size = cpal::BufferSize::Fixed(clamped);
             Some(clamped)
         }
         (Some(req), None) => {
-            stream_config.buffer_size = BufferSize::Fixed(req);
+            stream_config.buffer_size = cpal::BufferSize::Fixed(req);
             Some(req)
         }
         (None, _) => None,
     };
     let name = device.name().unwrap_or_else(|_| String::from("(unnamed)"));
     let device_rate = stream_config.sample_rate.0;
+    let device_channels = stream_config.channels;
     let core = Arc::new(Mutex::new(InputCore::new(device_rate)));
     let core_cb = Arc::clone(&core);
     let err_fn = move |e| eprintln!("omnijam input stream error: {e}");
-    let channels = stream_config.channels;
-    let stream = device
-        .build_input_stream::<f32, _, _>(
-            &stream_config,
-            move |data: &[f32], _info| {
-                let mut core = core_cb.lock().expect("input core poisoned");
-                core.push_interleaved(data, channels as usize);
-            },
-            err_fn,
-            None,
-        )
-        .map_err(|e| super::NativeAudioError::StreamFailed(e.to_string()))?;
+    let channels = device_channels as usize;
+    let stream = match format {
+        SampleFormat::F32 => device
+            .build_input_stream::<f32, _, _>(
+                &stream_config,
+                move |data: &[f32], _info: &cpal::InputCallbackInfo| {
+                    let mut core = core_cb.lock().expect("input core poisoned");
+                    core.push_interleaved(data, channels);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| super::NativeAudioError::StreamFailed(e.to_string()))?,
+        SampleFormat::I16 => device
+            .build_input_stream::<i16, _, _>(
+                &stream_config,
+                move |data: &[i16], _info: &cpal::InputCallbackInfo| {
+                    let mut core = core_cb.lock().expect("input core poisoned");
+                    core.push_interleaved_i16(data, channels);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| super::NativeAudioError::StreamFailed(e.to_string()))?,
+        other => {
+            // The ladder only returns F32/I16; this is a bug guard, not a
+            // reachable user-facing path.
+            return Err(super::NativeAudioError::UnsupportedFormat(format!(
+                "input ladder picked unsupported format {other:?}"
+            )));
+        }
+    };
     stream
         .play()
         .map_err(|e| super::NativeAudioError::StreamFailed(e.to_string()))?;
@@ -346,5 +391,49 @@ pub fn open_input_stream(
         device_name: name,
         device_rate,
         buffer_frames,
+        device_channels,
+        device_format: format!("{format}"),
     })
+}
+
+/// Per-frame L/R pair for an f32 device callback: 1 duplicates, 2 takes
+/// both, >2 folds every channel to one mono bus (mean) duplicated to L/R.
+#[inline]
+fn f32_frame_l_r(data: &[f32], f: usize, ch: usize) -> (f32, f32) {
+    match ch {
+        1 => {
+            let l = data[f];
+            (l, l)
+        }
+        2 => (data[f * 2], data[f * 2 + 1]),
+        _ => {
+            let mut acc = 0.0f32;
+            for c in 0..ch {
+                acc += data[f * ch + c];
+            }
+            let m = acc / ch as f32;
+            (m, m)
+        }
+    }
+}
+
+/// i16 twin of `f32_frame_l_r` (exact `v / 32768.0` conversion first).
+#[inline]
+fn i16_frame_l_r(data: &[i16], f: usize, ch: usize) -> (f32, f32) {
+    const SCALE: f32 = 1.0 / 32_768.0;
+    match ch {
+        1 => {
+            let l = data[f] as f32 * SCALE;
+            (l, l)
+        }
+        2 => (data[f * 2] as f32 * SCALE, data[f * 2 + 1] as f32 * SCALE),
+        _ => {
+            let mut acc = 0.0f32;
+            for c in 0..ch {
+                acc += data[f * ch + c] as f32;
+            }
+            let m = acc * SCALE / ch as f32;
+            (m, m)
+        }
+    }
 }

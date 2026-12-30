@@ -493,6 +493,194 @@ fn assert_stream_eq(a: &mut StreamingResampler, b: &mut StreamingResampler, pull
 }
 
 // ---------------------------------------------------------------------------
+// input format ladder (founder bug 1) — i16 streams + multichannel fold +
+// the picker matrix, all hardware-free
+// ---------------------------------------------------------------------------
+
+use engine::native::{choose_input_config, InputPick, InputRangeSpec};
+
+fn ispec(format: cpal::SampleFormat, channels: u16, lo: u32, hi: u32) -> InputRangeSpec {
+    InputRangeSpec {
+        format,
+        channels,
+        min_rate: lo,
+        max_rate: hi,
+        min_buffer: None,
+        max_buffer: None,
+    }
+}
+
+/// REQUIRED (founder bug 1): an i16 mono device stream must produce chunk /
+/// envelope / landing output BIT-IDENTICAL to an f32 stream of the same
+/// samples — the existing worklet-parity fixtures, fed through the i16
+/// conversion the format ladder adds.
+#[test]
+fn i16_mono_input_matches_f32_fixture_semantics() {
+    // Same shape as `chunk_assembler_matches_worklet_semantics`: 10 odd
+    // callbacks of 777 mono frames → 1 full chunk + a disarm tail.
+    let mut rec_i16 = InputCore::new(48_000);
+    let mut rec_f32 = InputCore::new(48_000);
+    rec_i16.arm();
+    rec_f32.arm();
+    let mut converted: Vec<f32> = Vec::new();
+    for k in 0..10i16 {
+        let n = 777usize;
+        let device: Vec<i16> = (0..n)
+            .map(|i| {
+                let v = ((i as i16) + k * 13).clamp(-9000, 9000);
+                v
+            })
+            .collect();
+        let twin: Vec<f32> = device.iter().map(|v| *v as f32 / 32_768.0).collect();
+        converted.extend_from_slice(&twin);
+        rec_f32.push_interleaved(&twin, 1);
+        rec_i16.push_interleaved_i16(&device, 1);
+    }
+    assert_eq!(rec_i16.captured_frames(), 7_770);
+    rec_i16.disarm();
+    rec_f32.disarm();
+    assert_eq!(
+        rec_i16.capture_info(),
+        rec_f32.capture_info(),
+        "envelope identical"
+    );
+    // Landing parity FIRST (take_chunks drains): (L+R)/2 of the duplicated
+    // mono == the converted samples, no resample at equal rates.
+    let landing = rec_i16.landing(48_000);
+    assert_eq!(landing.mono_project_rate, converted);
+    assert_eq!(landing.frames_captured, 7_770);
+    let chunks_i16 = rec_i16.take_chunks();
+    let chunks_f32 = rec_f32.take_chunks();
+    assert_eq!(chunks_i16.len(), 2);
+    assert_eq!(chunks_i16, chunks_f32, "chunks bit-identical to the f32 path");
+    assert_eq!(chunks_i16[0].frames, CHUNK_FRAMES);
+    assert_eq!(chunks_i16[1].frames, 7_770 - CHUNK_FRAMES);
+    for c in &chunks_i16 {
+        assert_eq!(c.left, c.right, "mono input duplicates to L/R");
+    }
+
+    // 44.1 kHz i16 capture → 48 kHz landing through the offline kernel,
+    // BIT-IDENTICAL to the f32 twin (the existing 44.1k fixture only
+    // asserts length; this asserts full conversion parity).
+    let mut rec = InputCore::new(44_100);
+    rec.arm();
+    rec.push_interleaved_i16(&vec![16_384i16; 44_100], 1); // 1 s of DC @ 0.5
+    rec.disarm();
+    let mut rec_twin = InputCore::new(44_100);
+    rec_twin.arm();
+    rec_twin.push_interleaved(&vec![0.5f32; 44_100], 1);
+    rec_twin.disarm();
+    let landing = rec.landing(48_000);
+    let landing_twin = rec_twin.landing(48_000);
+    assert_eq!(landing.mono_project_rate.len(), 48_000, "1 s @44.1k → 48k");
+    assert_eq!(
+        landing.mono_project_rate, landing_twin.mono_project_rate,
+        "i16 44.1k landing == f32 44.1k landing"
+    );
+}
+
+/// Channels beyond stereo fold to ONE mono bus (mean of all channels,
+/// duplicated to L/R) — envelope, peaks and landing all read the fold.
+#[test]
+fn multichannel_input_folds_to_mono_bus() {
+    let mut rec = InputCore::new(48_000);
+    rec.arm();
+    let frame = [0.4f32, 0.8, -0.2, 1.0];
+    let data: Vec<f32> = frame.iter().cycle().copied().take(4 * 100).collect();
+    rec.push_interleaved(&data, 4);
+    rec.disarm();
+    assert_eq!(rec.captured_frames(), 100);
+    let (_, peaks, buckets, bucket_samples) = rec.capture_info();
+    assert_eq!(buckets, 1, "100 frames = one partial bucket");
+    assert_eq!(bucket_samples, PEAK_BUCKET);
+    let m = (0.4 + 0.8 - 0.2 + 1.0) / 4.0;
+    assert_eq!(peaks[0], m, "bucket min == fold");
+    assert_eq!(peaks[1], m, "bucket max == fold");
+    let landing = rec.landing(48_000);
+    assert_eq!(landing.mono_project_rate, vec![m; 100]);
+    let chunks = rec.take_chunks();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].frames, 100);
+    assert_eq!(chunks[0].min, m);
+    assert_eq!(chunks[0].max, m);
+    assert!((chunks[0].left[42] - m).abs() < 1e-6);
+}
+
+/// The picker matrix — every real-device shape picks the right rung.
+#[test]
+fn input_format_ladder_matrix() {
+    use cpal::SampleFormat as F;
+
+    // Step 1: f32 stereo at the requested rate — pre-ladder path, unchanged.
+    let specs = vec![ispec(F::F32, 2, 44_100, 96_000)];
+    let (pick, _) = choose_input_config(&specs, None, Some(48_000)).expect("step 1");
+    assert_eq!(
+        pick,
+        InputPick { format: F::F32, channels: 2, rate: 48_000, native_default: false }
+    );
+
+    // Step 1 keeps first-fit in DEVICE ORDER (old picker parity).
+    let specs = vec![ispec(F::F32, 1, 16_000, 16_000), ispec(F::F32, 2, 44_100, 96_000)];
+    let (pick, _) = choose_input_config(&specs, None, Some(48_000)).expect("order");
+    assert_eq!(pick.channels, 2, "48k fits only the second range");
+    let (pick, _) = choose_input_config(&specs, None, Some(16_000)).expect("order 16k");
+    assert_eq!(pick.channels, 1, "16k fits the first range");
+
+    // Step 2: f32 mono/stereo fallback — highest max rate, request clamped.
+    let specs = vec![ispec(F::F32, 2, 8_000, 16_000)];
+    let (pick, _) = choose_input_config(&specs, None, Some(48_000)).expect("step 2");
+    assert_eq!(pick.rate, 16_000);
+    assert!(!pick.native_default);
+
+    // Step 3: f32 native default (6ch mic array with no mono/stereo f32).
+    let specs = vec![ispec(F::F32, 6, 48_000, 48_000)];
+    let (pick, _) =
+        choose_input_config(&specs, Some((F::F32, 6, 48_000)), Some(48_000)).expect("step 3");
+    assert_eq!(
+        pick,
+        InputPick { format: F::F32, channels: 6, rate: 48_000, native_default: true }
+    );
+
+    // Step 4: i16 stereo at the requested rate when no f32 exists.
+    let specs = vec![ispec(F::I16, 2, 44_100, 48_000)];
+    let (pick, _) = choose_input_config(&specs, None, Some(48_000)).expect("step 4");
+    assert_eq!(
+        pick,
+        InputPick { format: F::I16, channels: 2, rate: 48_000, native_default: false }
+    );
+
+    // Step 5: THE FOUNDER'S HEADSET SHAPE — i16 mono 8k..16k, project 48k
+    // requested → best native rate, clamped.
+    let specs = vec![ispec(F::I16, 1, 8_000, 16_000)];
+    let (pick, _) =
+        choose_input_config(&specs, Some((F::I16, 1, 16_000)), Some(48_000)).expect("step 5");
+    assert_eq!(
+        pick,
+        InputPick { format: F::I16, channels: 1, rate: 16_000, native_default: false }
+    );
+
+    // f32 wins over i16 at equal shape, regardless of list order.
+    let specs = vec![ispec(F::I16, 2, 48_000, 48_000), ispec(F::F32, 2, 48_000, 48_000)];
+    let (pick, _) = choose_input_config(&specs, None, Some(48_000)).expect("f32 first");
+    assert_eq!(pick.format, F::F32);
+
+    // Step 6: i16 native default when no mono/stereo i16 range exists.
+    let specs = vec![ispec(F::I16, 4, 16_000, 16_000)];
+    let (pick, _) =
+        choose_input_config(&specs, Some((F::I16, 4, 16_000)), Some(48_000)).expect("step 6");
+    assert_eq!(
+        pick,
+        InputPick { format: F::I16, channels: 4, rate: 16_000, native_default: true }
+    );
+
+    // Step 7: u16-only device → honest error naming what it offers.
+    let specs = vec![ispec(F::U16, 1, 8_000, 16_000)];
+    let err = choose_input_config(&specs, None, Some(48_000)).expect_err("step 7");
+    assert!(err.contains("no usable input configuration"), "{err}");
+    assert!(err.contains("U16"), "error names the observed format: {err}");
+}
+
+// ---------------------------------------------------------------------------
 // live-audio (REAL hardware — never on CI runners)
 // ---------------------------------------------------------------------------
 

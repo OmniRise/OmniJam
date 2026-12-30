@@ -40,8 +40,8 @@ pub use input::{
     PEAK_BUCKET,
 };
 pub use output::{
-    list_input_devices, list_output_devices, open_output_stream, DeviceConfigInfo, DeviceInfo,
-    NativeOutputStream, OutputCore,
+    choose_input_config, list_input_devices, list_output_devices, open_output_stream,
+    DeviceConfigInfo, DeviceInfo, InputPick, InputRangeSpec, NativeOutputStream, OutputCore,
 };
 pub use stream_resampler::StreamingResampler;
 

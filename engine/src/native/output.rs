@@ -233,12 +233,41 @@ pub struct DeviceConfigInfo {
     pub max_buffer_frames: Option<u32>,
 }
 
-/// An enumerated device: name, default flag, supported configs.
+/// An enumerated device: name, default flag, supported configs, and (inputs
+/// only) the host's native default config — the picker's rate/channels
+/// annotation and the WASAPI input-endpoint proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub name: String,
     pub is_default: bool,
     pub configs: Vec<DeviceConfigInfo>,
+    /// The host default config for THIS direction (`None` when the host
+    /// cannot name one). Populated from `default_input_config()` for input
+    /// enumeration; a `None` there on WASAPI means the endpoint is render-only
+    /// and the device is skipped from the input list entirely.
+    pub default_config: Option<DeviceConfigInfo>,
+}
+
+/// Plain-data cpal input range (unit-testable ladder input).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRangeSpec {
+    pub format: cpal::SampleFormat,
+    pub channels: u16,
+    pub min_rate: u32,
+    pub max_rate: u32,
+    pub min_buffer: Option<u32>,
+    pub max_buffer: Option<u32>,
+}
+
+/// The format ladder's outcome for one input device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputPick {
+    pub format: cpal::SampleFormat,
+    pub channels: u16,
+    pub rate: u32,
+    /// True when the rate came from the device's native default config
+    /// rather than from a requested-rate match.
+    pub native_default: bool,
 }
 
 fn safe_default_host() -> Result<cpal::Host, NativeAudioError> {
@@ -270,21 +299,50 @@ fn enumerate(direction: Direction) -> Result<Vec<DeviceInfo>, NativeAudioError> 
         let name = device.name().unwrap_or_else(|_| String::from("(unnamed)"));
         // Each direction returns its own iterator type, but the ITEM type is
         // the same — materialize per-arm to one Vec.
-        let ranges: Vec<cpal::SupportedStreamConfigRange> = match direction {
-            Direction::Output => match device.supported_output_configs() {
-                Ok(it) => it.collect(),
-                Err(_) => continue, // device reports no configs in this direction
-            },
-            Direction::Input => match device.supported_input_configs() {
-                Ok(it) => it.collect(),
-                Err(_) => continue,
-            },
-        };
+        let (ranges, default_config): (Vec<cpal::SupportedStreamConfigRange>, Option<DeviceConfigInfo>) =
+            match direction {
+                Direction::Output => match device.supported_output_configs() {
+                    Ok(it) => (it.collect(), None),
+                    Err(_) => continue, // device reports no configs in this direction
+                },
+                Direction::Input => {
+                    // INPUT ENDPOINT PROOF (founder bug 2): on WASAPI cpal's
+                    // `devices()` yields BOTH endpoint directions and a
+                    // render-only endpoint answers `supported_input_configs()`
+                    // with an EMPTY Ok — so "Haut-parleurs" (Speakers) used to
+                    // enter the mic picker with zero configs. A device is an
+                    // input iff the host can name a default INPUT config for
+                    // it (WASAPI: `default_input_config()` fails with
+                    // StreamTypeNotSupported on render endpoints).
+                    let default_input = device.default_input_config().ok();
+                    if default_input.is_none() {
+                        continue;
+                    }
+                    match device.supported_input_configs() {
+                        Ok(it) => {
+                            let ranges: Vec<_> = it.collect();
+                            if ranges.is_empty() {
+                                continue;
+                            }
+                            let dc = default_input.map(|c| DeviceConfigInfo {
+                                sample_format: format!("{:?}", c.sample_format()),
+                                channels: c.channels(),
+                                min_sample_rate: c.sample_rate().0,
+                                max_sample_rate: c.sample_rate().0,
+                                min_buffer_frames: None,
+                                max_buffer_frames: None,
+                            });
+                            (ranges, dc)
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            };
         let configs = ranges
-            .into_iter()
+            .iter()
             .map(|r| {
                 let (min_b, max_b) =
-                    buffer_window(&r).map_or((None, None), |(a, b)| (Some(a), Some(b)));
+                    buffer_window(r).map_or((None, None), |(a, b)| (Some(a), Some(b)));
                 DeviceConfigInfo {
                     sample_format: format!("{:?}", r.sample_format()),
                     channels: r.channels(),
@@ -299,6 +357,7 @@ fn enumerate(direction: Direction) -> Result<Vec<DeviceInfo>, NativeAudioError> 
             is_default: default_name.as_deref() == Some(name.as_str()),
             name,
             configs,
+            default_config,
         });
     }
     Ok(out)
@@ -307,6 +366,14 @@ fn enumerate(direction: Direction) -> Result<Vec<DeviceInfo>, NativeAudioError> 
 pub(crate) enum Direction {
     Output,
     Input,
+}
+
+impl Copy for Direction {}
+
+impl Clone for Direction {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// List output devices with names, default flag, supported sample rates and
@@ -335,26 +402,7 @@ pub(crate) fn pick_device_and_config(
     channels_ok: &[u16],
 ) -> Result<PickedStream, NativeAudioError> {
     let host = safe_default_host()?;
-    let device = match device_name {
-        Some(name) => {
-            let devices = host
-                .devices()
-                .map_err(|e| NativeAudioError::HostUnavailable(e.to_string()))?;
-            let mut found = None;
-            for d in devices {
-                if d.name().ok().as_deref() == Some(name) {
-                    found = Some(d);
-                    break;
-                }
-            }
-            found.ok_or_else(|| NativeAudioError::NoSuchDevice(name.to_string()))?
-        }
-        None => match direction {
-            Direction::Output => host.default_output_device(),
-            Direction::Input => host.default_input_device(),
-        }
-        .ok_or_else(|| NativeAudioError::NoSuchDevice("no default device".to_string()))?,
-    };
+    let device = find_device(&host, direction, device_name)?;
 
     let ranges: Vec<cpal::SupportedStreamConfigRange> = match direction {
         Direction::Output => device
@@ -412,6 +460,166 @@ pub(crate) fn pick_device_and_config(
             )
         }
     )))
+}
+
+/// Device lookup shared by the output and input pickers: exact name match
+/// (`None` = the direction's default device).
+fn find_device(
+    host: &cpal::Host,
+    direction: Direction,
+    device_name: Option<&str>,
+) -> Result<cpal::Device, NativeAudioError> {
+    match device_name {
+        Some(name) => {
+            let devices = host
+                .devices()
+                .map_err(|e| NativeAudioError::HostUnavailable(e.to_string()))?;
+            let mut found = None;
+            for d in devices {
+                if d.name().ok().as_deref() == Some(name) {
+                    found = Some(d);
+                    break;
+                }
+            }
+            found.ok_or_else(|| NativeAudioError::NoSuchDevice(name.to_string()))
+        }
+        None => match direction {
+            Direction::Output => host.default_output_device(),
+            Direction::Input => host.default_input_device(),
+        }
+        .ok_or_else(|| NativeAudioError::NoSuchDevice("no default device".to_string())),
+    }
+}
+
+/// INPUT FORMAT LADDER (founder bug 1) — pure and hardware-free so the real
+/// device matrix is unit-tested. Priority order, first match wins:
+///
+/// 1. f32 mono/stereo containing the requested rate — the web-parity case,
+///    byte-identical to the pre-ladder behavior;
+/// 2. f32 mono/stereo at any rate (requested clamped; highest max rate wins,
+///    first on ties — same fallback rule as the output picker);
+/// 3. the device's NATIVE DEFAULT config when it is f32 (any channel count —
+///    channels beyond stereo fold to one mono bus);
+/// 4. i16 mono/stereo containing the requested rate;
+/// 5. i16 mono/stereo at any rate (same clamp rule);
+/// 6. the native default config when it is i16;
+/// 7. honest error listing what the device actually offers.
+///
+/// Every device that opened before the ladder keeps its exact config; real
+/// headset mics (i16 mono, surround arrays) land on steps 4–6 instead of
+/// failing. Returns the pick plus the buffer window of the chosen range
+/// (`None` for native-default picks and when the host names no window).
+pub fn choose_input_config(
+    specs: &[InputRangeSpec],
+    default_cfg: Option<(cpal::SampleFormat, u16, u32)>,
+    requested_rate: Option<u32>,
+) -> Result<(InputPick, Option<(u32, u32)>), String> {
+    // Steps 1+2 / 4+5 share one scan per format: requested-rate fit first,
+    // then the highest-max-rate range with the request clamped into it.
+    let scan = |format: cpal::SampleFormat| -> Option<(InputPick, Option<(u32, u32)>)> {
+        let window = |s: &InputRangeSpec| -> Option<(u32, u32)> {
+            match (s.min_buffer, s.max_buffer) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => None,
+            }
+        };
+        let mut fallback: Option<(u32, usize)> = None;
+        for (i, s) in specs.iter().enumerate() {
+            if s.format != format || (s.channels != 1 && s.channels != 2) {
+                continue;
+            }
+            if let Some(r) = requested_rate {
+                if r >= s.min_rate && r <= s.max_rate {
+                    return Some((
+                        InputPick { format, channels: s.channels, rate: r, native_default: false },
+                        window(s),
+                    ));
+                }
+            }
+            match fallback {
+                Some((best, _)) if best >= s.max_rate => {}
+                _ => fallback = Some((s.max_rate, i)),
+            }
+        }
+        fallback.map(|(_, i)| {
+            let s = &specs[i];
+            let rate = requested_rate.unwrap_or(s.max_rate).clamp(s.min_rate, s.max_rate);
+            (
+                InputPick { format, channels: s.channels, rate, native_default: false },
+                window(s),
+            )
+        })
+    };
+
+    if let Some(hit) = scan(cpal::SampleFormat::F32) {
+        return Ok(hit);
+    }
+    if let Some((fmt, ch, rate)) = default_cfg {
+        if fmt == cpal::SampleFormat::F32 {
+            return Ok((
+                InputPick { format: fmt, channels: ch, rate, native_default: true },
+                None,
+            ));
+        }
+    }
+    if let Some(hit) = scan(cpal::SampleFormat::I16) {
+        return Ok(hit);
+    }
+    if let Some((fmt, ch, rate)) = default_cfg {
+        if fmt == cpal::SampleFormat::I16 {
+            return Ok((
+                InputPick { format: fmt, channels: ch, rate, native_default: true },
+                None,
+            ));
+        }
+    }
+    let seen = specs
+        .iter()
+        .map(|s| format!("{:?} {}ch {}..={}Hz", s.format, s.channels, s.min_rate, s.max_rate))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "no usable input configuration: device offers only [{seen}] — this build accepts f32 or i16 in mono/stereo at any rate, or an f32/i16 native default config"
+    ))
+}
+
+/// Resolve the capture device + config for `open_input_stream` through the
+/// format ladder. Returns the device, the stream config, the buffer window
+/// of the chosen range (when the host names one) and the sample format the
+/// caller must build the stream with.
+pub(crate) fn pick_input_stream(
+    device_name: Option<&str>,
+    requested_rate: Option<u32>,
+) -> Result<(cpal::Device, cpal::StreamConfig, Option<(u32, u32)>, cpal::SampleFormat), NativeAudioError>
+{
+    use cpal::traits::DeviceTrait;
+
+    let host = safe_default_host()?;
+    let device = find_device(&host, Direction::Input, device_name)?;
+    let specs: Vec<InputRangeSpec> = device
+        .supported_input_configs()
+        .map_err(|e| NativeAudioError::UnsupportedFormat(e.to_string()))?
+        .map(|r| InputRangeSpec {
+            format: r.sample_format(),
+            channels: r.channels(),
+            min_rate: r.min_sample_rate().0,
+            max_rate: r.max_sample_rate().0,
+            min_buffer: buffer_window(&r).map(|w| w.0),
+            max_buffer: buffer_window(&r).map(|w| w.1),
+        })
+        .collect();
+    let default_cfg = device
+        .default_input_config()
+        .ok()
+        .map(|c| (c.sample_format(), c.channels(), c.sample_rate().0));
+    let (pick, window) =
+        choose_input_config(&specs, default_cfg, requested_rate).map_err(NativeAudioError::UnsupportedFormat)?;
+    let config = cpal::StreamConfig {
+        channels: pick.channels,
+        sample_rate: cpal::SampleRate(pick.rate),
+        buffer_size: cpal::BufferSize::Default,
+    };
+    Ok((device, config, window, pick.format))
 }
 
 /// A live output stream. Dropping it stops and detaches the cpal stream.

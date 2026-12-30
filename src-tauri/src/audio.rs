@@ -33,12 +33,28 @@
 use base64::Engine as _;
 use engine::native::{
     list_input_devices, list_output_devices, open_input_stream, open_output_stream,
-    round_trip_estimate_ms, NativeInputStream, NativeOutputStream,
+    round_trip_estimate_ms, InputCore, NativeInputStream, NativeOutputStream, OutputCore,
 };
 use engine::wasm_api::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
+use std::sync::Mutex;
+use tauri::Emitter;
+
+/// IPC + event counters for the headless perf probe (env OJ_PERF=1). Always
+/// allocated; touched only from Relaxed atomics — zero-cost when off.
+pub static IPC_JOBS: AtomicU64 = AtomicU64::new(0);
+pub static IPC_POSITION: AtomicU64 = AtomicU64::new(0);
+pub static IPC_CAPTURE: AtomicU64 = AtomicU64::new(0);
+pub static EMIT_POSITION: AtomicU64 = AtomicU64::new(0);
+pub static EMIT_CAPTURE: AtomicU64 = AtomicU64::new(0);
+
+fn perf_enabled() -> bool {
+    std::env::var("OJ_PERF").ok().as_deref() == Some("1")
+}
 
 /// Mirrors `project.ts` MAX_TRACKS — the UI allows 8 tracks; the engine is
 /// built with the same capacity in both shells.
@@ -139,6 +155,9 @@ pub struct DeviceJson {
     pub name: String,
     pub is_default: bool,
     pub configs: Vec<DeviceConfigJson>,
+    /// The host's default config for this direction (inputs only — the
+    /// picker's rate/channels annotation; `null` on outputs).
+    pub default_config: Option<DeviceConfigJson>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -170,6 +189,9 @@ pub struct PositionJson {
     pub blocks: u64,
     pub playing: bool,
     pub underruns: u32,
+    /// Transport epoch (bumped on play/pause/seek/reopen) — the UI drops
+    /// pushed events whose epoch predates its last transport command.
+    pub epoch: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -188,6 +210,12 @@ pub struct ArmInputJson {
     pub device: String,
     pub rate: u32,
     pub buffer_frames: Option<u32>,
+    /// Channels the device opened with (1 duplicated, 2 as-is, >2 folded).
+    pub channels: u16,
+    /// Sample format the input ladder picked ("F32" / "I16").
+    pub format: String,
+    /// Capture epoch after this arm (stale pushed deltas carry older ones).
+    pub capture_epoch: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -201,6 +229,8 @@ pub struct CaptureJson {
     pub new_start: usize,
     pub pairs: Vec<f32>,
     pub armed: bool,
+    /// Capture epoch (bumped on arm/disarm/close input).
+    pub epoch: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -251,12 +281,34 @@ struct AudioInner {
     /// Transport position at the last explicit park (play/pause/seek/reopen).
     parked_pos: u64,
     /// Most recent take id, protected from registry pruning until its clip
-    /// is pushed (undo may reference it one push later).
+    /// is pushed (undo can reference it one push later).
     recent_take: Option<String>,
+    /// Cores mirrored for the push-emitter thread (Bug 3: Rust pushes the
+    /// position/meter picture at ~60 Hz so the UI stops polling). The
+    /// control thread writes; the emitter reads; one short-lock mutex, never
+    /// held across `emit()`.
+    live: Arc<Mutex<LiveCores>>,
+}
+
+/// The stream cores + epochs the emitter thread reads. Arc<Mutex<…>> clones
+/// of the cores inside `AudioInner`'s streams (the streams themselves are
+/// `!Send` and stay on the control thread; the cores are plain data).
+#[derive(Default)]
+struct LiveCores {
+    out: Option<Arc<Mutex<OutputCore>>>,
+    inp: Option<Arc<Mutex<InputCore>>>,
+    /// Capture-envelope delta cursor for pushed events (emitter-owned;
+    /// independent of the poll path's `cap_cursor` — the UI merge is
+    /// idempotent, so a mixed poll+push window only overlaps, never gaps).
+    inp_cursor: usize,
+    /// Bumped on every transport discontinuity (play/pause/seek/reopen).
+    transport_epoch: u64,
+    /// Bumped on every capture boundary (arm/disarm/close input).
+    capture_epoch: u64,
 }
 
 impl AudioInner {
-    fn new() -> Self {
+    fn new(live: Arc<Mutex<LiveCores>>) -> Self {
         Self {
             out: None,
             inp: None,
@@ -278,7 +330,24 @@ impl AudioInner {
             input_key: String::new(),
             parked_pos: 0,
             recent_take: None,
+            live,
         }
+    }
+
+    /// Bump the transport epoch (every play/pause/seek/reopen).
+    fn bump_transport_epoch(&self) -> u64 {
+        let mut l = self.live.lock().expect("live cores poisoned");
+        l.transport_epoch += 1;
+        l.transport_epoch
+    }
+
+    /// Bump the capture epoch and reset the emitter's delta cursor (every
+    /// arm/disarm/close input).
+    fn bump_capture_epoch(&self) -> u64 {
+        let mut l = self.live.lock().expect("live cores poisoned");
+        l.capture_epoch += 1;
+        l.inp_cursor = 0;
+        l.capture_epoch
     }
 
     /// Build a fresh engine from the snapshot + registry. Missing PCM ids
@@ -424,9 +493,10 @@ fn run<R: Send + 'static>(
     state: &AudioState,
     f: impl FnOnce(&mut AudioInner) -> Result<R, String> + Send + 'static,
 ) -> Result<R, String> {
+    IPC_JOBS.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = sync_channel::<Result<R, String>>(1);
     state
-        .0
+        .jobs
         .send(Box::new(move |g: &mut AudioInner| {
             let _ = tx.send(f(g));
         }))
@@ -437,34 +507,190 @@ fn run<R: Send + 'static>(
     }
 }
 
-/// The managed Tauri state. `SyncSender<Job>` is `Send + Sync` because the
-/// job payloads are `Send` — the streams themselves never leave the thread.
-pub struct AudioState(SyncSender<Job>);
+/// The managed Tauri state: just the job sender (the emitter thread holds
+/// its own clone of the shared core mirror). `SyncSender<Job>` is
+/// `Send + Sync` because the job payloads are `Send` — the streams never
+/// leave the control thread.
+pub struct AudioState {
+    jobs: SyncSender<Job>,
+}
 
 impl AudioState {
-    pub fn new() -> Self {
+    pub fn new(app: tauri::AppHandle) -> Self {
         let (tx, rx) = sync_channel::<Job>(256);
-        std::thread::Builder::new()
-            .name("omnijam-audio".into())
-            .spawn(move || audio_thread(rx))
-            .expect("spawn omnijam audio control thread");
-        Self(tx)
+        let live: Arc<Mutex<LiveCores>> = Arc::new(Mutex::new(LiveCores::default()));
+        {
+            let live = Arc::clone(&live);
+            std::thread::Builder::new()
+                .name("omnijam-audio".into())
+                .spawn(move || audio_thread(rx, live))
+                .expect("spawn omnijam audio control thread");
+        }
+        {
+            let live = Arc::clone(&live);
+            std::thread::Builder::new()
+                .name("omnijam-emit".into())
+                .spawn(move || emitter_thread(app, live))
+                .expect("spawn omnijam emit thread");
+        }
+        spawn_perf_printer();
+        Self { jobs: tx }
     }
 }
 
-impl Default for AudioState {
-    fn default() -> Self {
-        Self::new()
+/// Once-per-second IPC/event rate printer for the headless perf probe
+/// (OJ_PERF=1). Silent (and never spawned) in normal sessions.
+fn spawn_perf_printer() {
+    if !perf_enabled() {
+        return;
     }
+    std::thread::Builder::new()
+        .name("omnijam-perf".into())
+        .spawn(|| {
+            let mut prev = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let t0 = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = (
+                    IPC_JOBS.load(Ordering::Relaxed),
+                    IPC_POSITION.load(Ordering::Relaxed),
+                    IPC_CAPTURE.load(Ordering::Relaxed),
+                    EMIT_POSITION.load(Ordering::Relaxed),
+                    EMIT_CAPTURE.load(Ordering::Relaxed),
+                );
+                println!(
+                    "oj-perf: t={}s jobs/s={} pos_ipc/s={} cap_ipc/s={} emit_pos/s={} emit_cap/s={} (total jobs={} pos={} cap={} emit_pos={} emit_cap={})",
+                    t0.elapsed().as_secs(),
+                    now.0 - prev.0,
+                    now.1 - prev.1,
+                    now.2 - prev.2,
+                    now.3 - prev.3,
+                    now.4 - prev.4,
+                    now.0,
+                    now.1,
+                    now.2,
+                    now.3,
+                    now.4,
+                );
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                prev = now;
+            }
+        })
+        .expect("spawn omnijam perf printer");
 }
 
 /// The audio control thread loop. Owns `AudioInner` (streams + snapshot +
 /// PCM registry) for the whole process; exits (and drops every stream on
-/// THIS thread) when the state is gone.
-fn audio_thread(rx: Receiver<Job>) {
-    let mut g = AudioInner::new();
+/// THIS thread) when the state is gone. On exit it also clears the shared
+/// mirror so the emitter stops pushing.
+fn audio_thread(rx: Receiver<Job>, live: Arc<Mutex<LiveCores>>) {
+    let mut g = AudioInner::new(Arc::clone(&live));
     for job in rx {
         job(&mut g);
+    }
+    if let Ok(mut l) = live.lock() {
+        *l = LiveCores::default();
+    }
+}
+
+/// The push-emitter thread (Bug 3): wakes ~60 Hz, copies counters out of the
+/// cores under a short lock, and emits OUTSIDE every lock:
+/// - `oj-position` while PLAYING, throttled to ~60 Hz; while parked, only on
+///   change (auto-stop flip, underrun tick) — a parked transport pushes
+///   nothing (that is the whole point: zero IPC on idle);
+/// - `oj-capture` while ARMED, when the captured counter or envelope grew,
+///   with the delta pairs since the emitter's own cursor.
+/// Payloads carry the epochs, so the UI drops anything that predates its
+/// last transport/capture command.
+fn emitter_thread(app: tauri::AppHandle, live: Arc<Mutex<LiveCores>>) {
+    use std::time::{Duration, Instant};
+    let throttle = Duration::from_millis(16);
+    let mut last_pos: Option<(u64, u64, u64, bool, u32)> = None;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_cap: Option<(u64, usize)> = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(16));
+        let mut emit_pos: Option<PositionJson> = None;
+        let mut emit_cap: Option<CaptureJson> = None;
+        {
+            let mut l = match live.lock() {
+                Ok(l) => l,
+                Err(_) => return, // state gone — the app is shutting down
+            };
+            // Position: read-only against the mirror — safe to do inside the
+            // `l` borrow (nothing on `l` is mutated here).
+            if let Some(core) = &l.out {
+                if let Ok(core) = core.lock() {
+                    let cur = (
+                        core.position_samples(),
+                        core.engine().position(),
+                        core.blocks_rendered(),
+                        core.is_playing(),
+                        core.underruns(),
+                    );
+                    let playing = cur.3;
+                    let changed = last_pos != Some(cur);
+                    let due = last_emit.elapsed() >= throttle;
+                    if (playing && due) || (changed && !playing) {
+                        emit_pos = Some(PositionJson {
+                            src: cur.0,
+                            engine_pos: cur.1,
+                            blocks: cur.2,
+                            playing,
+                            underruns: cur.4,
+                            epoch: l.transport_epoch,
+                        });
+                        last_pos = Some(cur);
+                        last_emit = Instant::now();
+                    }
+                }
+            } else {
+                last_pos = None;
+            }
+            // Capture: clone the core Arc out first so the InputCore lock
+            // never borrows through `l` while the cursor advances.
+            let inp_core = l.inp.clone();
+            let mut cap_done: Option<(u64, usize, usize, usize, Vec<f32>)> = None;
+            if let Some(core) = inp_core {
+                if let Ok(core) = core.lock() {
+                    let (captured, peaks, buckets, bucket_samples) = core.capture_info();
+                    if core.is_armed() {
+                        let cur = (captured, buckets);
+                        if last_cap != Some(cur) {
+                            let start = l.inp_cursor.min(buckets);
+                            cap_done =
+                                Some((captured, buckets, bucket_samples, start, peaks[start * 2..buckets * 2].to_vec()));
+                            last_cap = Some(cur);
+                        }
+                    } else {
+                        last_cap = None;
+                    }
+                }
+            } else {
+                last_cap = None;
+            }
+            if let Some((captured, buckets, bucket_samples, start, pairs)) = cap_done {
+                l.inp_cursor = buckets;
+                emit_cap = Some(CaptureJson {
+                    captured,
+                    buckets,
+                    bucket_samples,
+                    new_start: start,
+                    pairs,
+                    armed: true,
+                    epoch: l.capture_epoch,
+                });
+            }
+        }
+        if let Some(p) = emit_pos {
+            EMIT_POSITION.fetch_add(1, Ordering::Relaxed);
+            let _ = app.emit("oj-position", &p);
+        }
+        if let Some(c) = emit_cap {
+            EMIT_CAPTURE.fetch_add(1, Ordering::Relaxed);
+            let _ = app.emit("oj-capture", &c);
+        }
     }
 }
 
@@ -492,6 +718,14 @@ fn device_json(
         .map(|d| DeviceJson {
             name: d.name,
             is_default: d.is_default,
+            default_config: d.default_config.map(|c| DeviceConfigJson {
+                sample_format: c.sample_format,
+                channels: c.channels,
+                min_sample_rate: c.min_sample_rate,
+                max_sample_rate: c.max_sample_rate,
+                min_buffer_frames: c.min_buffer_frames,
+                max_buffer_frames: c.max_buffer_frames,
+            }),
             configs: d
                 .configs
                 .into_iter()
@@ -579,6 +813,13 @@ pub fn audio_open_output(
             position: g.parked_pos,
         };
         g.out = Some(stream);
+        // Register the core for the push emitter + restart the epoch: pushed
+        // events from before the reopen must never land after this reply.
+        {
+            let mut l = g.live.lock().expect("live cores poisoned");
+            l.out = Some(g.out.as_ref().expect("just opened").core());
+            l.transport_epoch += 1;
+        }
         Ok(info)
     })
 }
@@ -590,13 +831,16 @@ pub fn audio_close_output(state: tauri::State<'_, AudioState>) -> Result<(), Str
             g.parked_pos = out.core().lock().expect("output core poisoned").engine().position();
         }
         g.out = None;
+        g.live.lock().expect("live cores poisoned").out = None;
         Ok(())
     })
 }
 
 #[tauri::command]
 pub fn audio_position(state: tauri::State<'_, AudioState>) -> Result<PositionJson, String> {
+    IPC_POSITION.fetch_add(1, Ordering::Relaxed);
     run(&state, move |g| {
+        let epoch = g.live.lock().expect("live cores poisoned").transport_epoch;
         Ok(match &g.out {
             Some(out) => {
                 let core = out.core();
@@ -607,6 +851,7 @@ pub fn audio_position(state: tauri::State<'_, AudioState>) -> Result<PositionJso
                     blocks: core.blocks_rendered(),
                     playing: core.is_playing(),
                     underruns: core.underruns(),
+                    epoch,
                 }
             }
             None => PositionJson {
@@ -615,22 +860,25 @@ pub fn audio_position(state: tauri::State<'_, AudioState>) -> Result<PositionJso
                 blocks: 0,
                 playing: false,
                 underruns: 0,
+                epoch,
             },
         })
     })
 }
 
+/// Start the transport; the reply carries the new transport epoch so the UI
+/// can drop pushed events that predate this command.
 #[tauri::command]
-pub fn audio_play(state: tauri::State<'_, AudioState>, from: u64) -> Result<(), String> {
+pub fn audio_play(state: tauri::State<'_, AudioState>, from: u64) -> Result<u64, String> {
     run(&state, move |g| {
         g.with_engine(|e| e.play_from(from));
         g.flush_after(from);
-        Ok(())
+        Ok(g.bump_transport_epoch())
     })
 }
 
 /// Pause the transport; the reply carries the audible position frozen at
-/// the pause (the JS shell parks its anchor on it).
+/// the pause (the JS shell parks its anchor on it) + the new epoch.
 #[tauri::command]
 pub fn audio_pause(state: tauri::State<'_, AudioState>) -> Result<PositionJson, String> {
     run(&state, move |g| {
@@ -645,6 +893,7 @@ pub fn audio_pause(state: tauri::State<'_, AudioState>) -> Result<PositionJson, 
                     blocks: core.blocks_rendered(),
                     playing: false,
                     underruns: core.underruns(),
+                    epoch: 0, // stamped below, after the flush bump
                 };
                 core.flush_transport();
                 pos
@@ -655,15 +904,18 @@ pub fn audio_pause(state: tauri::State<'_, AudioState>) -> Result<PositionJson, 
                 blocks: 0,
                 playing: false,
                 underruns: 0,
+                epoch: 0,
             },
         };
         g.parked_pos = pos.engine_pos;
+        let mut pos = pos;
+        pos.epoch = g.bump_transport_epoch();
         Ok(pos)
     })
 }
 
 #[tauri::command]
-pub fn audio_seek(state: tauri::State<'_, AudioState>, pos: u64) -> Result<(), String> {
+pub fn audio_seek(state: tauri::State<'_, AudioState>, pos: u64) -> Result<u64, String> {
     run(&state, move |g| {
         if let Some(out) = &g.out {
             let core = out.core();
@@ -675,7 +927,7 @@ pub fn audio_seek(state: tauri::State<'_, AudioState>, pos: u64) -> Result<(), S
             core.flush_transport();
         }
         g.parked_pos = pos;
-        Ok(())
+        Ok(g.bump_transport_epoch())
     })
 }
 
@@ -853,19 +1105,28 @@ pub fn audio_arm_input(
         let reuse = g.inp.is_some() && g.input_key == device;
         if !reuse {
             g.inp = None;
+            g.live.lock().expect("live cores poisoned").inp = None;
             let want_name = if device.is_empty() { None } else { Some(device.as_str()) };
             let stream =
                 open_input_stream(want_name, Some(rate.max(8000)), None).map_err(map_err)?;
-            g.inp = Some(stream);
             g.input_key = device.clone();
+            g.live.lock().expect("live cores poisoned").inp = Some(stream.core());
+            g.inp = Some(stream);
         }
         let stream = g.inp.as_ref().expect("input stream open or reused");
-        let (name, dev_rate, buf) = {
+        let (name, dev_rate, buf, ch, fmt) = {
             let core = stream.core();
             core.lock().expect("input core poisoned").arm();
-            (stream.device_name.clone(), stream.device_rate, stream.buffer_frames)
+            (
+                stream.device_name.clone(),
+                stream.device_rate,
+                stream.buffer_frames,
+                stream.device_channels,
+                stream.device_format.clone(),
+            )
         };
         g.cap_cursor = 0;
+        let capture_epoch = g.bump_capture_epoch();
         Ok(ArmInputJson {
             device: if device.is_empty() {
                 format!("{name} (system default)")
@@ -874,6 +1135,9 @@ pub fn audio_arm_input(
             },
             rate: dev_rate,
             buffer_frames: buf,
+            channels: ch,
+            format: fmt,
+            capture_epoch,
         })
     })
 }
@@ -883,7 +1147,9 @@ pub fn audio_arm_input(
 /// only newly flushed 1024-frame buckets travel.
 #[tauri::command]
 pub fn audio_capture(state: tauri::State<'_, AudioState>) -> Result<CaptureJson, String> {
+    IPC_CAPTURE.fetch_add(1, Ordering::Relaxed);
     run(&state, move |g| {
+        let epoch = g.live.lock().expect("live cores poisoned").capture_epoch;
         Ok(match &g.inp {
             Some(stream) => {
                 let core = stream.core();
@@ -901,6 +1167,7 @@ pub fn audio_capture(state: tauri::State<'_, AudioState>) -> Result<CaptureJson,
                     new_start: start,
                     pairs,
                     armed,
+                    epoch,
                 }
             }
             None => CaptureJson {
@@ -910,6 +1177,7 @@ pub fn audio_capture(state: tauri::State<'_, AudioState>) -> Result<CaptureJson,
                 new_start: 0,
                 pairs: Vec::new(),
                 armed: false,
+                epoch,
             },
         })
     })
@@ -941,6 +1209,7 @@ pub fn audio_disarm_input(
         g.pcm.insert(id.clone(), landing.mono_project_rate);
         g.recent_take = Some(id.clone());
         g.cap_cursor = 0;
+        g.bump_capture_epoch();
         Ok(DisarmJson {
             id,
             frames_captured: landing.frames_captured,
@@ -970,6 +1239,12 @@ pub fn audio_close_input(state: tauri::State<'_, AudioState>) -> Result<(), Stri
         g.inp = None;
         g.input_key.clear();
         g.cap_cursor = 0;
+        {
+            let mut l = g.live.lock().expect("live cores poisoned");
+            l.inp = None;
+            l.capture_epoch += 1;
+            l.inp_cursor = 0;
+        }
         Ok(())
     })
 }
@@ -1031,6 +1306,58 @@ pub fn audio_status(state: tauri::State<'_, AudioState>) -> Result<StatusJson, S
 }
 
 // ---------------------------------------------------------------------------
+// Headless perf probe (env OJ_PERF=1; Err when off so a normal session
+// cannot be poked into exiting)
+// ---------------------------------------------------------------------------
+
+/// Probe configuration the frontend harness reads once at boot.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeConfigJson {
+    pub perf: bool,
+    pub autoplay: bool,
+    pub seconds: u64,
+}
+
+#[tauri::command]
+pub fn audio_probe_config() -> ProbeConfigJson {
+    let perf = perf_enabled();
+    ProbeConfigJson {
+        perf,
+        autoplay: perf && std::env::var("OJ_PERF_AUTOPLAY").ok().as_deref() == Some("1"),
+        seconds: std::env::var("OJ_PERF_SECONDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12),
+    }
+}
+
+/// One per-second UI-side report (frame stats) — printed to stdout next to
+/// the Rust-side counters.
+#[tauri::command]
+pub fn audio_perf_report(payload: String) -> Result<(), String> {
+    if !perf_enabled() {
+        return Err("perf probe disabled".to_string());
+    }
+    println!("oj-perf-ui: {payload}");
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+/// Clean probe shutdown: the harness calls this after its final report.
+#[tauri::command]
+pub fn audio_probe_exit() -> Result<(), String> {
+    if !perf_enabled() {
+        return Err("perf probe disabled".to_string());
+    }
+    println!("oj-perf-done");
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    std::process::exit(0);
+}
+
+// ---------------------------------------------------------------------------
 // Tests (offline — registry, base64 round-trip, snapshot rebuild determinism)
 // ---------------------------------------------------------------------------
 
@@ -1079,7 +1406,7 @@ mod tests {
 
     #[test]
     fn snapshot_rebuild_is_deterministic_and_parameter_exact() {
-        let mut g = AudioInner::new();
+        let mut g = AudioInner::new(Arc::new(Mutex::new(LiveCores::default())));
         g.snap.rate = 48_000;
         g.snap.tempo = 96.0;
         g.snap.master_gain = 0.8;
@@ -1120,7 +1447,7 @@ mod tests {
 
     #[test]
     fn registry_prune_keeps_live_ids_and_protected_take() {
-        let mut g = AudioInner::new();
+        let mut g = AudioInner::new(Arc::new(Mutex::new(LiveCores::default())));
         g.pcm.insert("live".into(), vec![0.0]);
         g.pcm.insert("dead".into(), vec![0.0]);
         g.pcm.insert("take-1".into(), vec![0.0]);

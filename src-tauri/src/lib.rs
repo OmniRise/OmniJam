@@ -45,7 +45,6 @@ pub fn run() {
             }
         }))
         .manage(LaunchPath(Mutex::new(launch_path)))
-        .manage(audio::AudioState::new())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -76,7 +75,16 @@ pub fn run() {
             audio::audio_close_input,
             audio::audio_round_trip,
             audio::audio_status,
+            audio::audio_probe_config,
+            audio::audio_perf_report,
+            audio::audio_probe_exit,
         ])
+        .setup(|app| {
+            // AudioState needs the AppHandle for the push-emitter thread —
+            // managed here where the handle exists (before any IPC lands).
+            app.manage(audio::AudioState::new(app.handle().clone()));
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running OmniJam Studio");
 }

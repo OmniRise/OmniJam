@@ -4189,3 +4189,90 @@ footer.track-extra,
     padding-bottom: calc(10px + env(safe-area-inset-bottom));
   }
 }
+
+/* ===== Native window chrome (Tauri builds only — never rendered in web) ===== */
+/* Frameless-window topbar: replaces the OS title bar. Strip = drag region
+   (data-tauri-drag-region), right edge = window buttons. Brand font first:
+   Space Grotesk renders when the OS has it, system-ui otherwise. */
+.oj-nativetop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  flex-shrink: 0;
+  background: #1e1e1e;
+  border-bottom: 1px solid #141414;
+  font-family: "Space Grotesk", system-ui, sans-serif;
+  font-size: 12.5px;
+  color: #e6e6e6;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.oj-nativetop-left { display: flex; align-items: center; gap: 8px; padding-left: 10px; min-width: 0; }
+.oj-nativetop-title {
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 40vw;
+}
+.oj-nativetop-dirty {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  border-radius: 9999px;
+  background: #14b8a6;
+  vertical-align: 1px;
+}
+.oj-nativetop-session { position: relative; display: flex; }
+.oj-nativetop-menu { left: 0; right: auto; min-width: 240px; }
+.oj-menu-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  color: #e5e5e5;
+  font-size: 12.5px;
+  padding: 7px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.oj-menu-row:hover { background: #262626; }
+.oj-menu-row-file { color: #bdbdbd; font-size: 12px; }
+.oj-modal-text { margin: 4px 0 0; color: #bdbdbd; font-size: 13px; line-height: 1.5; }
+.oj-close-confirm .oj-modal-foot { justify-content: flex-end; }
+.oj-nativetop-right { display: flex; align-items: center; height: 100%; }
+.oj-backend-chip {
+  margin-right: 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: #5eead4;
+  background: rgba(20, 184, 166, 0.12);
+  border: 1px solid rgba(20, 184, 166, 0.45);
+  border-radius: 9999px;
+  padding: 2px 9px;
+  white-space: nowrap;
+}
+/* Win-chrome buttons: full-height hit targets, quiet until hover, red close. */
+.oj-winbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 100%;
+  background: none;
+  border: none;
+  color: #c9c9c9;
+  cursor: pointer;
+  padding: 0;
+}
+.oj-winbtn:hover { background: #333333; color: #ffffff; }
+.oj-winbtn-close:hover { background: #e81123; color: #ffffff; }

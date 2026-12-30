@@ -54,7 +54,7 @@ import {
   subscribeMicPermission,
   type InputDevice,
 } from '../audio/input.js';
-import { downmix, isAudioFile } from '../io/import.js';
+import { downmix, isAudioFile, splitDroppedFiles } from '../io/import.js';
 import { ExportDialog } from './ExportDialog.js';
 import {
   canRedo,
@@ -81,7 +81,7 @@ import { SlotMenu, slotDisplayName, type MenuMode } from './SlotMenu.js';
 import { ClipInspector } from './ClipInspector.js';
 import type { ChangeEvent } from 'react';
 import type { FxParams } from '../engine-bridge/types.js';
-import { UpdaterChip } from '../native/UpdaterChip.js';
+import { NativeTopbar } from '../native/NativeTopbar.js';
 import {
   getLaunchProjectPath,
   installCloseGuard,
@@ -94,6 +94,7 @@ import {
   readTextFile,
   saveProjectDialog,
   writeText,
+  type CloseChoice,
   type RecentProject,
 } from '../native/tauri.js';
 
@@ -297,6 +298,7 @@ export default function Studio() {
       .then((picked) => {
         if (!picked || disposed) return;
         const host = picked.host;
+        setBackendLabel(host.isNative ? 'Native audio' : 'WebAudio');
         setReady(true);
         const mode = host.audioMode;
         const base =
@@ -641,7 +643,28 @@ export default function Studio() {
   // All unused in web builds (isNative gate keeps them inert).
   const [recents, setRecents] = useState<RecentProject[]>(() => loadRecents());
   const dirtyRef = useRef(false);
+  // Custom-topbar mirrors: the native chrome renders from state (refs don't
+  // re-render). Both stay inert in web builds (isNative gate on the topbar).
+  const [nativeDirty, setNativeDirty] = useState(false);
+  const [nativeProjectName, setNativeProjectName] = useState('Untitled');
+  const [nativeProjectPath, setNativeProjectPath] = useState('');
+  const [backendLabel, setBackendLabel] = useState(isNative ? 'Native audio' : 'WebAudio');
+  // In-page close confirm (Save / Discard / Cancel). The v0.2.0 native ask()
+  // could hang or reject and swallow closes forever (P0) — the in-page dialog
+  // has no plugin in the loop, and the guard watchdog closes anyway.
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const [closeConfirmBusy, setCloseConfirmBusy] = useState(false);
+  const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
+  const closeConfirmResolveRef = useRef<((choice: CloseChoice) => void) | null>(null);
+  const updateConfirmResolveRef = useRef<((install: boolean) => void) | null>(null);
+  /** Dirty flag, once: the ref feeds the close guard, the state the topbar dot. */
+  const setDirty = (v: boolean): void => {
+    dirtyRef.current = v;
+    setNativeDirty(v);
+  };
   const nativeOpenRef = useRef<(path?: string) => void>(() => {});
+  /** Fresh-closure handle for window-level .omnijam drops (outside the timeline). */
+  const dropOpenRef = useRef<(file: File) => void>(() => {});
   // Status-line priority: action feedback (Imported/Exported/errors/…) owns
   // the line; the rolling 'Autosaved hh:mm:ss' note may only take over once
   // the last non-autosave status has had the line to itself for a while.
@@ -711,7 +734,7 @@ export default function Studio() {
    * the engine push memo and React identity stay quiet.
    */
   const mutateProject = (fn: (p: Project) => Project, actionKey?: string): void => {
-    dirtyRef.current = true; // native close-confirm only; harmless in web
+    setDirty(true); // native close-confirm only; harmless in web
     pushHistory(projectRef.current, actionKey);
     setProject((p) => reconcileTakes(fn(p)));
   };
@@ -740,7 +763,7 @@ export default function Studio() {
     if (hostRef.current?.isPlaying()) hostRef.current.stop();
     const restored = undoHistory(projectRef.current);
     if (restored) {
-      dirtyRef.current = true;
+      setDirty(true);
       setProject(restored);
     }
   };
@@ -750,7 +773,7 @@ export default function Studio() {
     if (hostRef.current?.isPlaying()) hostRef.current.stop();
     const restored = redoHistory(projectRef.current);
     if (restored) {
-      dirtyRef.current = true;
+      setDirty(true);
       setProject(restored);
     }
   };
@@ -887,13 +910,34 @@ export default function Studio() {
     hostRef.current?.stop();
     pushHistory(projectRef.current);
     setProject(p);
-    dirtyRef.current = false;
+    setDirty(false);
     setSelectedClipId(null);
     timelineRef.current?.selectClip(null);
     setAutosaveFound(false);
     setMenu(null);
     seekTo(0);
+    setNativeProjectName(label);
     setStatus(`Restored ${label} — ${clips} clip${clips === 1 ? '' : 's'}, tempo ${p.tempo}`);
+  };
+
+  /**
+   * New session (native topbar): fresh empty project. Deliberately
+   * confirm-free AND undoable — Ctrl+Z restores the previous project
+   * (founder bar: honest, undoable destructive actions).
+   */
+  const newSession = (): void => {
+    hostRef.current?.stop();
+    pushHistory(projectRef.current);
+    setProject(makeInitialProject());
+    setDirty(false);
+    setSelectedClipId(null);
+    timelineRef.current?.selectClip(null);
+    setAutosaveFound(false);
+    setMenu(null);
+    seekTo(0);
+    setNativeProjectName('Untitled');
+    setNativeProjectPath('');
+    setStatus('New session — empty project (Ctrl+Z restores the previous one)');
   };
 
   const onSaveSlot = (slot: string): void => {
@@ -902,7 +946,7 @@ export default function Studio() {
     void saveProject(slot, projectRef.current, label).then((ok) => {
       // Failure already reported by the storage notifier — don't overwrite it.
       if (ok) {
-        dirtyRef.current = false;
+        setDirty(false);
         setStatus(`Saved to ${label} — ${new Date().toLocaleTimeString()}`);
       }
     });
@@ -916,25 +960,107 @@ export default function Studio() {
       return;
     }
     writeProjectFile(projectRef.current, `omnijam-${new Date().toISOString().slice(0, 10)}`);
-    dirtyRef.current = false;
+    setDirty(false);
     setStatus('Project downloaded as .omnijam — clips, audio, FX, loop, tempo included');
   };
 
   /** Native save-as: dialog, then the same serializer the web download uses. */
+  const writeProjectTo = async (target: string): Promise<boolean> => {
+    try {
+      await writeText(target, JSON.stringify(serializeProject(projectRef.current)));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const saveProjectFileNative = async (): Promise<void> => {
     const suggested = `omnijam-${new Date().toISOString().slice(0, 10)}.omnijam`;
     const target = await saveProjectDialog(suggested);
     if (!target) return;
-    try {
-      await writeText(target, JSON.stringify(serializeProject(projectRef.current)));
-    } catch {
-      setStatus(`Save failed — could not write ${pathBasename(target)}`);
+    if (!(await writeProjectTo(target))) {
+      setStatus(`Save failed — could not write ${pathBasename(target)} — nothing was lost, the project stays open`);
       return;
     }
     setRecents(pushRecent(target));
-    dirtyRef.current = false;
+    setDirty(false);
+    setNativeProjectPath(target);
+    setNativeProjectName(pathBasename(target));
     setStatus(`Saved ${pathBasename(target)} — clips, audio, FX, loop, tempo included`);
   };
+
+  /**
+   * Save for the close confirm: silent same-path write when the project has
+   * a file, save-as dialog when it doesn't. Returns 'cancel' on any failure
+   * so a close never loses data by accident — the project stays open.
+   */
+  const saveForClose = async (): Promise<CloseChoice> => {
+    const picked = nativeProjectPath || (await saveProjectDialog(`omnijam-${new Date().toISOString().slice(0, 10)}.omnijam`));
+    if (!picked) return 'cancel';
+    if (!(await writeProjectTo(picked))) {
+      setStatus(`Save failed — could not write ${pathBasename(picked)} — nothing was lost, the project stays open`);
+      return 'cancel';
+    }
+    setRecents(pushRecent(picked));
+    setDirty(false);
+    setNativeProjectPath(picked);
+    setNativeProjectName(pathBasename(picked));
+    setStatus(`Saved ${pathBasename(picked)} — safe to close`);
+    return 'save';
+  };
+
+  // ----- in-page confirm dialogs (close + update-restart) -----
+
+  const openCloseConfirm = (): Promise<CloseChoice> => {
+    setCloseConfirmBusy(false);
+    setCloseConfirmOpen(true);
+    return new Promise<CloseChoice>((resolve) => {
+      closeConfirmResolveRef.current?.('cancel'); // a stale dialog resolves first
+      closeConfirmResolveRef.current = resolve;
+    });
+  };
+
+  const resolveCloseConfirm = (choice: CloseChoice): void => {
+    setCloseConfirmOpen(false);
+    closeConfirmResolveRef.current?.(choice);
+    closeConfirmResolveRef.current = null;
+  };
+
+  /** Save button: write first, THEN resolve — 'cancel' keeps the app open. */
+  const onCloseConfirmSave = async (): Promise<void> => {
+    setCloseConfirmBusy(true);
+    const result = await saveForClose();
+    setCloseConfirmBusy(false);
+    resolveCloseConfirm(result);
+  };
+
+  /** Update-restart confirm: true = install (discarding unsaved changes). */
+  const confirmInstallWhileDirty = async (): Promise<boolean> => {
+    if (!dirtyRef.current) return true;
+    setUpdateConfirmOpen(true);
+    return new Promise<boolean>((resolve) => {
+      updateConfirmResolveRef.current?.(false);
+      updateConfirmResolveRef.current = resolve;
+    });
+  };
+
+  const resolveUpdateConfirm = (install: boolean): void => {
+    setUpdateConfirmOpen(false);
+    updateConfirmResolveRef.current?.(install);
+    updateConfirmResolveRef.current = null;
+  };
+
+  // Escape cancels whichever confirm is open.
+  useEffect(() => {
+    if (!closeConfirmOpen && !updateConfirmOpen) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return;
+      if (closeConfirmOpen) resolveCloseConfirm('cancel');
+      if (updateConfirmOpen) resolveUpdateConfirm(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [closeConfirmOpen, updateConfirmOpen]);
 
   /**
    * Native open flow: file dialog when no path is given, else the direct
@@ -959,6 +1085,7 @@ export default function Studio() {
     }
     applyRestoredProject(res.project, name);
     setRecents(pushRecent(picked.path));
+    setNativeProjectPath(picked.path);
   };
 
   /** Open menu wiring for the native shell (undefined in web → menu unchanged). */
@@ -978,8 +1105,11 @@ export default function Studio() {
 
   useEffect(() => {
     if (!isNative) return;
-    // Close-confirm: ask before dropping unsaved changes (native only).
-    void installCloseGuard(() => dirtyRef.current);
+    // Close-confirm (P0 lifecycle): clean closes immediately; dirty opens the
+    // in-page Save/Discard/Cancel dialog; watchdog closes even if it wedges.
+    void installCloseGuard(() => dirtyRef.current, openCloseConfirm, {
+      onGuardEvent: (why) => setStatus(why),
+    });
     // Open-on-launch (.omnijam file association / CLI argument).
     void getLaunchProjectPath().then((p) => {
       if (p) nativeOpenRef.current(p);
@@ -1018,12 +1148,12 @@ export default function Studio() {
       applyRestoredProject(res.project, file.name);
     });
   };
+  // Keep fresh: window drops arrive outside React (mount-only effect listener).
+  dropOpenRef.current = onOpenProjectFile;
 
-  /**
-   * Read a picked/dropped file with a fallback: some engines (WebKitGTK in
+  /** Read a picked/dropped file with a fallback: some engines (WebKitGTK in
    * the desktop shell, locked or cloud-placeholder files) reject
-   * Blob.arrayBuffer() but accept FileReader, and vice versa.
-   */
+   * Blob.arrayBuffer() but accept FileReader, and vice versa. */
   const readBytes = async (file: File): Promise<ArrayBuffer> => {
     try {
       return await file.arrayBuffer();
@@ -1437,19 +1567,31 @@ export default function Studio() {
   }, []);
 
   // Keep the browser from navigating away when a file is dropped outside the
-  // timeline drop zone, and clear the hint if a drag ends elsewhere.
+  // timeline drop zone, and clear the hint if a drag ends elsewhere. The
+  // native shell additionally opens a .omnijam dropped anywhere outside the
+  // timeline (the timeline zone owns both flows and preventDefaults first,
+  // so the defaultPrevented check never double-opens).
   useEffect(() => {
     const prevent = (e: DragEvent): void => e.preventDefault();
     const clear = (): void => {
       setDragOver(false);
       setDropHint(null);
     };
+    const onWindowDrop = (e: DragEvent): void => {
+      const handled = e.defaultPrevented; // timeline zone already owns this drop
+      e.preventDefault();
+      if (handled) return;
+      const files = e.dataTransfer?.files;
+      if (!isNative || !files || files.length === 0) return;
+      const project = splitDroppedFiles(files).projects[0];
+      if (project) dropOpenRef.current(project);
+    };
     window.addEventListener('dragover', prevent);
-    window.addEventListener('drop', prevent);
+    window.addEventListener('drop', onWindowDrop);
     window.addEventListener('dragend', clear);
     return () => {
       window.removeEventListener('dragover', prevent);
-      window.removeEventListener('drop', prevent);
+      window.removeEventListener('drop', onWindowDrop);
       window.removeEventListener('dragend', clear);
     };
   }, []);
@@ -1496,6 +1638,73 @@ export default function Studio() {
 
   return (
     <div className="oj-root">
+      {isNative && (
+        <NativeTopbar
+          projectName={nativeProjectName}
+          dirty={nativeDirty}
+          backend={backendLabel}
+          recents={recents}
+          onNew={newSession}
+          onOpen={() => void openNativeProject()}
+          onOpenRecent={(p) => void openNativeProject(p)}
+          onSaveAs={onSaveProjectFile}
+          installGuard={confirmInstallWhileDirty}
+        />
+      )}
+      {isNative && closeConfirmOpen && (
+        <div className="oj-modal-overlay" role="dialog" aria-modal="true" aria-label="Unsaved changes">
+          <div className="oj-modal oj-close-confirm">
+            <div className="oj-modal-head">
+              <h2>Unsaved changes</h2>
+            </div>
+            <p className="oj-modal-text">
+              The project has changes not saved to a file or slot. Saving keeps them on disk;
+              discarding closes without writing.
+            </p>
+            <div className="oj-modal-foot">
+              <button className="oj-btn" onClick={() => resolveCloseConfirm('cancel')} title="Keep the app open (Escape)">
+                Cancel
+              </button>
+              <button
+                className="oj-btn"
+                onClick={() => resolveCloseConfirm('discard')}
+                title="Close without saving — changes are lost"
+              >
+                Discard changes
+              </button>
+              <button
+                className="oj-btn oj-btn-accent"
+                disabled={closeConfirmBusy}
+                onClick={() => void onCloseConfirmSave()}
+                title={nativeProjectPath ? `Save to ${nativeProjectPath} and close` : 'Choose a file, save, then close'}
+              >
+                {closeConfirmBusy ? 'Saving…' : 'Save and close'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {isNative && updateConfirmOpen && (
+        <div className="oj-modal-overlay" role="dialog" aria-modal="true" aria-label="Restart to update">
+          <div className="oj-modal oj-close-confirm">
+            <div className="oj-modal-head">
+              <h2>Restart to update</h2>
+            </div>
+            <p className="oj-modal-text">
+              Installing the update restarts OmniJam. The project has unsaved changes that would
+              be lost — save first from the Session menu, or continue.
+            </p>
+            <div className="oj-modal-foot">
+              <button className="oj-btn" onClick={() => resolveUpdateConfirm(false)} title="Stay on this version for now (Escape)">
+                Stay
+              </button>
+              <button className="oj-btn oj-btn-accent" onClick={() => resolveUpdateConfirm(true)}>
+                Install and restart
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <header className="oj-topbar">
         <div className="oj-logo" aria-label="OmniJam Studio">
           <svg width="26" height="26" viewBox="0 0 32 32" role="img" aria-hidden="true">
@@ -1513,7 +1722,6 @@ export default function Studio() {
         </div>
         <span className={`oj-status${autosaveFound ? ' oj-banner' : ''}`}>{status}</span>
         <div className="oj-topbar-actions">
-          {isNative && <UpdaterChip />}
           <div className="oj-menu-anchor">
             <button
               className="oj-btn"
@@ -1780,7 +1988,17 @@ export default function Studio() {
             setDragOver(false);
             setDropHint(null);
             const canvas = canvasRef.current;
-            if (e.dataTransfer.files.length > 0 && canvas) {
+            if (e.dataTransfer.files.length === 0) return;
+            const { projects, audio } = splitDroppedFiles(e.dataTransfer.files);
+            // Native shell: a .omnijam drop takes the OPEN path — the exact
+            // parser + apply flow the Open menu uses. Audio keeps importing
+            // exactly like the browser flow. Web keeps its pre-shell
+            // behavior untouched (audio-only imports, same status messages).
+            if (isNative && projects.length > 0) {
+              onOpenProjectFile(projects[0]);
+              if (audio.length === 0) return;
+            }
+            if (canvas && (audio.length > 0 || !isNative)) {
               const t = dropTargetAt(e.currentTarget, canvas, e.clientX, e.clientY);
               void onDropFiles(e.dataTransfer.files, t.track, t.start);
             }
