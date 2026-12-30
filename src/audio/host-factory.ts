@@ -89,6 +89,14 @@ export interface StudioHost {
   setSuppressAutoStop(suppress: boolean): void;
   setTempo(bpm: number): void;
   setClick(enabled: boolean, gain?: number): void;
+  /**
+   * ----- hear choice ----- (wave 6) Bound the metronome click to
+   * `[0, until)` samples — the record flow passes the capture downbeat so
+   * the count-in click stops exactly there. `null` restores the
+   * unrestricted playback metronome. Optional: hosts without the window
+   * simply keep the metronome unrestricted (tests' minimal hosts).
+   */
+  setClickWindow?(until: number | null): void;
   setLoop(enabled: boolean, start: number, end: number): void;
   setTrackParams(index: number, gain: number, pan: number, mute: boolean, solo: boolean): void;
   setTrackFx(index: number, fx: FxParams): void;

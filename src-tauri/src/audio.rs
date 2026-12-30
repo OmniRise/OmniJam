@@ -40,7 +40,7 @@ use engine::wasm_api::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::sync::Mutex;
 use tauri::Emitter;
@@ -132,6 +132,11 @@ pub struct Snapshot {
     pub master_gain: f32,
     pub click: bool,
     pub click_gain: f32,
+    /// ----- hear choice ----- (wave 6) Click window end (exclusive) — the
+    /// record flow bounds the count-in click to the capture downbeat.
+    /// `None` = unrestricted playback metronome.
+    #[serde(default)]
+    pub click_until: Option<u64>,
     pub loop_on: bool,
     pub loop_start: u64,
     pub loop_end: u64,
@@ -336,6 +341,7 @@ impl AudioInner {
                 master_gain: 1.0,
                 click: false,
                 click_gain: 0.6,
+                click_until: None,
                 loop_on: false,
                 loop_start: 0,
                 loop_end: 0,
@@ -400,6 +406,47 @@ impl AudioInner {
         }
     }
 
+    /// W6a close entry: pause the transport so sound stops and the ~60Hz
+    /// push emitter falls quiet the moment a close is requested. Returns
+    /// whether the transport WAS playing. No output stream = not playing.
+    fn pause_for_close(&mut self) -> bool {
+        let Some(out) = &self.out else {
+            return false;
+        };
+        let core = out.core();
+        let mut core = core.lock().expect("output core poisoned");
+        let playing = core.engine().is_playing();
+        if playing {
+            core.engine_mut().pause();
+            core.flush_transport();
+        }
+        playing
+    }
+
+    /// W6a terminate: full audio shutdown — park the playhead, drop the
+    /// OUTPUT stream (device released NOW) and the INPUT stream (mic light
+    /// off), with the same live-mirror bookkeeping as `audio_close_output`
+    /// + `audio_close_input` so the emitter never targets a dead core.
+    fn shutdown_for_close(&mut self) {
+        if let Some(out) = &self.out {
+            self.parked_pos = out.core().lock().expect("output core poisoned").engine().position();
+        }
+        self.out = None;
+        self.inp = None;
+        self.input_key.clear();
+        self.cap_cursor = 0;
+        {
+            let mut l = self.live.lock().expect("live cores poisoned");
+            l.out = None;
+            l.inp = None;
+            l.capture_epoch += 1;
+            l.inp_cursor = 0;
+            l.transport_epoch += 1;
+        }
+        // ----- record ux 1 ----- no streams: the monitor bus deactivates.
+        self.refresh_monitor();
+    }
+
     /// Bump the transport epoch (every play/pause/seek/reopen).
     fn bump_transport_epoch(&self) -> u64 {
         let mut l = self.live.lock().expect("live cores poisoned");
@@ -447,6 +494,7 @@ fn apply_snapshot(e: &mut Engine, snap: &Snapshot, pcm: &HashMap<String, Vec<f32
     e.set_tempo(snap.tempo);
     e.set_master_gain(snap.master_gain);
     e.set_click(snap.click, snap.click_gain);
+    e.set_click_window(snap.click_until);
     if snap.loop_on && snap.loop_end > snap.loop_start {
         e.set_loop(snap.loop_start, snap.loop_end);
     } else {
@@ -571,6 +619,66 @@ fn run<R: Send + 'static>(
         Ok(reply) => reply,
         Err(_) => Err("audio control thread dropped the reply".to_string()),
     }
+}
+
+/// Longest any CLOSE-path audio job may block its caller. The audio thread
+/// answers in microseconds normally; the bound exists for a wedged thread —
+/// a close must never wait on audio to proceed (W6a founder report).
+const CLOSE_JOB_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Bounded variant of `run` for the close path: give up after `timeout` and
+/// report `Ok(None)` ("did not confirm") instead of blocking the caller
+/// forever. The queued job still runs eventually on the audio thread — the
+/// None only means the close path stops WAITING for it.
+fn run_bounded<R: Send + 'static>(
+    jobs: &SyncSender<Job>,
+    timeout: Duration,
+    f: impl FnOnce(&mut AudioInner) -> Result<R, String> + Send + 'static,
+) -> Result<Option<R>, String> {
+    IPC_JOBS.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = sync_channel::<Result<R, String>>(1);
+    jobs.send(Box::new(move |g: &mut AudioInner| {
+        let _ = tx.send(f(g));
+    }))
+    .map_err(|_| "audio control thread is gone".to_string())?;
+    match rx.recv_timeout(timeout) {
+        Ok(reply) => reply.map(Some),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => Err("audio control thread dropped the reply".to_string()),
+    }
+}
+
+/// W6a CLOSE ENTRY — called Rust-side from the shell's CloseRequested
+/// handler (main thread) for EVERY close route (topbar X, OS X, Alt-F4,
+/// taskbar) BEFORE any webview round trip. Pauses the transport: sound
+/// stops immediately, the ~60Hz push emitter falls quiet (a saturated
+/// webview event loop is what made close-during-playback starve until an
+/// Alt-Tab drained it), and the device is not held while the window dies.
+/// Bounded: the close never waits on a wedged audio thread. Returns whether
+/// the transport WAS playing (for the diag line; `false` also covers "could
+/// not confirm").
+pub fn audio_pause_for_close(handle: &tauri::AppHandle) -> bool {
+    let Some(state) = handle.try_state::<AudioState>() else {
+        return false;
+    };
+    run_bounded(&state.jobs, CLOSE_JOB_TIMEOUT, move |g| Ok(g.pause_for_close())).unwrap_or(false)
+}
+
+/// W6a TERMINATE — audio fully down before the window is destroyed: park,
+/// drop the OUTPUT stream (device released NOW — no audio outliving the
+/// window), drop the INPUT stream (mic light off). Same live-mirror
+/// bookkeeping as `audio_close_output`/`audio_close_input` so the emitter
+/// never pushes at a dead core. Bounded per the close law. Called from the
+/// fast-close path's sibling `close_confirm_destroy` command; the plain
+/// fast path (clean project) only pauses — the process exits right after.
+pub fn audio_shutdown_for_close(handle: &tauri::AppHandle) {
+    let Some(state) = handle.try_state::<AudioState>() else {
+        return;
+    };
+    let _ = run_bounded(&state.jobs, CLOSE_JOB_TIMEOUT, move |g| {
+        g.shutdown_for_close();
+        Ok(())
+    });
 }
 
 /// The managed Tauri state: just the job sender (the emitter thread holds
@@ -1108,6 +1216,18 @@ pub fn audio_set_click(
         g.snap.click = enabled;
         g.snap.click_gain = gain;
         g.with_engine(|e| e.set_click(enabled, gain));
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub fn audio_set_click_window(
+    state: tauri::State<'_, AudioState>,
+    until: Option<u64>,
+) -> Result<(), String> {
+    run(&state, move |g| {
+        g.snap.click_until = until;
+        g.with_engine(|e| e.set_click_window(until));
         Ok(())
     })
 }
@@ -1734,6 +1854,56 @@ mod tests {
         // Wrong length is an error, not garbage.
         assert!(decode_pcm_b64("AAAAAAA=").is_err());
         assert!(decode_pcm_b64("not base64!!").is_err());
+    }
+
+    // ----- W6a: bounded close-path audio jobs -----
+
+    #[test]
+    fn run_bounded_errors_when_the_audio_thread_is_gone() {
+        // Dead control thread: the job channel send fails. The close path
+        // gets a clean Err, never a hang.
+        let (tx, rx) = sync_channel::<Job>(4);
+        drop(rx);
+        let r = run_bounded(&tx, Duration::from_millis(50), |_g: &mut AudioInner| {
+            Ok::<bool, String>(true)
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn run_bounded_times_out_when_the_audio_thread_never_replies() {
+        // Nobody consumes the job channel: the close path gives up after
+        // its bound and proceeds ("did not confirm"), it never blocks.
+        let (tx, rx) = sync_channel::<Job>(4);
+        let started = std::time::Instant::now();
+        let r = run_bounded(&tx, Duration::from_millis(50), |_g: &mut AudioInner| {
+            Ok::<bool, String>(true)
+        });
+        assert_eq!(r, Ok(None));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(tx);
+        drop(rx);
+    }
+
+    #[test]
+    fn pause_for_close_is_honest_with_no_output_stream() {
+        let mut g = AudioInner::new(Arc::new(Mutex::new(LiveCores::default())));
+        assert!(!g.pause_for_close()); // nothing open → "was not playing"
+    }
+
+    #[test]
+    fn shutdown_for_close_clears_streams_state_and_mirror() {
+        let mut g = AudioInner::new(Arc::new(Mutex::new(LiveCores::default())));
+        g.input_key = "default".into();
+        g.cap_cursor = 12;
+        g.shutdown_for_close();
+        assert!(g.out.is_none());
+        assert!(g.inp.is_none());
+        assert!(g.input_key.is_empty());
+        assert_eq!(g.cap_cursor, 0);
+        let l = g.live.lock().expect("live cores poisoned");
+        assert!(l.out.is_none());
+        assert!(l.inp.is_none());
     }
 
     /// THE SWAP CONTRACT (founder P0): a failed open of a DIFFERENT device

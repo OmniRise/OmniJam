@@ -104,6 +104,75 @@ fn clock_clicks_are_continuous_across_block_boundaries() {
     assert_eq!(whole, chunked, "clicks must not depend on block layout");
 }
 
+// ----- hear choice ----- (wave 6) the click WINDOW: beats at/after the
+// window end are silent — the record flow bounds the count-in click to the
+// capture downbeat so a take never rides the metronome unless the playback
+// toggle wants it. Sample-accurate: a pure position predicate, identical
+// under any block layout.
+#[test]
+fn clock_click_window_silences_beats_at_and_after_the_end() {
+    let mut c = Clock::new(SR as f64, 120.0);
+    c.play(0);
+    c.set_click(true, 0.5);
+    // Window ends exactly at the capture downbeat = beat 2 (48_000).
+    c.set_click_window(Some(48_000));
+    assert_eq!(c.click_until(), Some(48_000));
+    let mut out = vec![0.0f32; 96_000];
+    let clicks = c.generate_clicks(0, 96_000, &mut out);
+    assert_eq!(clicks, 2, "beats 2.. are past the window end");
+    let energy = |from: usize, len: usize| out[from..from + len].iter().map(|v| v * v).sum::<f32>();
+    assert!(energy(0, 1000) > 0.0, "count-in beat 1 sounds");
+    assert!(energy(24_000, 1000) > 0.0, "count-in beat 2 sounds");
+    assert!(energy(48_000, 1000) < 1e-6, "the capture downbeat is silent");
+    assert!(energy(72_000, 1000) < 1e-6, "the take stays silent");
+    // Block-layout independence across the boundary.
+    let mut chunked = vec![0.0f32; 96_000];
+    for start in (0..96_000).step_by(128) {
+        let len = 128.min(96_000 - start);
+        let mut block = vec![0.0f32; len];
+        c.generate_clicks(start as u64, len, &mut block);
+        chunked[start..start + len].copy_from_slice(&block);
+    }
+    assert_eq!(out, chunked, "the window must not depend on block layout");
+}
+
+#[test]
+fn clock_click_window_none_is_unrestricted_and_clearing_restores() {
+    let mut c = Clock::new(SR as f64, 120.0);
+    c.play(0);
+    c.set_click(true, 0.5);
+    assert_eq!(c.click_until(), None, "boot default: unrestricted metronome");
+    let mut windowed = vec![0.0f32; 96_000];
+    c.set_click_window(Some(24_000));
+    c.generate_clicks(0, 96_000, &mut windowed);
+    let energy = |out: &[f32], from: usize, len: usize| out[from..from + len].iter().map(|v| v * v).sum::<f32>();
+    assert!(energy(&windowed, 48_000, 1000) < 1e-6);
+    // stopRec's restore path: None puts the playback metronome back.
+    c.set_click_window(None);
+    let mut restored = vec![0.0f32; 96_000];
+    let clicks = c.generate_clicks(0, 96_000, &mut restored);
+    assert_eq!(clicks, 4, "unrestricted again");
+    assert!(energy(&restored, 48_000, 1000) > 0.0);
+}
+
+#[test]
+fn clock_click_window_boundaries_are_exact_and_click_disabled_wins() {
+    let mut c = Clock::new(SR as f64, 120.0);
+    c.play(0);
+    c.set_click(true, 0.5);
+    // A window END inside a beat still kills that beat (t0 >= until).
+    c.set_click_window(Some(24_001));
+    let mut out = vec![0.0f32; 48_000];
+    let clicks = c.generate_clicks(0, 48_000, &mut out);
+    assert_eq!(clicks, 2, "beats t0=0 and t0=24_000 < 24_001 sound; t0=48_000 is past");
+    // Disabled click stays silent whatever the window says.
+    c.set_click(false, 0.5);
+    c.set_click_window(None);
+    let mut silent = vec![0.0f32; 48_000];
+    assert_eq!(c.generate_clicks(0, 48_000, &mut silent), 0);
+    assert!(silent.iter().all(|&v| v == 0.0));
+}
+
 #[test]
 fn clock_loop_region_wraps_sample_accurately() {
     let mut c = Clock::new(SR as f64, 120.0);

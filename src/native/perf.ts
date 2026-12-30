@@ -96,6 +96,7 @@ function synthProject(): Project {
     snap: 'off',
     click: false,
     countInBars: 0,
+    hearChoice: 'click',
     loop: { enabled: false, start: 0, end: 0 },
     masterGain: 0.9,
     tracks,

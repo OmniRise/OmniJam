@@ -84,6 +84,7 @@ describe('Track.monitor serialization migration', () => {
       snap: 'beat',
       click: false,
       countInBars: 1,
+      hearChoice: 'click',
       loop: { enabled: false, start: 0, end: 0 },
       masterGain: 1,
       tracks: [t],
@@ -103,6 +104,7 @@ describe('Track.monitor serialization migration', () => {
       snap: 'beat',
       click: false,
       countInBars: 1,
+      hearChoice: 'click',
       loop: { enabled: false, start: 0, end: 0 },
       masterGain: 1,
       tracks: [makeTrack('Vocals')],
@@ -124,6 +126,7 @@ describe('Track.monitor serialization migration', () => {
       snap: 'beat',
       click: false,
       countInBars: 1,
+      hearChoice: 'click',
       loop: { enabled: false, start: 0, end: 0 },
       masterGain: 1,
       tracks: [on, makeTrack('B')],
@@ -163,6 +166,7 @@ function rpcWithMonitor(reply: { active: boolean; note: string }) {
     setTempo: async () => undefined,
     setMasterGain: async () => undefined,
     setClick: async () => undefined,
+    setClickWindow: async () => undefined,
     setLoop: async () => undefined,
     setProjectLen: async () => undefined,
     setTrackParams: async () => undefined,
@@ -295,8 +299,11 @@ describe('record-ux source contracts', () => {
     // The stale "not wired in native audio yet" note is gone — native IS
     // wired through the Rust MonitorBus now.
     expect(studioSrc).not.toContain('not wired in native audio yet');
-    // ----- rec depth ----- (wave 5) the push carries BOTH flags now.
-    expect(studioSrc).toContain('.setMonitorState(on, always)');
+    // ----- rec depth ----- (wave 5) the push carries BOTH flags now;
+    // ----- hear choice ----- (wave 6) the pair is the MASKED one — the
+    // record flow's 'click'/'nothing' choices silence the self feed inside
+    // the ONE choke point.
+    expect(studioSrc).toContain('.setMonitorState(effOn, effAlways)');
   });
 
   it('every armed lane gets the canvas accent, per frame', () => {

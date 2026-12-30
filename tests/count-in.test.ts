@@ -114,6 +114,7 @@ describe('countInBars round-trips through .omnijam files', () => {
       snap: 'beat',
       click: false,
       countInBars,
+      hearChoice: 'click',
       loop: { enabled: false, start: 0, end: 0 },
       masterGain: 1,
       tracks: [t],

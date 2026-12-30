@@ -345,10 +345,35 @@ fn enumerate(direction: Direction) -> Result<Vec<DeviceInfo>, NativeAudioError> 
         // the same — materialize per-arm to one Vec.
         let (ranges, default_config): (Vec<cpal::SupportedStreamConfigRange>, Option<DeviceConfigInfo>) =
             match direction {
-                Direction::Output => match device.supported_output_configs() {
-                    Ok(it) => (it.collect(), None),
-                    Err(_) => continue, // device reports no configs in this direction
-                },
+                Direction::Output => {
+                    // OUTPUT ENDPOINT PROOF (founder bug 3 — the mirror of
+                    // the input proof below): WASAPI enumerates BOTH endpoint
+                    // directions (`EnumAudioEndpoints(eAll)`), and cpal
+                    // answers `supported_output_configs()` on a capture
+                    // endpoint with an EMPTY Ok — not an error — so the old
+                    // loop still pushed every name and `Microphone (…)`
+                    // entered the Out picker with zero configs. Prove the
+                    // direction with the host's OWN info first:
+                    // `default_output_config()` fails unless the endpoint is
+                    // a render endpoint, exactly the rule the input arm
+                    // applies in reverse. Then require at least one real
+                    // config range. Decision lives in the pure
+                    // `is_render_endpoint` (unit-tested headless).
+                    let renders = device.default_output_config().is_ok();
+                    match device.supported_output_configs() {
+                        Ok(it) => {
+                            let ranges: Vec<_> = it.collect();
+                            if !is_render_endpoint(&EndpointDirection {
+                                renders,
+                                has_output_configs: !ranges.is_empty(),
+                            }) {
+                                continue;
+                            }
+                            (ranges, None)
+                        }
+                        Err(_) => continue, // device reports no configs in this direction
+                    }
+                }
                 Direction::Input => {
                     // INPUT ENDPOINT PROOF (founder bug 2): on WASAPI cpal's
                     // `devices()` yields BOTH endpoint directions and a
@@ -418,6 +443,40 @@ impl Clone for Direction {
     fn clone(&self) -> Self {
         *self
     }
+}
+
+/// Plain-data direction facts for one endpoint — the pure direction filter's
+/// input, so the picker decision is unit-testable headless (founder bug 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndpointDirection {
+    /// The host's OWN direction info says this endpoint renders. Proven with
+    /// `default_output_config()`: on WASAPI it fails with
+    /// StreamTypeNotSupported unless the endpoint is a render endpoint
+    /// (`data_flow == eRender`) — the API's own answer, not a name heuristic.
+    pub renders: bool,
+    /// The endpoint advertises at least one output stream config. WASAPI
+    /// render endpoints answer `supported_output_configs()` with real ranges;
+    /// capture endpoints with an EMPTY Ok.
+    pub has_output_configs: bool,
+}
+
+/// THE Out-picker direction filter (founder bug 3, headless-testable). Keep
+/// an endpoint only when the host itself says it renders AND it offers a real
+/// output config. A capture endpoint fails `renders`; a render endpoint with
+/// zero ranges cannot open anyway; anything ambiguous at the API level fails
+/// both probes — kept out of Out (a short list beats a wrong list).
+pub fn is_render_endpoint(d: &EndpointDirection) -> bool {
+    d.renders && d.has_output_configs
+}
+
+/// Filter a whole endpoint list to the render side, order preserved. Pure
+/// harness over `is_render_endpoint` for synthetic-list tests.
+pub fn filter_render_endpoints(probes: &[EndpointDirection]) -> Vec<EndpointDirection> {
+    probes
+        .iter()
+        .copied()
+        .filter(is_render_endpoint)
+        .collect()
 }
 
 /// List output devices with names, default flag, supported sample rates and
@@ -849,5 +908,121 @@ mod monitor_tests {
         assert!(peak > 0.3, "click burst is audible through the callback path, peak {peak}");
         let reading = probe.finish();
         assert!(reading.measured_ms.is_some() || !reading.note.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod direction_filter_tests {
+    // THE Out-picker direction decision, headless. The founder's Windows
+    // v0.2.6 endpoint matrix as synthetic probes: the names are labels, the
+    // DECISION is only the two direction facts (`renders`,
+    // `has_output_configs`) — what the host API itself reports, never a
+    // friendly-name heuristic.
+    use super::*;
+
+    fn probe(renders: bool, configs: bool) -> EndpointDirection {
+        EndpointDirection {
+            renders,
+            has_output_configs: configs,
+        }
+    }
+
+    /// Founder matrix (v0.2.6 screenshot): every `Microphone (…)` entry is a
+    /// capture endpoint — WASAPI reports no render direction (`renders =
+    /// false`); the empty-vs-nonempty configs column covers both the strict
+    /// WASAPI answer (empty Ok) and driver stacks that leak ranges onto a
+    /// capture endpoint. Render endpoints keep their real ranges.
+    #[test]
+    fn founder_matrix_keeps_only_render_endpoints() {
+        let matrix: [(&str, EndpointDirection); 9] = [
+            ("Speakers (Realtek Audio)", probe(true, true)),
+            (
+                "Headphones (Realtek High Definition Audio)",
+                probe(true, true),
+            ),
+            ("Digital Audio (HDMI)", probe(true, true)),
+            ("Speakers (NVIDIA Broadcast)", probe(true, true)),
+            // Capture endpoints — dropped however the host answers the
+            // config probe:
+            ("Microphone (Realtek Audio)", probe(false, false)),
+            (
+                "Microphone (Steam Streaming Microphone)",
+                probe(false, true),
+            ),
+            ("Microphone (NVIDIA Broadcast)", probe(false, false)),
+            ("Microphone (Camo)", probe(false, true)),
+            // Unprovable at the API level: left out on purpose (short beats
+            // wrong).
+            ("(unnamed)", probe(false, true)),
+        ];
+        let kept = filter_render_endpoints(&matrix.iter().map(|(_, p)| *p).collect::<Vec<_>>());
+        let expected_names: Vec<&str> = matrix
+            .iter()
+            .filter(|(_, p)| is_render_endpoint(p))
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(
+            expected_names,
+            [
+                "Speakers (Realtek Audio)",
+                "Headphones (Realtek High Definition Audio)",
+                "Digital Audio (HDMI)",
+                "Speakers (NVIDIA Broadcast)",
+            ],
+            "exactly the four render endpoints survive, in order"
+        );
+        assert_eq!(
+            kept.len(),
+            4,
+            "the filter keeps the same count the matrix proves"
+        );
+        assert!(
+            matrix
+                .iter()
+                .filter(|(name, _)| name.contains("Microphone"))
+                .all(|(_, p)| !is_render_endpoint(p)),
+            "no Microphone entry survives, whatever the config answer"
+        );
+    }
+
+    #[test]
+    fn every_direction_fact_pair_is_decided() {
+        // The complete decision table, asserted directly:
+        assert!(
+            is_render_endpoint(&probe(true, true)),
+            "render + configs: in"
+        );
+        assert!(
+            !is_render_endpoint(&probe(false, true)),
+            "capture that leaks ranges: still out (direction beats configs)"
+        );
+        assert!(
+            !is_render_endpoint(&probe(true, false)),
+            "render endpoint with zero ranges: out (cannot open anyway)"
+        );
+        assert!(
+            !is_render_endpoint(&probe(false, false)),
+            "capture endpoint, the WASAPI norm: out"
+        );
+    }
+
+    #[test]
+    fn filter_preserves_order_and_is_pure() {
+        let list = [
+            probe(false, false),
+            probe(true, true),
+            probe(true, false),
+            probe(true, true),
+            probe(false, true),
+        ];
+        let kept = filter_render_endpoints(&list);
+        assert_eq!(
+            kept,
+            vec![probe(true, true), probe(true, true)],
+            "survivors in original order, nothing synthesized"
+        );
+        // Pure: the input slice is untouched.
+        assert_eq!(list[1], probe(true, true));
+        assert_eq!(list.len(), 5);
     }
 }

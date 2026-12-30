@@ -321,6 +321,69 @@ export async function releaseCloseHold(): Promise<void> {
 }
 
 /**
+ * W6a: push the current dirty state to the Rust shell (`close_guard_dirty`).
+ * The shell reads it at close ENTRY and picks the instant path: a CLEAN
+ * project is destroyed Rust-side with ZERO webview round trips (the founder's
+ * laggy clean close; the hung playing close), a DIRTY project keeps the
+ * in-page confirm dialog as the sole authority. Best-effort like the beat:
+ * a failed push only costs one poll tick.
+ */
+export async function pushCloseDirty(dirty: boolean): Promise<void> {
+  if (!isNative) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('close_guard_dirty', { dirty });
+  } catch {
+    // advisory; the next poll tick re-pushes
+  }
+}
+
+/**
+ * W6a rung 0 of the terminate ladder: the confirm has settled (save or
+ * discard) — ONE IPC takes audio fully down Rust-side (transport pause,
+ * output device released, mic light off) and destroys the window NATIVELY,
+ * so a saturated or dying webview can never hold the close hostage again.
+ * Rejects only on an explicit Rust error (the ladder then escalates to the
+ * in-window destroy rungs). A missing reply is NOT an error: the webview is
+ * tearing down and the IPC dies with it — callers treat a timeout as success.
+ */
+export async function closeConfirmDestroy(): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('close_confirm_destroy');
+}
+
+/**
+ * W6a: keep the Rust DirtyFlag in sync while the guard is armed. Pushes on
+ * every CHANGE (the primary path) and re-reads `isDirty` every `pollMs`
+ * (default 100) so a lost push self-heals within one tick — that is the
+ * staleness bound the Rust fast-close decision accepts (destroying a
+ * just-dirtied project as clean loses at most the 5s rolling-autosave
+ * window: the same exposure the force_exit rung already accepts, and an
+ * unclosable window is worse). Returns the stop fn.
+ */
+export function startDirtyPush(
+  isDirty: () => boolean,
+  push: (dirty: boolean) => void,
+  pollMs = 100,
+): () => void {
+  let last: boolean | null = null;
+  const tick = (): void => {
+    const dirty = isDirty();
+    if (dirty === last) return;
+    last = dirty;
+    try {
+      push(dirty);
+    } catch {
+      // a throwing push must never break the caller (advisory, like the
+      // beat); the pushed VALUE stays authoritative until the next change
+    }
+  };
+  tick(); // baseline sync at install
+  const timer = setInterval(tick, pollMs);
+  return () => clearInterval(timer);
+}
+
+/**
  * Close-confirm guard. THE single choke point for every close trigger —
  * topbar X, OS titlebar X, Alt-F4, taskbar close, WM_CLOSE all funnel into
  * the window's CloseRequested event, so one listener covers them all. The
@@ -329,22 +392,33 @@ export async function releaseCloseHold(): Promise<void> {
  * unknown rather than guessing.
  *
  * Lifecycle (hardened three times: v0.2.0 "unkillable window", the v0.2.1
- * stuck-flag regression, and W1a's cancel-vs-watchdog race):
- * 1. Clean project → return WITHOUT preventDefault: the default close
- *    proceeds immediately, no dialog, no plugin in the loop.
+ * stuck-flag regression, and W1a's cancel-vs-watchdog race; W6a made every
+ * path instant):
+ * 1. Clean project → NO JS decision at all: the Rust shell's CloseRequested
+ *    handler destroys the window immediately (it reads the dirty flag this
+ *    guard pushes — see startDirtyPush). This handler's clean branch exists
+ *    for when the webview processes the event anyway (a fast idle webview
+ *    races the shell): return WITHOUT preventDefault, no dialog, no plugin
+ *    in the loop.
  * 2. Dirty project → preventDefault, then the caller's in-page confirm
  *    (Save / Discard / Cancel — see Studio). The 15s watchdog + a thrown or
- *    rejected confirm both fall through to termination.
+ *    rejected confirm both fall through to termination. The shell paused
+ *    the transport at close entry already: sound stopped and the ~60Hz
+ *    push emitter fell quiet the moment the user pressed X, so a playing
+ *    webview un-jams and this dialog actually opens.
  * 3. Cancel → the hold is RELEASED: the in-page pings stop AND Rust's
  *    close-requested latch is cleared (releaseHold), so the watchdog can
  *    never fire for a close that ended in "stay open".
  * 4. Termination is an ESCALATION LADDER, every rung time-boxed:
- *    destroy → destroy retry → close (re-entry passes through, see below)
- *    → 1.5s grace → Rust force_exit. A destroy() that hangs or rejects can
- *    NEVER wedge the guard again: while the ladder runs, a further close is
- *    let through UNPREVENTED (user retry = real close attempt, not a
- *    swallow), and once the ladder gives up the Rust-side watchdog — fed by
- *    closeGuardBeat pings — exits the process on guard silence.
+ *    confirm_destroy (W6a rung 0: audio fully down + native destroy in ONE
+ *    Rust call — a saturated webview can no longer hold the close hostage)
+ *    → destroy → destroy retry → close (re-entry passes through, see
+ *    below) → 1.5s grace → Rust force_exit. A destroy() that hangs or
+ *    rejects can NEVER wedge the guard again: while the ladder runs, a
+ *    further close is let through UNPREVENTED (user retry = real close
+ *    attempt, not a swallow), and once the ladder gives up the Rust-side
+ *    watchdog — fed by closeGuardBeat pings — exits the process on guard
+ *    silence.
  */
 export type CloseChoice = 'save' | 'discard' | 'cancel';
 
@@ -371,6 +445,14 @@ export interface CloseGuardOpts {
   beat?: () => void;
   /** Last rung (tests inject a spy). Default: the Rust force_exit command. */
   forceExit?: () => Promise<void>;
+  /** W6a rung 0 (tests inject a spy): confirm settled → audio fully down +
+   * native destroy in ONE Rust call. Default: the close_confirm_destroy
+   * command. A timeout is treated as SUCCESS (the webview tears down before
+   * the IPC can reply); only an explicit rejection escalates. */
+  confirmDestroy?: () => Promise<void>;
+  /** W6a DirtyFlag push-loop poll interval (default 100ms). The shell reads
+   * the pushed flag at close entry to pick the instant path. */
+  dirtyPushPollMs?: number;
   /** Cancel path (tests inject a spy): releases the held close Rust-side
    * (close_guard_release) so the close watchdog never fires for a close
    * that ended in "stay open". Default: releaseCloseHold. */
@@ -399,6 +481,7 @@ export function closeRequestedHandler(
   const beat = opts?.beat ?? closeGuardBeat;
   const forceExit = opts?.forceExit ?? forceExitApp;
   const releaseHold = opts?.releaseHold ?? releaseCloseHold;
+  const confirmDestroy = opts?.confirmDestroy ?? closeConfirmDestroy;
   let confirming = false;
   let terminating = false;
   // Latches after the FIRST failed/hung destroy: from that moment a close
@@ -439,6 +522,43 @@ export function closeRequestedHandler(
    * bypasses the window layer entirely). Never throws. */
   const terminate = async (): Promise<void> => {
     closeDiag({ ev: 'ladder_start', state: 'terminating', heldMs: held() });
+    // W6a rung 0: audio fully down + native destroy in ONE Rust call. The
+    // webview only relays the settled decision — the actual teardown never
+    // depends on this (possibly saturated) event loop again. A timeout is
+    // SUCCESS: the Rust-side destroy is issued BEFORE the command replies,
+    // and the dying webview routinely never delivers the answer; the Rust
+    // watchdog still backstops a wedged shell (silence after 6s = force
+    // exit). Only an explicit rejection escalates to the destroy rungs.
+    try {
+      const r = await withTimeout(confirmDestroy(), destroyTimeoutMs);
+      if (r === 'timeout') {
+        closeDiag({
+          ev: 'ladder_rung',
+          state: 'terminating',
+          rung: 'confirm_destroy',
+          heldMs: held(),
+          detail: 'no_reply_webview_tearing_down',
+        });
+      } else {
+        closeDiag({
+          ev: 'ladder_rung',
+          state: 'terminating',
+          rung: 'confirm_destroy',
+          heldMs: held(),
+          detail: 'ok',
+        });
+      }
+      return;
+    } catch (e) {
+      closeDiag({
+        ev: 'ladder_rung',
+        state: 'terminating',
+        rung: 'confirm_destroy',
+        heldMs: held(),
+        detail: `failed_${String(e)}`,
+      });
+      opts?.onGuardEvent?.(`confirm_destroy failed (${String(e)}) — escalating`);
+    }
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const r = await withTimeout(win.destroy(), destroyTimeoutMs);
@@ -649,8 +769,15 @@ export async function installCloseGuard(
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     const win = getCurrentWindow();
     const unlisten = await win.onCloseRequested(closeRequestedHandler(win, isDirty, confirmDirty, opts));
+    // W6a: feed the Rust DirtyFlag while the guard lives — the shell reads
+    // it at close entry to take clean closes instantly. Stopped by the SAME
+    // unlisten so a StrictMode dev remount cannot leak a poller.
+    const stopDirtyPush = startDirtyPush(isDirty, (d) => void pushCloseDirty(d), opts?.dirtyPushPollMs);
     closeDiag({ ev: 'guard_install', state: 'ok', detail: 'close_requested_choke_point_armed' });
-    return unlisten;
+    return () => {
+      stopDirtyPush();
+      unlisten();
+    };
   } catch (e) {
     closeDiag({ ev: 'guard_install', state: 'failed', detail: String(e) });
     throw e;

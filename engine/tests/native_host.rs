@@ -390,6 +390,33 @@ fn enumeration_is_typed_and_sane() {
     }
 }
 
+/// No zero-config ghosts in either picker (founder bug 3, real hardware):
+/// the enumeration now proves direction host-side — every listed OUTPUT
+/// carries at least one render config range (the old loop pushed capture
+/// endpoints — `Microphone (…)` — with an empty config list). The In picker
+/// has enforced the same since founder bug 2; this pins both.
+#[test]
+fn enumerated_devices_all_carry_configs() {
+    // Err (headless box, typed error) flattens to nothing — the invariant is
+    // proven whenever enumeration succeeds, same rule as the typed-and-sane
+    // test above.
+    for devices in [
+        engine::native::list_output_devices(),
+        engine::native::list_input_devices(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for d in &devices {
+            assert!(
+                !d.configs.is_empty(),
+                "endpoint {:?} listed with zero configs — direction proof missing",
+                d.name
+            );
+        }
+    }
+}
+
 /// `BufferConfig::from_supported` maps the cpal "no control" case to None.
 #[test]
 fn buffer_config_maps_unknown_to_none() {

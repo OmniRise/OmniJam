@@ -233,6 +233,14 @@ impl Engine {
         self.clock.set_click(enabled, gain);
     }
 
+    /// ----- hear choice ----- (wave 6) Bound the click to `[0, until)` —
+    /// `None` (JS `null`) restores the unrestricted playback metronome.
+    /// `until` is an absolute sample position (the record flow passes the
+    /// capture downbeat so the count-in click stops exactly there).
+    pub fn set_click_window(&mut self, until: Option<u64>) {
+        self.clock.set_click_window(until);
+    }
+
     pub fn play_from(&mut self, start_sample: u64) {
         self.clock.play(start_sample);
     }
@@ -389,6 +397,9 @@ impl Engine {
         clone
             .clock
             .set_click(self.clock.click_enabled(), self.clock.click_gain());
+        // ----- hear choice ----- the window is click STATE too — a clone that
+        // forgets it would click past the boundary.
+        clone.clock.set_click_window(self.clock.click_until());
         if let Some((ls, le)) = self.clock.loop_region() {
             clone.clock.set_loop(ls, le);
         }

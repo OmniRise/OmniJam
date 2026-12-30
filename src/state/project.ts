@@ -182,6 +182,14 @@ export interface Project {
    * of click before the capture. Migrated from the legacy boolean by
    * countInBarsFrom (true → 1 bar, false → off). */
   countInBars: CountInBars;
+  /**
+   * ----- hear choice ----- (wave 6) What the user hears during a take —
+   * the record flow's click/monitor master choice (see {@link HearChoice}).
+   * Migrated by hearChoiceFrom; boot default 'click' (count-in click only —
+   * the take itself stays silent unless the monitor control or the playback
+   * metronome gives something).
+   */
+  hearChoice: HearChoice;
   loop: LoopRegion;
   masterGain: number;
   tracks: Track[];
@@ -225,6 +233,7 @@ export const makeInitialProject = (): Project => ({
   snap: 'beat',
   click: false,
   countInBars: 1,
+  hearChoice: 'click',
   loop: { enabled: false, start: 0, end: 0 },
   masterGain: 1,
   // ----- timeline grid -----: brand-new sessions boot EMPTY (BandLab
@@ -327,6 +336,55 @@ export const formatCountIn = (pos: number, startPos: number, trim: number, tempo
 export const countInBarsRemaining = (pos: number, startPos: number, trim: number, tempo: number): number =>
   Math.max(1, Math.ceil((Math.floor(startPos) + Math.floor(trim) - Math.floor(pos)) / samplesPerBar(tempo)));
 // ----- end record ux 2 -----
+
+// ----- hear choice ----- (wave 6)
+/**
+ * What the user HEARS during a take (founder verdict on v0.2.6 hardware: the
+ * forced metronome is unusable — the user must choose):
+ *  - 'click'   count-in click sounds; after the capture downbeat, click only
+ *              if the playback metronome toggle is on. The per-track Monitor
+ *              control still governs self-audibility.
+ *  - 'self'    hear yourself (per the track Monitor control) — no click.
+ *  - 'both'    count-in click AND yourself; during the take, click only if
+ *              the playback metronome toggle is on.
+ *  - 'nothing' silent count-in AND silent take (the monitor feed is masked
+ *              for the whole flow; 'In' keeps auditioning between takes).
+ * The record flow obeys this ALWAYS — the count-in click is NEVER forced
+ * (the v0.2.5 "count-in click always sounds" design is rejected). The
+ * playback metronome toggle stays as-is for playback.
+ */
+export type HearChoice = 'click' | 'self' | 'both' | 'nothing';
+
+/**
+ * The ONE hear-choice migration point: recognized values pass through,
+ * anything else (legacy files, hostile slots) reads the boot default
+ * 'click' — the v0.2.6 audible contract minus the forced take-long click.
+ */
+export const hearChoiceFrom = (v: unknown): HearChoice =>
+  v === 'self' || v === 'both' || v === 'nothing' ? v : 'click';
+
+/** Does this choice want the CLICK source at all? */
+export const hearWantsClick = (c: HearChoice): boolean => c === 'click' || c === 'both';
+
+/** Does this choice want the SELF (monitor) source at all? */
+export const hearWantsSelf = (c: HearChoice): boolean => c === 'self' || c === 'both';
+
+/**
+ * The transport "hearing:" chip label while a take runs (pure — the sampler
+ * renders it per frame). `clickOn` = the playback metronome toggle;
+ * `selfLive` = the track Monitor control currently feeds the bus (AUTO/IN
+ * armed, never masked). The click part is windowed to the count-in unless
+ * the playback metronome is on.
+ */
+export const hearChipLabel = (
+  choice: HearChoice,
+  o: { inCountIn: boolean; clickOn: boolean; selfLive: boolean },
+): string => {
+  const click = hearWantsClick(choice) && (o.inCountIn || o.clickOn);
+  const self = hearWantsSelf(choice) && o.selfLive;
+  return `hearing: ${click && self ? 'click + you' : click ? 'click' : self ? 'yourself' : 'nothing'}`;
+};
+// ----- end hear choice -----
 
 /**
  * Snap a sample position to the project's grid: 'beat' = nearest beat

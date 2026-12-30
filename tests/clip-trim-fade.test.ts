@@ -268,6 +268,7 @@ describe('history restores trim/fade without touching audio', () => {
       snap: 'beat',
       click: false,
       countInBars: 1,
+      hearChoice: 'click',
       loop: { enabled: false, start: 0, end: 0 },
       masterGain: 1,
       tracks: [track],

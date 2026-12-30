@@ -11,6 +11,14 @@ pub struct Clock {
     loop_region: Option<(u64, u64)>,
     click_enabled: bool,
     click_gain: f32,
+    /// ----- hear choice ----- (wave 6) Exclusive END of a click WINDOW, in
+    /// samples: `Some(end)` silences every beat at/after `end`, `None` is
+    /// unrestricted. The record flow sets it to the capture downbeat
+    /// (startPos + count-in trim) so the click sounds ONLY during the
+    /// count-in — the playback metronome toggle stays unrestricted (`None`).
+    /// Sample-accurate by construction (a pure position predicate), so a
+    /// stalled rAF in a background tab can never let the click run on.
+    click_until: Option<u64>,
 }
 
 impl Clock {
@@ -24,6 +32,7 @@ impl Clock {
             loop_region: None,
             click_enabled: false,
             click_gain: 0.5,
+            click_until: None,
         }
     }
 
@@ -81,6 +90,18 @@ impl Clock {
         self.click_gain = gain.clamp(0.0, 1.0);
     }
 
+    /// ----- hear choice ----- (wave 6) Bound the click to `[0, until)`:
+    /// `None` (the default) is unrestricted — the playback metronome as
+    /// before. The record flow passes the capture downbeat so count-in
+    /// clicks stop exactly there.
+    pub fn set_click_window(&mut self, until: Option<u64>) {
+        self.click_until = until;
+    }
+
+    pub fn click_until(&self) -> Option<u64> {
+        self.click_until
+    }
+
     pub fn samples_per_beat(&self) -> f64 {
         self.sample_rate * 60.0 / self.tempo_bpm
     }
@@ -121,6 +142,14 @@ impl Clock {
             let t0 = (b as f64 * spb).round() as u64;
             if t0 >= end {
                 break;
+            }
+            // ----- hear choice ----- window gate: beats at/after the window
+            // end are silent. Beats iterate in ascending order, so the first
+            // out-of-window beat ends the scan.
+            if let Some(until) = self.click_until {
+                if t0 >= until {
+                    break;
+                }
             }
             let freq = if b.is_multiple_of(self.beats_per_bar.max(1) as u64) {
                 1200.0

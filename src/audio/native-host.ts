@@ -118,6 +118,8 @@ export interface NativeRpc {
   setTempo(bpm: number): Promise<void>;
   setMasterGain(gain: number): Promise<void>;
   setClick(enabled: boolean, gain: number): Promise<void>;
+  /** ----- hear choice ----- (wave 6) Click window end; `null` clears it. */
+  setClickWindow(until: number | null): Promise<void>;
   setLoop(enabled: boolean, start: number, end: number): Promise<void>;
   setProjectLen(len: number): Promise<void>;
   setTrackParams(
@@ -174,6 +176,8 @@ export function defaultRpc(): NativeRpc {
     setTempo: (bpm) => call<void>('audio_set_tempo', { bpm }),
     setMasterGain: (gain) => call<void>('audio_set_master_gain', { gain }),
     setClick: (enabled, gain) => call<void>('audio_set_click', { enabled, gain }),
+    setClickWindow: (until) =>
+      call<void>('audio_set_click_window', { until: until === null ? null : Math.max(0, Math.floor(until)) }),
     setLoop: (enabled, start, end) => call<void>('audio_set_loop', { enabled, start, end }),
     setProjectLen: (len) => call<void>('audio_set_project_len', { len }),
     setTrackParams: (index, gain, pan, mute, solo) =>
@@ -586,6 +590,13 @@ export class NativeAudioHost implements StudioHost {
 
   setClick(enabled: boolean, gain = 0.6): void {
     this.fire(this.rpc.setClick(enabled, gain));
+  }
+
+  /** ----- hear choice ----- (wave 6) Fire-and-forget click window (the
+   * count-in boundary); `null` restores the unrestricted metronome. Negative
+   * values clamp to 0 at the host boundary (same law as setLoop). */
+  setClickWindow(until: number | null): void {
+    this.fire(this.rpc.setClickWindow(until === null ? null : Math.max(0, Math.floor(until))));
   }
 
   setLoop(enabled: boolean, start: number, end: number): void {

@@ -166,6 +166,10 @@ function fakeRpc() {
       calls.push(['setClick', { enabled, gain }]);
       return Promise.resolve();
     },
+    setClickWindow: (until) => {
+      calls.push(['setClickWindow', { until }]);
+      return Promise.resolve();
+    },
     setLoop: (enabled, start, end) => {
       calls.push(['setLoop', { enabled, start, end }]);
       return Promise.resolve();

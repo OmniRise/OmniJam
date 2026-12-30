@@ -280,6 +280,12 @@ export class EngineHost implements StudioHost {
     this.engine?.set_click(enabled, gain);
   }
 
+  /** ----- hear choice ----- (wave 6) See StudioHost.setClickWindow. */
+  setClickWindow(until: number | null): void {
+    if (!this.engine) return;
+    this.engine.set_click_window(until === null ? null : BigInt(Math.max(0, Math.floor(until))));
+  }
+
   setLoop(enabled: boolean, start: number, end: number): void {
     if (!this.engine) return;
     if (enabled && end > start) {

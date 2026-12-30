@@ -149,6 +149,7 @@ describe('monitor dual-write through .omnijam + IndexedDB shapes', () => {
     snap: 'beat' as const,
     click: false,
     countInBars: 1 as const,
+    hearChoice: 'click' as const,
     loop: { enabled: false, start: 0, end: 0 },
     masterGain: 1,
     tracks,
@@ -233,8 +234,12 @@ describe('rec-depth source contracts', () => {
 
   it('the monitor push carries BOTH flags (wanted + always) to the host', () => {
     const s = SRC('src/pages/Studio.tsx');
-    expect(s).toContain('setMonitorState(on, always)');
+    // ----- hear choice ----- (wave 6): the push is the MASKED pair — the
+    // record flow's 'click'/'nothing' choices silence the self feed inside
+    // the ONE choke point, so no caller can leak sound past the mask.
+    expect(s).toContain('setMonitorState(effOn, effAlways)');
     expect(s).toContain('anyMonitorAlways');
+    expect(s).toContain('monitorMasked');
   });
 
   it('native-host exposes the loopback rpc behind the optional rpc member', () => {

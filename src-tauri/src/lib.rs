@@ -54,6 +54,22 @@ fn release_close_hold(requested: &AtomicBool) {
     requested.store(false, Ordering::Relaxed);
 }
 
+/// W6a: the dirty flag the JS guard pushes (`close_guard_dirty`, polled
+/// from the same `dirtyRef` the in-page dialog reads). Rust reads it at
+/// close entry to pick the fast path.
+struct DirtyFlag(AtomicBool);
+
+/// W6a fast-close decision (pure, unit-tested): destroy Rust-side only
+/// when the webview says the project is CLEAN. A dirty project keeps the
+/// JS confirm dialog as the sole authority (its preventDefault + ladder +
+/// finalize rung). The flag is pushed on every dirty change and re-polled
+/// at 100ms, so staleness is bounded by one poll tick; a lost push could
+/// at most cost the 5s rolling-autosave window — the same exposure the
+/// force_exit last rung already accepts. An unclosable window is worse.
+fn fast_close_allowed(dirty: bool) -> bool {
+    !dirty
+}
+
 // ----- close-path diagnostic log (W1a P0) -----
 
 /// Epoch milliseconds (no deps): diag lines from Rust and JS share the
@@ -159,6 +175,30 @@ fn close_guard_release(watchdog: tauri::State<'_, CloseWatchdog>) -> Result<(), 
     Ok(())
 }
 
+/// Command: the JS guard pushes the current dirty state (W6a). Polled from
+/// the same `dirtyRef` the in-page confirm reads, plus pushed on every
+/// change — the shell's CloseRequested handler reads it to pick the fast
+/// path. Fire-and-forget: a failed push only means the next poll retries.
+#[tauri::command]
+fn close_guard_dirty(state: tauri::State<'_, DirtyFlag>, dirty: bool) {
+    state.0.store(dirty, Ordering::Relaxed);
+}
+
+/// Command: the JS ladder's FIRST terminate rung (W6a) — the confirm has
+/// settled (save/discard) and the window must now go down WITHOUT another
+/// round trip through the (possibly saturated) webview: audio fully down,
+/// then a native destroy. The JS side treats an Ok reply as "window gone"
+/// and stops; every failure falls through to the existing destroy ladder.
+#[tauri::command]
+fn close_confirm_destroy(window: tauri::WebviewWindow) -> Result<(), String> {
+    audio::audio_shutdown_for_close(window.app_handle());
+    rust_close_diag(
+        "confirm_destroy",
+        "rust: confirm settled - audio down - destroying Rust-side",
+    );
+    window.destroy().map_err(|e| e.to_string())
+}
+
 /// Spawn the 1s-tick watchdog thread: force-exit when a close was requested
 /// and the JS guard has gone silent (see `watchdog_should_exit`).
 fn spawn_close_watchdog(app: tauri::AppHandle) {
@@ -210,9 +250,11 @@ pub fn run() {
         }))
         .manage(LaunchPath(Mutex::new(launch_path)))
         .manage(CloseWatchdog::new())
+        .manage(DirtyFlag(AtomicBool::new(false)))
         // Close-watchdog bookkeeping: every close request (re)starts the
         // stale window; a destroyed window clears it. The DECISION stays in
-        // JS (preventDefault + dialog) — this only arms the last-resort exit.
+        // JS for a DIRTY project (preventDefault + dialog) — this arms the
+        // last-resort exit and, W6a, takes over CLEAN closes entirely.
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { .. } => {
                 if let Some(w) = window.app_handle().try_state::<CloseWatchdog>() {
@@ -225,6 +267,39 @@ pub fn run() {
                 // X, titlebar X, Alt-F4, taskbar — all funnel here, the
                 // payload does not say which OS route fired).
                 rust_close_diag("close_request", "rust: shell saw the close request");
+                // W6a close ENTRY: pause the transport FIRST — sound stops
+                // immediately and the ~60Hz push emitter falls quiet, so a
+                // saturated webview event loop (the founder's playing-close
+                // hang, only cleared by an Alt-Tab) stops being fed. The
+                // audio device is not held while the window dies. Bounded:
+                // a wedged audio thread can never stall the close.
+                let dirty = window
+                    .app_handle()
+                    .try_state::<DirtyFlag>()
+                    .map(|f| f.0.load(Ordering::Relaxed))
+                    .unwrap_or(false);
+                let was_playing = audio::audio_pause_for_close(window.app_handle());
+                rust_close_diag(
+                    "audio_paused_for_close",
+                    &format!("playing={was_playing} dirty={dirty}"),
+                );
+                if fast_close_allowed(dirty) {
+                    // CLEAN: destroy NOW, Rust-side. With the JS guard
+                    // installed, core auto-prevents every close and waits
+                    // for the webview wrapper's destroy() — a visible lag on
+                    // an idle webview and forever on a busy one. The wrapper
+                    // may still fire late against the dying webview and log
+                    // a harmless unhandled rejection there.
+                    let _ = window.destroy();
+                    rust_close_diag(
+                        "fast_close",
+                        "rust: clean project - destroyed without the webview round trip",
+                    );
+                }
+                // DIRTY: no Rust-side decision — the in-page confirm dialog
+                // owns it (its JS preventDefault holds the close; the ladder
+                // ends in the close_confirm_destroy rung). The watchdog
+                // covers a webview that never answers.
             }
             tauri::WindowEvent::Destroyed => {
                 if let Some(w) = window.app_handle().try_state::<CloseWatchdog>() {
@@ -249,6 +324,10 @@ pub fn run() {
             close_guard_release,
             force_exit,
             close_diag,
+            // W6a: dirty-flag push (fast-close decision) + the confirm-
+            // settled finalize rung (audio down + native destroy).
+            close_guard_dirty,
+            close_confirm_destroy,
             audio::audio_enumerate,
             audio::audio_open_output,
             audio::audio_close_output,
@@ -260,6 +339,7 @@ pub fn run() {
             audio::audio_set_tempo,
             audio::audio_set_master_gain,
             audio::audio_set_click,
+            audio::audio_set_click_window,
             audio::audio_set_loop,
             audio::audio_set_project_len,
             audio::audio_set_track_params,
@@ -336,6 +416,25 @@ mod tests {
         assert!(!requested.load(Ordering::Relaxed));
         assert!(!watchdog_should_exit(requested.load(Ordering::Relaxed), None));
         assert!(!watchdog_should_exit(requested.load(Ordering::Relaxed), Some(WATCHDOG_STALE * 10)));
+    }
+
+    #[test]
+    fn fast_close_is_allowed_only_for_clean_projects() {
+        assert!(fast_close_allowed(false));
+        assert!(!fast_close_allowed(true));
+    }
+
+    #[test]
+    fn dirty_flag_pushes_drive_the_fast_close_decision() {
+        // Boot: clean → Rust destroys on close without the webview round
+        // trip. A mutation pushes dirty=true → the fast path is refused and
+        // the in-page confirm keeps authority. Save/open pushes false again.
+        let flag = DirtyFlag(AtomicBool::new(false));
+        assert!(fast_close_allowed(flag.0.load(Ordering::Relaxed)));
+        flag.0.store(true, Ordering::Relaxed);
+        assert!(!fast_close_allowed(flag.0.load(Ordering::Relaxed)));
+        flag.0.store(false, Ordering::Relaxed);
+        assert!(fast_close_allowed(flag.0.load(Ordering::Relaxed)));
     }
 
     #[test]

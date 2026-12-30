@@ -23,6 +23,7 @@ import {
   sanitizeClipTiming,
   snapModeFrom,
   countInBarsFrom,
+  hearChoiceFrom,
   monitorFrom,
   type Clip,
   type LoopRegion,
@@ -95,6 +96,9 @@ export interface SerializedProject {
   /** Count-in length in bars, 0|1|2 (record ux 2). Absent on pre-W3b
    * files — migrated from the boolean by countInBarsFrom. */
   countInBars?: number;
+  /** ----- hear choice ----- (wave 6) What to hear while a take runs;
+   * absent on pre-W6c files — hearChoiceFrom migrates (default 'click'). */
+  hearChoice?: string;
   masterGain: number;
   loop: LoopRegion;
   tracks: SerializedTrack[];
@@ -237,6 +241,8 @@ export function serializeProject(project: Project): OmnijamFile {
       // able to read our files, countInBars is the new truth (0|1|2).
       countIn: project.countInBars > 0,
       countInBars: project.countInBars,
+      // ----- hear choice ----- (wave 6): the record flow's audible choice.
+      hearChoice: project.hearChoice,
       masterGain: project.masterGain,
       loop: { ...project.loop },
       tracks,
@@ -532,6 +538,9 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       // Boolean (pre-W3b) → bar-count migration; corrupt values already
       // rejected above. countInBars wins when present.
       countInBars: countInBarsFrom(proj.countInBars ?? proj.countIn),
+      // ----- hear choice ----- (wave 6): ONE migration point, absent/garbage
+      // reads the boot default 'click'.
+      hearChoice: hearChoiceFrom(proj.hearChoice),
       masterGain: clampNum(proj.masterGain, 1, 0, 4),
       loop: {
         enabled: loop.enabled,

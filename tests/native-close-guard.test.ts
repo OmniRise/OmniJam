@@ -14,6 +14,7 @@ import {
   closeDiagLine,
   closeRequestedHandler,
   installCloseGuard,
+  startDirtyPush,
   type CloseEventLike,
   type CloseWinLike,
 } from '../src/native/tauri.js';
@@ -37,6 +38,13 @@ function makeEvent(): { preventDefault: () => void; prevented: () => boolean } {
   let prevented = false;
   return { preventDefault: (): void => { prevented = true; }, prevented: (): boolean => prevented };
 }
+
+/** Deterministic rung-0 failure for tests that model the DESTROY ladder
+ * itself (the default closeConfirmDestroy hits the real IPC module — async
+ * import timing is not stable under fake timers). */
+const rung0Unavailable = async (): Promise<void> => {
+  throw new Error('no shell headless');
+};
 
 describe('closeRequestedHandler lifecycle', () => {
   beforeEach(() => {
@@ -68,26 +76,36 @@ describe('closeRequestedHandler lifecycle', () => {
 
   it('dirty + discard: destroys', async () => {
     const { win, destroyed } = trackedWin();
-    const handler = closeRequestedHandler(win, () => true, async () => 'discard');
+    const handler = closeRequestedHandler(win, () => true, async () => 'discard', {
+      confirmDestroy: rung0Unavailable,
+    });
     await handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
   });
 
   it('dirty + save: destroys (the save already completed before resolving)', async () => {
     const { win, destroyed } = trackedWin();
-    const handler = closeRequestedHandler(win, () => true, async () => 'save');
+    const handler = closeRequestedHandler(win, () => true, async () => 'save', {
+      confirmDestroy: rung0Unavailable,
+    });
     await handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
   });
 
   it('watchdog: confirm that never settles still terminates (never trapped)', async () => {
     const { win, destroyed } = trackedWin();
-    const handler = closeRequestedHandler(win, () => true, () => new Promise(() => {}), { watchdogMs: 5_000 });
+    const handler = closeRequestedHandler(win, () => true, () => new Promise(() => {}), {
+      watchdogMs: 5_000,
+      confirmDestroy: rung0Unavailable,
+    });
     const ev = makeEvent();
     const run = handler(ev);
     expect(ev.prevented()).toBe(true);
     await vi.advanceTimersByTimeAsync(5_000);
     await run;
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
   });
 
@@ -95,15 +113,19 @@ describe('closeRequestedHandler lifecycle', () => {
     const { win, destroyed } = trackedWin();
     const handler = closeRequestedHandler(win, () => true, async () => {
       throw new Error('dialog plugin exploded');
-    });
+    }, { confirmDestroy: rung0Unavailable });
     await handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
   });
 
   it('destroy failure falls back to close(), then force-exits when still alive', async () => {
     const { win, destroyed, closed } = trackedWin(new Error('destroy refused'));
     const forceExit = vi.fn(async () => {});
-    const handler = closeRequestedHandler(win, () => true, async () => 'discard', { forceExit });
+    const handler = closeRequestedHandler(win, () => true, async () => 'discard', {
+      forceExit,
+      confirmDestroy: rung0Unavailable,
+    });
     await handler(makeEvent());
     await vi.advanceTimersByTimeAsync(0); // flush: run both destroy attempts
     expect(vi.mocked(win.destroy).mock.calls).toHaveLength(2); // one retry — the ladder tries destroy twice
@@ -116,13 +138,16 @@ describe('closeRequestedHandler lifecycle', () => {
   it('re-entrant close while terminating is swallowed (single destroy)', async () => {
     const { win, destroyed } = trackedWin();
     let resolveConfirm: (c: 'discard') => void = () => {};
-    const handler = closeRequestedHandler(win, () => true, () => new Promise((r) => { resolveConfirm = r; }));
+    const handler = closeRequestedHandler(win, () => true, () => new Promise((r) => { resolveConfirm = r; }), {
+      confirmDestroy: rung0Unavailable,
+    });
     const ev1 = makeEvent();
     const run1 = handler(ev1);
     const ev2 = makeEvent();
     const run2 = handler(ev2); // Alt-F4 spam while the dialog is up
     resolveConfirm('discard');
     await Promise.all([run1, run2]);
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
   });
 
@@ -166,6 +191,7 @@ describe('v0.2.1 founder repro — destroy fails on Windows, close() re-enters t
       destroyTimeoutMs: 100,
       onGuardEvent: (why) => events.push(why),
       forceExit,
+      confirmDestroy: rung0Unavailable,
     });
     handlerRef = handler;
     await handler(makeEvent());
@@ -189,9 +215,10 @@ describe('v0.2.1 founder repro — destroy fails on Windows, close() re-enters t
     const handler = closeRequestedHandler(win, () => true, async () => 'discard', {
       destroyTimeoutMs: 100,
       forceExit,
+      confirmDestroy: rung0Unavailable,
     });
     await handler(makeEvent());
-    await vi.advanceTimersByTimeAsync(0); // rung 1 failed → destroyFailed latched
+    await vi.advanceTimersByTimeAsync(0); // rung 0 failed → destroy rung 1 failed → destroyFailed latched
     const retry = makeEvent();
     await handler(retry); // the user hammers X again mid-ladder
     expect(retry.prevented()).toBe(false); // the default close machinery gets a real try
@@ -208,6 +235,7 @@ describe('v0.2.1 founder repro — destroy fails on Windows, close() re-enters t
     const handler = closeRequestedHandler(win, () => true, async () => 'discard', {
       destroyTimeoutMs: 100,
       forceExit,
+      confirmDestroy: rung0Unavailable,
     });
     await handler(makeEvent());
     await vi.advanceTimersByTimeAsync(100); // destroy rung 1 deadline
@@ -234,6 +262,7 @@ describe('v0.2.1 founder repro — destroy fails on Windows, close() re-enters t
       destroyTimeoutMs: 100,
       onGuardEvent: (why) => events.push(why),
       forceExit,
+      confirmDestroy: rung0Unavailable,
     });
     await handler(makeEvent());
     await vi.advanceTimersByTimeAsync(1_500);
@@ -292,6 +321,7 @@ describe('guard-alive pings (Rust close watchdog)', () => {
       destroyTimeoutMs: 100,
       beat,
       forceExit,
+      confirmDestroy: rung0Unavailable,
     });
     await handler(makeEvent());
     await vi.advanceTimersByTimeAsync(1_500); // ladder reaches force_exit, which now HANGS
@@ -324,6 +354,7 @@ describe('closeRequestedHandler watchdog extend (save-in-flight, P0 sweep)', () 
     const { win, destroyed } = trackedWin();
     const handler = closeRequestedHandler(win, () => true, () => new Promise(() => {}), {
       watchdogMs: opts.watchdogMs,
+      confirmDestroy: rung0Unavailable,
       registerExtend: (fn) => {
         extend = fn;
       },
@@ -340,6 +371,7 @@ describe('closeRequestedHandler watchdog extend (save-in-flight, P0 sweep)', () 
     expect(destroyed()).toBe(0);
     await vi.advanceTimersByTimeAsync(2_000); // 5s past the re-arm: still terminates
     await run;
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
   });
 
@@ -348,6 +380,7 @@ describe('closeRequestedHandler watchdog extend (save-in-flight, P0 sweep)', () 
     const run = handler(makeEvent());
     await vi.advanceTimersByTimeAsync(5_000);
     await run;
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
     extend(); // a straggler save finishing after the force-close
     expect(destroyed()).toBe(1);
@@ -381,6 +414,7 @@ describe('closeRequestedHandler watchdog extend (save-in-flight, P0 sweep)', () 
     const run = handler(makeEvent());
     await vi.advanceTimersByTimeAsync(5_000); // unextended deadline holds
     await run;
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
   });
 });
@@ -436,8 +470,12 @@ describe('W1a: cancel releases the hold (Rust close-watchdog disarm)', () => {
   it('save/discard paths never release (the ladder owns termination)', async () => {
     const { win, destroyed } = trackedWin();
     const releaseHold = vi.fn(async () => {});
-    const handler = closeRequestedHandler(win, () => true, async () => 'discard', { releaseHold });
+    const handler = closeRequestedHandler(win, () => true, async () => 'discard', {
+      releaseHold,
+      confirmDestroy: rung0Unavailable,
+    });
     await handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
     expect(destroyed()).toBe(1);
     expect(releaseHold).not.toHaveBeenCalled();
   });
@@ -472,6 +510,7 @@ describe('W1a: watchdog beat failure → force exit (dialog-failed escalation)',
       forceExit,
       watchdogMs: 5_000,
       destroyTimeoutMs: 100,
+      confirmDestroy: rung0Unavailable,
     });
     const run = handler(makeEvent());
     await vi.advanceTimersByTimeAsync(5_100); // watchdog fires (confirm never settles)
@@ -511,6 +550,7 @@ describe('W1a: close-path diagnostic log', () => {
       watchdogMs: 5_000,
       destroyTimeoutMs: 100,
       forceExit,
+      confirmDestroy: rung0Unavailable,
     });
     const run = handler(makeEvent());
     await vi.advanceTimersByTimeAsync(5_000);
@@ -527,6 +567,7 @@ describe('W1a: close-path diagnostic log', () => {
     expect(joined).toContain('state=dirty');
     expect(joined).toContain('ev=watchdog_fired');
     expect(joined).toContain('ev=ladder_start');
+    expect(joined).toContain('rung=confirm_destroy'); // W6a rung 0 (escalated here: no Tauri headless)
     expect(joined).toContain('rung=destroy-1');
     expect(joined).toContain('rung=destroy-2');
     expect(joined).toContain('rung=close');
@@ -575,5 +616,190 @@ describe('W1a: close-path diagnostic log', () => {
     const unlisten = await installCloseGuard(() => false, async () => 'cancel');
     expect(typeof unlisten).toBe('function');
     expect(() => unlisten()).not.toThrow();
+  });
+
+  it('W6a: a settled save logs rung=confirm_destroy ok — every terminate step is in the log', async () => {
+    const { lines, restore } = captureConsole();
+    const { win } = trackedWin();
+    const handler = closeRequestedHandler(win, () => true, async () => 'save', {
+      confirmDestroy: async () => {},
+    });
+    await handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
+    restore();
+    const joined = lines.join('\n');
+    expect(joined).toContain('ev=confirm_settled');
+    expect(joined).toContain('ev=ladder_start');
+    expect(joined).toContain('rung=confirm_destroy');
+    expect(joined).toContain('detail=ok');
+    expect(joined).toContain('ev=ladder_done');
+  });
+});
+
+// ----- W6a: every close path instant (founder Windows report, v0.2.6) -----
+
+describe('W6a: confirm_destroy rung 0 (Rust-side teardown, no webview round trip)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('save/discard settle → rung 0 runs INSTEAD of the in-window destroy ladder', async () => {
+    const { win, destroyed, closed } = trackedWin();
+    const confirmDestroy = vi.fn(async () => {});
+    const handler = closeRequestedHandler(win, () => true, async () => 'save', { confirmDestroy });
+    await handler(makeEvent());
+    expect(confirmDestroy).toHaveBeenCalledTimes(1);
+    expect(destroyed()).toBe(0); // ladder STOPPED: the shell destroys natively
+    expect(closed()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000); // no straggler rungs behind it
+    expect(destroyed()).toBe(0);
+  });
+
+  it('rung 0 rejection escalates to the destroy ladder (still always terminates)', async () => {
+    const { win, destroyed } = trackedWin();
+    const confirmDestroy = vi.fn(async () => {
+      throw new Error('command unavailable');
+    });
+    const handler = closeRequestedHandler(win, () => true, async () => 'discard', { confirmDestroy });
+    await handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
+    expect(confirmDestroy).toHaveBeenCalledTimes(1);
+    expect(destroyed()).toBe(1);
+  });
+
+  it('rung 0 TIMEOUT is success — the webview tears down before the IPC can reply', async () => {
+    const { win, destroyed } = trackedWin();
+    const forceExit = vi.fn(async () => {});
+    const confirmDestroy = vi.fn(() => new Promise<void>(() => {})); // never replies
+    const handler = closeRequestedHandler(win, () => true, async () => 'discard', {
+      confirmDestroy,
+      destroyTimeoutMs: 100,
+      forceExit,
+    });
+    await handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(100); // rung 0 deadline
+    expect(destroyed()).toBe(0); // NOT escalated: the destroy was issued Rust-side
+    expect(forceExit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10_000); // and nothing fires later
+    expect(forceExit).not.toHaveBeenCalled();
+  });
+
+  it('watchdog-fired terminate (confirm never settled) uses rung 0 too — audio still goes down', async () => {
+    const { win, destroyed } = trackedWin();
+    const confirmDestroy = vi.fn(async () => {});
+    const handler = closeRequestedHandler(win, () => true, () => new Promise(() => {}), {
+      confirmDestroy,
+      watchdogMs: 5_000,
+    });
+    const run = handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(5_000);
+    await run;
+    expect(confirmDestroy).toHaveBeenCalledTimes(1);
+    expect(destroyed()).toBe(0);
+  });
+
+  it('rung 0 stays first in rung order (destroy only AFTER it failed)', async () => {
+    const order: string[] = [];
+    const win: CloseWinLike = {
+      destroy: vi.fn(async () => {
+        order.push('destroy');
+      }),
+      close: vi.fn(async () => {}),
+    };
+    const confirmDestroy = vi.fn(async () => {
+      throw new Error('down');
+    });
+    const handler = closeRequestedHandler(win, () => true, async () => 'discard', { confirmDestroy });
+    await handler(makeEvent());
+    await vi.advanceTimersByTimeAsync(0); // flush: the ladder is fire-and-forget
+    expect(order).toEqual(['destroy']); // rung 0 rejected → destroy followed, nothing else
+    const calls = vi.mocked(confirmDestroy).mock.invocationCallOrder[0];
+    const destroyCalls = vi.mocked(win.destroy).mock.invocationCallOrder[0];
+    expect(calls).toBeLessThan(destroyCalls);
+  });
+});
+
+describe('W6a: DirtyFlag push loop (startDirtyPush — the shell reads this at close entry)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('pushes the baseline once at start, then only CHANGES', () => {
+    let dirty = false;
+    const push = vi.fn();
+    const stop = startDirtyPush(() => dirty, push, 100);
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenLastCalledWith(false);
+    vi.advanceTimersByTime(300); // unchanged → no pushes
+    expect(push).toHaveBeenCalledTimes(1);
+    dirty = true;
+    vi.advanceTimersByTime(100);
+    expect(push).toHaveBeenCalledTimes(2);
+    expect(push).toHaveBeenLastCalledWith(true);
+    dirty = true;
+    vi.advanceTimersByTime(300);
+    expect(push).toHaveBeenCalledTimes(2); // still true → silent
+    stop();
+  });
+
+  it('stop() ends the loop — a StrictMode remount cannot leak a poller', () => {
+    let dirty = false;
+    const push = vi.fn();
+    const stop = startDirtyPush(() => dirty, push, 100);
+    stop();
+    dirty = true;
+    vi.advanceTimersByTime(1_000);
+    expect(push).toHaveBeenCalledTimes(1); // baseline only
+  });
+
+  it('a throwing push never breaks the loop (advisory, like the beat)', () => {
+    let dirty = false;
+    const push = vi.fn(() => {
+      throw new Error('IPC dead');
+    });
+    const stop = startDirtyPush(() => dirty, push, 100);
+    expect(push).toHaveBeenCalledTimes(1); // swallowed, loop alive
+    dirty = true;
+    vi.advanceTimersByTime(100);
+    expect(push).toHaveBeenCalledTimes(2);
+    stop();
+  });
+});
+
+describe('W6a: close during playback (JS contract unchanged — the shell pauses audio at entry)', () => {
+  it('playing + clean: no preventDefault, no dialog — the Rust fast path owns it', async () => {
+    // Founder scenario 3, clean side: the transport pause and the instant
+    // destroy are Rust-side (audio_pause_for_close + fast_close). The JS
+    // handler must NOT change branch because audio is playing: a playing
+    // flag in the UI must never make this guard hold the close.
+    const { win, destroyed } = trackedWin();
+    const confirm = vi.fn(async () => 'cancel' as const);
+    const handler = closeRequestedHandler(win, () => false, confirm); // clean EVEN while playing
+    const ev = makeEvent();
+    await handler(ev);
+    expect(ev.prevented()).toBe(false);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(destroyed()).toBe(0);
+  });
+
+  it('playing + dirty: the confirm still owns the decision; termination is rung 0', async () => {
+    // Founder scenario 3, dirty side: sound already stopped Rust-side at
+    // close entry; the dialog opens once the un-jammed webview drains. The
+    // terminate path must be rung 0 (audio down + destroy in one IPC) —
+    // never dependent on this event loop again.
+    const { win, destroyed } = trackedWin();
+    const confirmDestroy = vi.fn(async () => {});
+    const handler = closeRequestedHandler(win, () => true, async () => 'discard', { confirmDestroy });
+    const ev = makeEvent();
+    await handler(ev);
+    expect(ev.prevented()).toBe(true);
+    expect(confirmDestroy).toHaveBeenCalledTimes(1);
+    expect(destroyed()).toBe(0);
   });
 });

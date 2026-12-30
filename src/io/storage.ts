@@ -10,7 +10,7 @@
  */
 
 import type { FxParams } from '../engine-bridge/types.js';
-import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, monitorFrom, type Clip, type LoopRegion, type Project, type SnapMode } from '../state/project.js';
+import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, hearChoiceFrom, monitorFrom, type Clip, type LoopRegion, type Project, type SnapMode } from '../state/project.js';
 
 export const DB_NAME = 'omnijam';
 export const STORE_NAME = 'projects';
@@ -73,6 +73,9 @@ export interface SerializedProject {
   countIn?: boolean;
   /** Count-in length in bars, 0|1|2 (record ux 2); absent on old slots. */
   countInBars?: number;
+  /** ----- hear choice ----- (wave 6) What to hear while a take runs;
+   * absent on pre-W6c slots — hearChoiceFrom migrates (default 'click'). */
+  hearChoice?: string;
   loop: LoopRegion;
   masterGain: number;
   tracks: SerializedTrack[];
@@ -183,6 +186,8 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
     // record ux 2: both fields — legacy boolean + bar count (see project-file).
     countIn: p.countInBars > 0,
     countInBars: p.countInBars,
+    // ----- hear choice ----- (wave 6): the record flow's audible choice.
+    hearChoice: p.hearChoice,
     loop: { ...p.loop },
     masterGain: p.masterGain,
     tracks: p.tracks.map((t) => ({
@@ -308,6 +313,9 @@ export async function restoreProject(slot: string): Promise<Project | null> {
     // record ux 2: bar count wins; legacy boolean (true = 1 bar) migrates
     // through the same ONE migration point as .omnijam files.
     countInBars: countInBarsFrom(rec.countInBars ?? rec.countIn),
+    // ----- hear choice ----- (wave 6): ONE migration point; absent/garbage
+    // slots read the boot default 'click'.
+    hearChoice: hearChoiceFrom(rec.hearChoice),
     loop: {
       enabled: rec.loop?.enabled === true,
       start: clampNum(rec.loop?.start, 0, 0, Number.MAX_SAFE_INTEGER),

@@ -17,6 +17,10 @@ import {
   formatCountIn,
   formatElapsed,
   formatPosition,
+  hearChipLabel,
+  hearChoiceFrom,
+  hearWantsClick,
+  hearWantsSelf,
   landRecording,
   makeTrack,
   makeInitialProject,
@@ -35,6 +39,7 @@ import {
   toggleSnapMode,
   anyMonitorAlways,
   type Clip,
+  type HearChoice,
   type MonitorMode,
   type Project,
   type SnapMode,
@@ -310,6 +315,17 @@ export default function Studio() {
   const posLabelRef = useRef<HTMLSpanElement | null>(null);
   /** Record readout (`● 0:07.4`) — textContent-driven, no per-frame render. */
   const recReadoutRef = useRef<HTMLSpanElement | null>(null);
+  // ----- hear choice ----- (wave 6) the transport "hearing:" chip — updated
+  // per frame by the position sampler (direct DOM, no re-render).
+  const hearChipRef = useRef<HTMLSpanElement | null>(null);
+  // ----- hear choice ----- (wave 6) the click state the RECORD FLOW imposed
+  // on the engine (the push effect never touches click while recRef is set,
+  // so a mid-take metronome toggle must not change what the chip reports —
+  // the engine really keeps the take-long state until stopRec restores).
+  const hearFlowRef = useRef<{ clickEnabled: boolean; clickWindowed: boolean }>({
+    clickEnabled: false,
+    clickWindowed: false,
+  });
   const playingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const recInfoRef = useRef<{ idx: number; startPos: number; trim: number } | null>(null);
@@ -603,6 +619,25 @@ export default function Studio() {
                 : info.trim > 0
                   ? `● count-in ${countInBarsRemaining(pos, info.startPos, info.trim, project.tempo)}`
                   : '● count-in';
+          }
+          // ----- hear choice ----- (wave 6) the "hearing:" chip — the live
+          // mix, computed exactly like the audible paths: the click part is
+          // this choice, windowed to the count-in unless the playback
+          // metronome is on; the self part is the track Monitor control
+          // (AUTO/IN feed the bus while the capture is armed; the mask keeps
+          // 'click'/'nothing' honest). Reads projectRef — the sampler's deps
+          // stay [project.tempo], no stale closure.
+          if (hearChipRef.current) {
+            const p = projectRef.current;
+            const flow = hearFlowRef.current;
+            hearChipRef.current.textContent = hearChipLabel(p.hearChoice, {
+              inCountIn: info.trim > 0 && pos < info.startPos + info.trim,
+              // The RECORD FLOW's click state — the engine keeps it until
+              // stopRec restores, so a mid-take metronome toggle cannot make
+              // the chip promise a click the window is not playing.
+              clickOn: flow.clickEnabled && !flow.clickWindowed,
+              selfLive: hearWantsSelf(p.hearChoice) && anyArmedMonitor(p.tracks),
+            });
           }
         } else {
           timelineRef.current?.setLiveTake(null);
@@ -954,20 +989,31 @@ export default function Studio() {
   // chain exists mid-take and degrades 'In' to Auto). Turning monitoring on
   // for the first time ever opens the dismissible headphones chip.
   const pushedMonitorSig = useRef<string>('--');
+  // ----- hear choice ----- (wave 6) ONE mask computation, shared by
+  // pushMonitor and the drift effect: DURING a take, the 'click'/'nothing'
+  // hear choices silence the SELF (monitor) feed for the whole flow —
+  // count-in AND capture — no matter what the track Monitor control says;
+  // 'self'/'both' leave it in charge. One choke point inside pushMonitor,
+  // so no caller (arm handler, monitor buttons, undo/redo drift) can leak
+  // sound past the mask. On stop the `recording` flip re-pushes the
+  // unmasked state ('In' keeps auditioning between takes, as before).
+  const monitorMasked = (): boolean => recRef.current && !hearWantsSelf(projectRef.current.hearChoice);
   const pushMonitor = (on: boolean, always = false): void => {
     const host = hostRef.current;
     if (!host) return;
-    pushedMonitorSig.current = `${on ? '1' : '0'}${always ? '1' : '0'}`;
-    if (on && !monWarnAcked()) setMonWarnOpen(true);
+    const effOn = !monitorMasked() && on;
+    const effAlways = !monitorMasked() && always;
+    pushedMonitorSig.current = `${effOn ? '1' : '0'}${effAlways ? '1' : '0'}`;
+    if (effOn && !monWarnAcked()) setMonWarnOpen(true);
     if (host.setMonitorState) {
       void host
-        .setMonitorState(on, always)
+        .setMonitorState(effOn, effAlways)
         .then((res) => {
-          if (res.note !== '') setStatus(`Monitoring ${on ? 'ON' : 'OFF'} — unavailable: ${res.note}`);
+          if (res.note !== '') setStatus(`Monitoring ${effOn ? 'ON' : 'OFF'} — unavailable: ${res.note}`);
         })
         .catch((e: unknown) => console.warn(`omnijam monitor: ${String(e)}`));
     } else {
-      host.setMonitor(on);
+      host.setMonitor(effOn);
     }
   };
   // ----- rec depth ----- (wave 5) safety net for paths that change the
@@ -975,12 +1021,16 @@ export default function Studio() {
   // monitor change, project restore, track delete. Re-push whenever the
   // effective signature drifts from the last pushed one (the explicit
   // handlers recorded it, so this stays one rpc per real change).
+  // ----- hear choice ----- (wave 6) the signature is MASKED, and the effect
+  // also re-runs on recording/hearChoice flips: take start applies the mask,
+  // take stop restores the unmasked state, a mid-take choice change moves it.
   useEffect(() => {
-    const sig = `${anyArmedMonitor(project.tracks) ? '1' : '0'}${anyMonitorAlways(project.tracks) ? '1' : '0'}`;
+    const masked = monitorMasked();
+    const sig = `${(!masked && anyArmedMonitor(project.tracks) ? '1' : '0')}${(!masked && anyMonitorAlways(project.tracks) ? '1' : '0')}`;
     if (sig !== pushedMonitorSig.current) {
       pushMonitor(sig.charAt(0) === '1', sig.charAt(1) === '1');
     }
-  }, [project.tracks]);
+  }, [project.tracks, recording, project.hearChoice]);
 
   // ----- rec depth ----- (wave 5) latency panel helpers (native): offset
   // persistence rides the SAME omnijam-latency-ms key the web select uses;
@@ -1885,9 +1935,18 @@ export default function Studio() {
     // ----- record ux 2 -----: trim generalizes to the configured bar count
     // (countInTrim — the ONE trim source; was hardcoded to one bar).
     const trim = countInTrim(projectRef.current.countInBars, projectRef.current.tempo);
+    // ----- hear choice ----- (wave 6) the transport click is owned by this
+    // choice for the whole flow (see the block above host.play).
+    const choice = projectRef.current.hearChoice;
+    const countInNote =
+      trim > 0
+        ? ` (count-in: ${projectRef.current.countInBars} bar${projectRef.current.countInBars > 1 ? 's' : ''}${
+            hearWantsClick(choice) ? ' of click' : ', silent'
+          })`
+        : '';
     recInfoRef.current = { idx, startPos, trim };
     setRecording(true);
-    setStatus(trim > 0 ? `Recording (count-in: ${projectRef.current.countInBars} bar${projectRef.current.countInBars > 1 ? 's' : ''} of click)…` : 'Recording…');
+    setStatus(`Recording${countInNote}…`);
     host.setSuppressAutoStop(true);
     // ----- input picker (In) -----
     // The picked device travels with the take. getUserMedia applies it
@@ -1921,10 +1980,7 @@ export default function Studio() {
       // that it is applied. ms via the live SAMPLE_RATE binding (= ctx.sampleRate).
       const latMs = Math.round((host.latencyOffsetSamples / SAMPLE_RATE) * 1000);
       const latLabel = latencyMs === 'auto' ? `auto (${latMs}ms)` : `${latencyMs}ms`;
-      const recStatus =
-        trim > 0
-          ? `Recording (count-in: ${projectRef.current.countInBars} bar${projectRef.current.countInBars > 1 ? 's' : ''} of click)…`
-          : 'Recording…';
+      const recStatus = `Recording${countInNote}…`;
       const fallbackNote = fellBack ? ' · Requested mic unavailable — using System default' : '';
       setStatus(`${recStatus}${fallbackNote} · latency offset: ${latLabel}`);
       // ----- record ux 1 ----- the native round-trip estimate refreshes at
@@ -1946,13 +2002,32 @@ export default function Studio() {
       }
       return;
     }
-    // ----- record ux 2 -----: METRONOME INTEGRATION (BandLab pattern). The
-    // count-in ALWAYS sounds the click, independent of the playback
-    // metronome toggle — setClick(true) here even when project.click is
-    // false. The push effect never touches click while recRef is set (the
-    // record flow owns the transport state mid-take), and stopRec restores
-    // projectRef.current.click exactly.
-    host.setClick(true, 0.7);
+    // ----- hear choice ----- (wave 6) THE record flow obeys the hear choice
+    // — the count-in click is NEVER forced (founder verdict on v0.2.6
+    // hardware; the v0.2.5 always-on design is rejected):
+    //  - 'click'/'both' sound the count-in. With the playback metronome OFF
+    //    the engine click is WINDOWED to the capture downbeat (startPos +
+    //    trim) — sample-accurate, so a stalled rAF in a background tab can
+    //    never let the tik-tik run on into the take. With the metronome ON
+    //    the clicks continue into the take exactly as playback always
+    //    sounded them (the toggle stays as-is for playback).
+    //  - 'self'/'nothing' get no click at all — even with the metronome on
+    //    (the record flow owns the transport; the push effect never touches
+    //    click while recRef is set).
+    // stopRec restores BOTH the toggle and an unrestricted window.
+    const clickGain = 0.7;
+    if (!hearWantsClick(choice)) {
+      host.setClick(false, clickGain);
+      hearFlowRef.current = { clickEnabled: false, clickWindowed: false };
+    } else if (projectRef.current.click) {
+      host.setClick(true, clickGain);
+      host.setClickWindow?.(null);
+      hearFlowRef.current = { clickEnabled: true, clickWindowed: false };
+    } else {
+      host.setClick(true, clickGain);
+      host.setClickWindow?.(startPos + trim);
+      hearFlowRef.current = { clickEnabled: true, clickWindowed: true };
+    }
     host.play(startPos);
   };
 
@@ -1963,6 +2038,9 @@ export default function Studio() {
     host.stop();
     const pcm = await host.stopRecording();
     host.setClick(projectRef.current.click);
+    // ----- hear choice ----- (wave 6) clear the count-in window with the
+    // toggle restore — the playback metronome must stay unrestricted.
+    host.setClickWindow?.(null);
     host.setSuppressAutoStop(false);
     // Output latency compensation: the take was captured while playback ran
     // behind the speakers, so shift it earlier by the resolved offset — but
@@ -2496,14 +2574,20 @@ export default function Studio() {
                   R
                 </button>
                 {/* ----- rec depth ----- (wave 5) per-track self-monitor,
-                    research-doc §3 three-way (Ableton/Reaper): OFF → AUTO
-                    → IN. NATIVE cycles the real three-way ('In' = audible
+                    research-doc §3 three-way (Ableton/Reaper). Takes record
+                    identically with monitoring on or off.
+                    ----- hear choice ----- (wave 6) MONITORING VISIBILITY
+                    (founder: the control was too subtle — monitoring must be
+                    ENHANCED and VISIBLE, never a hidden affordance): the
+                    armed head now shows a clearly labeled control —
+                    headphones icon + explicit text state — that lights solid
+                    teal when the feed is wanted (.oj-mini.is-on). NATIVE
+                    cycles the real three-way OFF → AUTO → IN ('In' = audible
                     even between takes — the MonitorBus gate is
-                    armed-independent now). WEB keeps the W3a boolean path
-                    EXACTLY (the WebAudio mic→destination chain exists
-                    mid-take only, so 'In' is not offered — the audit pins
-                    this button's title and the is-on class): OFF ↔ AUTO.
-                    Takes record identically with monitoring on or off. */}
+                    armed-independent). WEB keeps the W3a boolean path EXACTLY
+                    (the WebAudio mic→destination chain exists mid-take only,
+                    so 'In' is not offered — the audit pins this button's
+                    title and the is-on class): OFF ↔ AUTO. */}
                 {t.armed && !isNative && (
                   <button
                     className={`oj-mini${t.monitor !== 'off' ? ' is-on' : ''}`}
@@ -2520,7 +2604,7 @@ export default function Studio() {
                       else setStatus('Monitoring OFF');
                     }}
                   >
-                    monitor
+                    <span aria-hidden="true">🎧</span> {t.monitor === 'off' ? 'MON OFF' : 'MON AUTO'}
                   </button>
                 )}
                 {t.armed && isNative && (
@@ -2542,6 +2626,7 @@ export default function Studio() {
                       );
                     }}
                   >
+                    <span aria-hidden="true">🎧</span>{' '}
                     {t.monitor === 'off' ? 'MON OFF' : t.monitor === 'auto' ? 'MON AUTO' : 'MON IN'}
                   </button>
                 )}
@@ -2684,8 +2769,8 @@ export default function Studio() {
           onClick={() => void toggleRecord()}
           disabled={!ready}
           title={`Record on the armed track (R button). Count-in: ${
-            project.countInBars === 0 ? 'off' : `${project.countInBars} bar${project.countInBars > 1 ? 's' : ''} of click`
-          } before the take — set it next to the metronome. The count-in click always sounds, even with the metronome off.`}
+            project.countInBars === 0 ? 'off' : `${project.countInBars} bar${project.countInBars > 1 ? 's' : ''}`
+          } before the take — set it next to the metronome. What you hear during the take is your 'hear while rec' choice — the count-in click obeys it too, it is never forced.`}
         >
           {recording ? '■ Stop rec' : '● Record'}
         </button>
@@ -2695,6 +2780,17 @@ export default function Studio() {
         {recording && (
           <span ref={recReadoutRef} className="oj-rec-readout" aria-live="off">
             ● count-in
+          </span>
+        )}
+        {/* ----- hear choice ----- (wave 6) monitoring VISIBILITY at the
+            transport: what is ACTUALLY audible during this take, per frame —
+            the click part (this choice, windowed to the count-in unless the
+            playback metronome is on) and/or the self part (the track Monitor
+            control). 'hearing: nothing' is shown just as honestly. Same
+            direct-DOM pattern as the readout — no per-frame re-render. */}
+        {recording && (
+          <span ref={hearChipRef} className="oj-rec-readout" aria-live="off">
+            hearing: —
           </span>
         )}
         {/* ----- record ux 1 ----- native round-trip readout (research doc §3
@@ -2750,6 +2846,48 @@ export default function Studio() {
               { value: 'off', label: 'OFF', hint: 'No count-in — the take captures from the first moment.' },
               { value: '1', label: '1 BAR', hint: 'One bar of click before the take (default).' },
               { value: '2', label: '2 BARS', hint: 'Two bars of click before the take.' },
+            ]}
+          />
+        </div>
+        {/* ----- hear choice ----- (wave 6) 'What you hear while recording' —
+            the explicit user choice the founder demanded, visible next to the
+            record controls and INDEPENDENT of the playback metronome toggle
+            (that one stays as-is for playback). The count-in click obeys this
+            too — NEVER forced: 'click'/'both' sound the count-in, 'self'/
+            'nothing' keep it silent; after the capture downbeat the click
+            returns only if the playback metronome is on. SELF audibility
+            always composes with the armed track's Monitor control, and the
+            transport chip reports the mix live during the take. */}
+        <div className="oj-check oj-countin">
+          <span>hear while rec</span>
+          <Segmented<HearChoice>
+            ariaLabel="What you hear while recording"
+            className="oj-countin-seg"
+            value={project.hearChoice}
+            onChange={(v) =>
+              mutateProject((p) => ({ ...p, hearChoice: hearChoiceFrom(v) }), 'hear-choice')
+            }
+            options={[
+              {
+                value: 'click',
+                label: 'CLICK',
+                hint: 'Count-in click only. After it, click only if the playback metronome is on; your monitor control still applies.',
+              },
+              {
+                value: 'self',
+                label: 'SELF',
+                hint: 'Hear yourself per the track Monitor control — no click.',
+              },
+              {
+                value: 'both',
+                label: 'BOTH',
+                hint: 'Count-in click and yourself; during the take, click only if the playback metronome is on.',
+              },
+              {
+                value: 'nothing',
+                label: 'NOTHING',
+                hint: 'Silent count-in and silent take — the monitor feed is muted for the whole flow.',
+              },
             ]}
           />
         </div>

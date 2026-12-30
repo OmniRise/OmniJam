@@ -92,3 +92,109 @@ W3a behavior). IN = hear it ALWAYS, even when nothing is armed or recording
 9. Mismatched rates (44.1 kHz in + 48 kHz out): MON IN/ AUTO still refuses
    honestly (a monitor would pitch-shift); the loopback test refuses with
    "needs equal rates".
+
+## Device pickers (W6b — Out lists render endpoints only)
+The Out picker used to list microphones (v0.2.6: `Microphone (Realtek
+Audio)`, `Microphone (NVIDIA Broadcast)` and friends). Enumeration now keeps
+only RENDER endpoints, proven with the host's own direction info — not the
+name. Capture endpoints cannot enter Out; a genuinely ambiguous endpoint
+stays out too (short list beats wrong list).
+
+1. Open the Out picker. Expect: ONLY render endpoints — Speakers,
+   Headphones, HDMI/digital output, the NVIDIA Broadcast SPEAKERS endpoint —
+   and NO entry starting with `Microphone`. (A headset the host exposes as
+   ONE combined render endpoint stays in.)
+2. Open the In picker. Expect: unchanged — every microphone still listed.
+3. Regression (v0.2.3 swap, W1b step 12): play audio on Speakers → switch
+   to another working output (e.g. NVIDIA Broadcast speakers) MID-PLAYBACK.
+   Expect: audio audibly moves, no gap, no error. This fix touches only the
+   LISTING — the swap path is untouched.
+
+## What you hear while recording (W6c — hear choice + monitoring visibility)
+Founder verdict that produced this wave: the metronome through a whole take
+is impossible to tolerate, and monitoring was invisible. The transport now
+has a `hear while rec` control — [CLICK] [SELF] [BOTH] [NOTHING] — next to
+the count-in selector. It is INDEPENDENT of the `click` (playback metronome)
+checkbox; the count-in click obeys it too and is NEVER forced. The armed
+track head shows a labeled monitor control (headphones icon + MON OFF /
+MON AUTO / MON IN, solid teal when active), and while a take runs the
+transport shows a live `hearing: …` chip. Default: CLICK (count-in click
+only; after the capture downbeat the click returns only if the playback
+metronome checkbox is on).
+
+Hardware steps (real mic + headphones; SPEAKERS OFF for monitor tests):
+
+1. CLICK (default), metronome checkbox OFF, count-in 1 bar, monitor OFF:
+   arm + record. Expect: 4 click beats (1 bar), then SILENCE for the whole
+   take. Status reads `Recording (count-in: 1 bar of click)…`; chip reads
+   `hearing: click` during the bar, `hearing: nothing` after. The take must
+   contain NO metronome audio.
+2. CLICK, metronome checkbox ON: count-in clicks continue into the take
+   (playback metronome behaves exactly as during normal playback). Chip
+   stays `hearing: click`. Stop: metronome checkbox unchanged.
+3. SELF (track monitor AUTO), metronome OFF: NO click at all; you hear
+   yourself in the count-in AND the take. Chip: `hearing: yourself`.
+   Status: `Recording (count-in: 1 bar, silent)…`.
+4. SELF + track monitor OFF: silence everywhere; chip honestly reads
+   `hearing: nothing` (the composition is visible, not hidden).
+5. BOTH + monitor AUTO: click + yourself during the count-in; after the
+   downbeat only yourself (unless the metronome checkbox is on → both).
+   Chip: `hearing: click + you`, then `hearing: yourself`.
+6. NOTHING: silent count-in, silent take, even with the metronome checkbox
+   ON and the track monitor AUTO/IN. Chip: `hearing: nothing`. The track
+   monitor control keeps its state; IN is audible again between takes
+   right after Stop (bus restore).
+7. Count-in OFF (`count-in: OFF` selector) + CLICK + metronome OFF: no
+   clicks anywhere (there is no count-in to click), capture starts at once.
+8. Take lands identically in every mode (choice is audible-only): region
+   == landed clip, count-in trim cut, latency offset applied as before.
+9. Mid-take checks: flipping the metronome checkbox during a take does NOT
+   inject/cut clicks (the record flow owns the transport; the chip keeps
+   reporting the real state). Stopping always restores the playback
+   metronome and an unrestricted click window — play afterward sounds
+   exactly as before the take.
+10. Background-tab rule (the reason the gate is engine-side): with the tab
+    hidden mid-count-in, the click must still stop at the capture downbeat
+    (sample-accurate, no rAF dependency).
+11. The `hear while rec` choice persists: set NOTHING, save/reload the
+    project (.omnijam + autosave slot) — the choice comes back. Old
+    projects without the field boot at CLICK.
+
+## Instant close on every path (W6a — laggy close, close-during-playback hang)
+Background: v0.2.6 closes went through the webview event loop. A clean close
+was visibly laggy; while PLAYING, the close event starved behind the ~60 Hz
+push traffic and only an Alt-Tab (focus change) let the window die. Now the
+Rust shell decides at close ENTRY: it pauses the transport first (sound stops
+immediately, push traffic ends), reads a dirty flag the JS guard pushes, and
+destroys a CLEAN project natively with zero webview round trips. A DIRTY
+project keeps the Save/Discard/Cancel dialog; once it settles, ONE Rust call
+takes audio fully down and destroys the window (ladder rung 0). If any close
+ever hangs, the 6 s watchdog still force-exits.
+
+1. Clean project → click X (topbar) or Alt-F4. Expect: window gone in well
+   under a second — perceptually instant, no spinner, no lag.
+2. Clean project, timeline PLAYING → Alt-F4. Expect: sound stops the instant
+   you press the key, window gone at once. NO Alt-Tab needed. This was the
+   impossible case — repeat it 5× fast (spam Alt-F4): every attempt closes.
+3. Dirty project → X. Expect: the Save / Discard / Cancel dialog opens as
+   before (if it was playing, playback is already paused behind it).
+4. Dirty → **Cancel**. Expect: window STAYS OPEN. Playback stays paused
+   (by design — the close attempt paused it); press Play to resume. Wait
+   60 s: the app must not self-exit (the v0.2.3 cancel law still holds).
+5. Dirty → **Discard**. Expect: window gone promptly (well under a second).
+6. Dirty → **Save**. Expect: after the save dialog/write completes, the
+   window goes within about a second.
+7. Dirty → X, then Alt-F4 again while the dialog is open. Expect: one dialog,
+   the ladder behavior of v0.2.3 unchanged.
+8. Playing + dirty → X. Expect: sound stops at once (Rust pause at entry),
+   dialog opens, Save/Discard/Cancel all work normally.
+9. If a close EVER hangs more than a few seconds: the app self-exits within
+   ~6 s (watchdog) — report it, and pull
+   `%APPDATA%\dev.omnijam.studio\logs\close-diag.log`. New lines to look for:
+   `ev=audio_paused_for_close` (`playing=… dirty=…`), `ev=fast_close`
+   (clean path), `rung=confirm_destroy` (dirty path), `ev=close_request` /
+   `ev=destroyed` bookkeeping. A gap between `close_request` and any later
+   line in that log is the bug — send the whole file.
+10. Single-instance sanity: launch OmniJam twice. Expect: the second launch
+    only focuses the first window. Then close with X. Expect: instant close
+    as in step 1 (the single-instance plugin must not slow the exit).
