@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { JSX, RefObject } from 'react';
+import type { JSX, PointerEvent as ReactPointerEvent, RefObject } from 'react';
 import {
   activeTakeOf,
   anyArmedMonitor,
@@ -25,6 +25,12 @@ import {
   makeTrack,
   makeInitialProject,
   isMidiTrack,
+  midiClipAddNote,
+  midiClipDeleteNotes,
+  midiClipDuplicateNotes,
+  midiClipEditNotes,
+  midiClipEnd,
+  newMidiNoteId,
   MAX_TRACKS,
   nextTakeName,
   projectLength,
@@ -39,14 +45,20 @@ import {
   takeStartSample,
   toggleSnapMode,
   anyMonitorAlways,
+  PR_MAX_MIDI_EVENTS,
   type Clip,
   type HearChoice,
+  type MidiClip,
+  type MidiNoteEdit,
   type MonitorMode,
   type Project,
   type SnapMode,
   type Track,
 } from '../state/project.js';
 import { TimelineView, TRACK_HEIGHT, RULER_H, dropLaneAt, resolveDropLane } from '../canvas/timeline.js';
+// ----- pianoroll ----- (v0.3-M2a) the bottom-drawer MIDI editor canvas +
+// its scale tables (the one place scale math lives).
+import { PianoRollView, PR_ROOT_NAMES, PR_SCALES, type PrScale } from '../canvas/pianoroll.js';
 import { Segmented } from '../ui/Segmented.js';
 import { createStudioHost, type StudioHost } from '../audio/host-factory.js';
 import {
@@ -582,6 +594,7 @@ export default function Studio() {
           setPlaying(isPlaying);
         }
         timelineRef.current?.setPosition(pos, isPlaying);
+        prViewRef.current?.setPosition(pos, isPlaying); // ----- pianoroll ----- playhead rides the same sampler
         if (posLabelRef.current) {
           // ----- record ux 2 -----: during a count-in the transport reads
           // as a NEGATIVE bars·beats·sixteenths countdown toward the capture
@@ -904,6 +917,9 @@ export default function Studio() {
       // (zone geometry + per-row name/active/delete-x) for the W3b probe.
       takeLane: () => timelineRef.current?.takeLaneInfo() ?? null,
       hitInfo: (x: number, y: number) => timelineRef.current?.hitInfo(x, y) ?? null,
+      // ----- pianoroll ----- read-only editor snapshot (view state, note
+      // rects in canvas px, selection) for the W8a headless probe.
+      pianoroll: () => prViewRef.current?.info() ?? null,
       inject: (p: Project) => {
         applyRestoredProject(p, 'probe');
       },
@@ -979,6 +995,260 @@ export default function Studio() {
       actionKey,
     );
   };
+
+  // ----- pianoroll ----- (v0.3-M2a) ==========================================
+  /**
+   * The bottom-drawer piano roll editor. LAWS:
+   *  - Open/close (double-click a MIDI clip on the timeline, Esc / ×) never
+   *    touches the host — playback continues untouched.
+   *  - EVERY edit routes through mutateProject with a coalescing actionKey
+   *    ('midi-note-add' / 'midi-note-move' / 'midi-note-resize' /
+   *    'midi-note-vel' / 'midi-note-nudge' / 'midi-note-delete' /
+   *    'midi-note-duplicate') — a continuous drag stays ONE undo step, the
+   *    same law as every timeline drag. Drags mutate live (view == state).
+   *  - Scroll/zoom/drum VIEW state persists per clip while the session is
+   *    open (the view's module map + prDrumMap here); nothing new persists
+   *    to disk (serializeMidiClip's whitelist is the save format).
+   *  - Keyboard-first: while the editor is open its capture-phase key
+   *    handler owns the note-level keys (below); Space/G/L/undo stay global.
+   */
+  const [pr, setPr] = useState<{ trackIdx: number; clipId: string } | null>(null);
+  const prRef = useRef<{ trackIdx: number; clipId: string } | null>(null);
+  const [prDrumOn, setPrDrumOn] = useState(false);
+  const prDrumMapRef = useRef<Map<string, boolean>>(new Map());
+  const [prScaleRoot, setPrScaleRoot] = useState(0);
+  const [prScaleName, setPrScaleName] = useState<string>('off');
+  const [prHeight, setPrHeight] = useState(300);
+  const prCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const prViewRef = useRef<PianoRollView | null>(null);
+  const prZRef = useRef(1.3); // zoom step — consistent with the timeline's 1.3
+
+  prRef.current = pr;
+  /** The open clip across renders (null after undo/delete while open). */
+  const prClip: MidiClip | null = (() => {
+    if (pr === null) return null;
+    for (const t of project.tracks) {
+      const m = (t.midiClips ?? []).find((c) => c.id === pr.clipId);
+      if (m !== undefined) return m;
+    }
+    return null;
+  })();
+
+  /** One id-addressed mutation of ONE midi clip, wherever its track sits. */
+  const prMutateClip = (clipId: string, fn: (c: MidiClip) => MidiClip | null, actionKey: string): void => {
+    mutateProject((p) => {
+      let hit = false;
+      const tracks = p.tracks.map((t) => {
+        if (!(t.midiClips ?? []).some((m) => m.id === clipId)) return t;
+        hit = true;
+        return {
+          ...t,
+          midiClips: (t.midiClips ?? []).map((m) => (m.id === clipId ? (fn(m) ?? m) : m)),
+        };
+      });
+      return hit ? { ...p, tracks } : p;
+    }, actionKey);
+  };
+
+  const prAddNote = (pitch: number, startTick: number, durTicks: number, velocity: number, id: string): void => {
+    const clip = prClipRef(prRef.current);
+    if (clip !== null && clip.events.length + 2 > PR_MAX_MIDI_EVENTS) {
+      setStatus('Clip is full — 16384 events max per MIDI clip');
+      return;
+    }
+    const clipId = prRef.current?.clipId ?? '';
+    prMutateClip(clipId, (c) => midiClipAddNote(c, { pitch, startTick, durTicks, velocity, id }), 'midi-note-add');
+  };
+
+  const prEditNotes = (edits: MidiNoteEdit[], actionKey: string): void => {
+    const cur = prRef.current;
+    if (cur === null || edits.length === 0) return;
+    prMutateClip(cur.clipId, (c) => midiClipEditNotes(c, edits), actionKey);
+  };
+
+  const prDeleteNotes = (ids: string[]): void => {
+    const cur = prRef.current;
+    if (cur === null || ids.length === 0) return;
+    prMutateClip(cur.clipId, (c) => midiClipDeleteNotes(c, ids), 'midi-note-delete');
+  };
+
+  const prDuplicateNotes = (ids: string[], byTicks: number, newIds: string[]): void => {
+    const cur = prRef.current;
+    if (cur === null || ids.length === 0) return;
+    prMutateClip(cur.clipId, (c) => midiClipDuplicateNotes(c, ids, byTicks, newIds).clip, 'midi-note-duplicate');
+  };
+
+  /** The clip the editor targets, read from the LIVE project (ref-safe). */
+  function prClipRef(cur: { clipId: string } | null): MidiClip | null {
+    if (cur === null) return null;
+    for (const t of projectRef.current.tracks) {
+      const m = (t.midiClips ?? []).find((c) => c.id === cur.clipId);
+      if (m !== undefined) return m;
+    }
+    return null;
+  }
+
+  const openPianoRoll = (trackIdx: number, clipId: string): void => {
+    setPrDrumOn(prDrumMapRef.current.get(clipId) ?? false);
+    setPr({ trackIdx, clipId });
+  };
+  const closePianoRoll = (): void => setPr(null);
+  const togglePrDrum = (): void => {
+    if (pr === null) return;
+    const next = !prDrumOn;
+    prDrumMapRef.current.set(pr.clipId, next);
+    setPrDrumOn(next);
+    prViewRef.current?.toggleDrum();
+  };
+  // Drawer height splitter (BandLab's draggable bottom drawer).
+  const prSplitDrag = (e: ReactPointerEvent<HTMLDivElement>): void => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = prHeight;
+    const move = (ev: PointerEvent): void => {
+      setPrHeight(Math.round(Math.min(window.innerHeight * 0.6, Math.max(180, startH + (startY - ev.clientY)))));
+    };
+    const up = (): void => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
+
+  // Editor canvas lifecycle — one view per open drawer, disposed on close.
+  useEffect(() => {
+    const canvas = prCanvasRef.current;
+    if (pr === null || canvas === null) return;
+    const view = new PianoRollView(canvas, {
+      onAddNote: (pitch, startTick, durTicks, velocity, id) => prAddNote(pitch, startTick, durTicks, velocity, id),
+      onEditNotes: (_clipId, edits, actionKey) => prEditNotes(edits, actionKey),
+      onDeleteNotes: (_clipId, ids) => prDeleteNotes(ids),
+      onDuplicateNotes: (_clipId, ids, byTicks, newIds) => prDuplicateNotes(ids, byTicks, newIds),
+      onKeyAudition: (_pitch, name) => setStatus(`Key ${name} — silent preview (instruments land in v0.3-M3)`),
+    });
+    prViewRef.current = view;
+    return () => {
+      view.dispose();
+      prViewRef.current = null;
+    };
+    // Callbacks read refs + stable setters only, so [pr] is the full dep set.
+  }, [pr]);
+
+  // ----- pianoroll ----- Keep the editor in sync with project state (clip
+  // object, tempo, snap, loop, drum view, scale-lock) — the same refresh
+  // shape as the timeline.
+  useEffect(() => {
+    const scale: PrScale | null = prScaleName === 'off' ? null : { root: prScaleRoot, intervals: PR_SCALES[prScaleName] ?? PR_SCALES.major };
+    prViewRef.current?.update({
+      clip: prClip,
+      tempo: project.tempo,
+      snap: project.snap,
+      loop: project.loop,
+      drum: prDrumOn,
+      scale,
+    });
+  }, [project, pr, prClip, prDrumOn, prScaleName, prScaleRoot]);
+
+  // ----- pianoroll ----- Keyboard-first routing: while the editor is open
+  // its keys own the note-level commands. A CAPTURE-phase window listener
+  // always runs before
+  // the kbd-qol bubble handler below, so Delete / Ctrl+A / Ctrl+D / arrows /
+  // H/+/-/Escape edit NOTES, not clips, and never fall through twice.
+  // Unhandled keys (Space, G, L, undo…) are NOT stopped and stay global.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (prRef.current === null) return;
+      const view = prViewRef.current;
+      if (view === null) return;
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) return;
+      const stop = (): void => {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      };
+      if (e.key === 'Escape') {
+        stop();
+        setPr(null);
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        const ids = view.selectedIds();
+        if (ids.length > 0) {
+          stop();
+          prDeleteNotes(ids);
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
+        stop();
+        view.selectAll();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'd' || e.key === 'D')) {
+        stop();
+        const ids = view.selectedIds();
+        if (ids.length > 0) {
+          const newIds = ids.map(() => newMidiNoteId());
+          prDuplicateNotes(ids, 480 * 4, newIds); // one bar right
+          view.select(newIds);
+        }
+        return;
+      }
+      const arrow = e.key === 'ArrowLeft' ? 'L' : e.key === 'ArrowRight' ? 'R' : e.key === 'ArrowUp' ? 'U' : e.key === 'ArrowDown' ? 'D' : '';
+      if (arrow !== '') {
+        stop();
+        const snapCur = projectRef.current.snap;
+        const base = snapCur === 'bar' ? 480 * 4 : snapCur === 'beat' ? 480 : 120; // grid step
+        const dtick = (arrow === 'L' ? -1 : arrow === 'R' ? 1 : 0) * (e.shiftKey ? Math.max(15, Math.round(base / 4)) : base);
+        const dpitch = (arrow === 'U' ? 1 : arrow === 'D' ? -1 : 0) * (e.shiftKey ? 12 : 1); // Shift = octave
+        view.nudgeSelection(dtick, dpitch);
+        return;
+      }
+      if (e.key === 'h' || e.key === 'H') {
+        stop();
+        view.zoomH(e.shiftKey ? 1 / prZRef.current : prZRef.current);
+        return;
+      }
+      if (e.key === '+' || e.key === '=') {
+        stop();
+        view.zoomH(prZRef.current);
+        return;
+      }
+      if (e.key === '-' || e.key === '_') {
+        stop();
+        view.zoomH(1 / prZRef.current);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
+  // ----- pianoroll ----- Open: double-click a MIDI clip on the timeline.
+  // Pure READ of the timeline canvas geometry (pxPerSec + lane math) —
+  // timeline.ts stays untouched; the pointer pipeline there never hits
+  // midiClips.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (canvas === null) return;
+    const onDbl = (e: MouseEvent): void => {
+      const view = timelineRef.current;
+      if (view === null) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      if (y < RULER_H) return;
+      const lane = Math.floor((y - RULER_H) / TRACK_HEIGHT);
+      const t = projectRef.current.tracks[lane];
+      if (t === undefined || !isMidiTrack(t)) return;
+      const sample = (x / view.pixelsPerSecond) * SAMPLE_RATE;
+      const clip = (t.midiClips ?? []).find((m) => sample >= m.start && sample < midiClipEnd(m, projectRef.current.tempo));
+      if (clip === undefined) return;
+      openPianoRoll(lane, clip.id);
+    };
+    canvas.addEventListener('dblclick', onDbl);
+    return () => canvas.removeEventListener('dblclick', onDbl);
+  }, []);
 
   // ----- record ux 1 ----- Push the EFFECTIVE monitor state (any armed
   // track wants monitoring) to the host. Native answers with the REAL gate
@@ -2745,6 +3015,12 @@ export default function Studio() {
           </button>
         </aside>
 
+        {/* ----- pianoroll ----- (v0.3-M2a) arrange column: the timeline
+            plus the bottom-drawer piano roll. The drawer takes real layout
+            space below the grid (BandLab-style); the timeline keeps flex:1
+            above it, so open/close never overlaps or hides the grid and
+            playback is untouched. */}
+        <div className="oj-arrange-col">
         <div
           className={`oj-timeline-wrap${dragOver ? ' is-dragover' : ''}`}
           onDragOver={(e) => {
@@ -2825,6 +3101,61 @@ export default function Studio() {
               <span className="oj-empty-hint">Drop an audio file anywhere on the grid — it becomes your first track.</span>
             </div>
           )}
+        </div>
+        {pr !== null && (
+          <div className="oj-pr-drawer" id="oj-pr-drawer" style={{ height: prHeight }} aria-label="Piano roll editor">
+            <div
+              className="oj-pr-split"
+              id="oj-pr-split"
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Drag to resize the piano roll"
+              title="Drag to resize — Esc or × closes"
+              onPointerDown={prSplitDrag}
+            />
+            <div className="oj-pr-toolbar">
+              <strong className="oj-pr-title" id="oj-pr-title">{prClip?.name ?? '(clip deleted)'}</strong>
+              <button
+                className={`oj-mini${prDrumOn ? ' is-on' : ''}`}
+                id="oj-pr-drum"
+                onClick={togglePrDrum}
+                title="Drum view — one row per GM drum note (C1..A2) instead of the pitch grid"
+                aria-pressed={prDrumOn}
+              >
+                Drum
+              </button>
+              <label className="oj-pr-field">
+                Key
+                <select className="oj-pr-select" id="oj-pr-scale-root" value={prScaleRoot} onChange={(e) => setPrScaleRoot(Number(e.target.value))} aria-label="Scale root note">
+                  {PR_ROOT_NAMES.map((n, i) => (
+                    <option key={n} value={i}>{n}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="oj-pr-field">
+                Scale
+                <select className="oj-pr-select" id="oj-pr-scale" value={prScaleName} onChange={(e) => setPrScaleName(e.target.value)} aria-label="Scale lock (off-scale lanes dim, drags snap to the scale)">
+                  <option value="off">off</option>
+                  {Object.keys(PR_SCALES).map((s) => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
+              </label>
+              <span className="oj-pr-snap" id="oj-pr-snap" title="The editor follows the GLOBAL snap selector (G)">snap: {project.snap}</span>
+              <button className="oj-x" id="oj-pr-close" onClick={closePianoRoll} title="Close the piano roll (Esc)">
+                ×
+              </button>
+            </div>
+            <div className="oj-pr-body">
+              <canvas ref={prCanvasRef} className="oj-pr-canvas" id="oj-pr-canvas" role="application" aria-label="Piano roll grid — double-click adds a note" />
+            </div>
+            <div className="oj-pr-help" id="oj-pr-help">
+              dbl-click = note · drag = move · edge = resize · Alt+drag = copy · right-click/Del = delete ·
+              Ctrl+A all · Ctrl+D dupe bar · arrows nudge (Shift fine/octave) · drag empty = marquee ·
+              Ctrl+wheel zoom · Ctrl+Shift+wheel rows · Shift+wheel scroll · H/+/- zoom · G snap · Esc close
+            </div>
+          </div>
+        )}
         </div>
       </div>
 

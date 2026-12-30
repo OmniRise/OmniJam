@@ -196,6 +196,14 @@ export interface MidiEvent {
   byte1: number;
   /** Velocity/cc value (0-127; 0 for program changes). */
   byte2: number;
+  /**
+   * ----- pianoroll ----- (v0.3-M2a) RUNTIME-ONLY note identity: pairs a
+   * note_on with its note_off across edits. Assigned lazily by the piano
+   * roll mutation helpers, never persisted (serializeMidiClip whitelists
+   * the five SMF fields, so a saved + reloaded clip re-pairs FIFO — the
+   * same pairing law the timeline renderer has always applied).
+   */
+  id?: string;
 }
 
 export interface MidiClip {
@@ -235,6 +243,230 @@ export const midiClipLength = (clip: Pick<MidiClip, 'events'>, tempo: number): n
 /** Timeline end sample of a MIDI clip (start + derived length). */
 export const midiClipEnd = (clip: MidiClip, tempo: number): number =>
   clip.start + midiClipLength(clip, tempo);
+
+// ----- pianoroll ----- (v0.3-M2a) ============================================
+/**
+ * Piano-roll editing helpers — pure, immutable views over a MidiClip's
+ * note_on/note_off pairs. Editing NEVER invents a second representation:
+ * a note IS a pair of events in `clip.events`, addressed at runtime by the
+ * optional `id` above. Helpers replace the clip/events objects (copy-on-write,
+ * same law as audio clips) so history snapshots stay sound.
+ *
+ * PAIRING LAW (identical to the timeline renderer + SMF import): note_off
+ * pairs with the earliest earlier unpaired note_on carrying the same runtime
+ * id, else FIFO per (channel, pitch); an unpaired note_on reads as a note
+ * that runs to the clip end (max event tick), and a stray note_off is
+ * ignored. Velocity lives on the note_on byte2 (1–127; 0 would be SMF
+ * note-off semantics and is clamped away).
+ */
+
+/** Hostile-input cap, mirroring the .omnijam serializer's per-clip bound. */
+export const PR_MAX_MIDI_EVENTS = 16384;
+
+let noteSeq = 0;
+/** Runtime note id factory (never persisted — see {@link MidiEvent.id}). */
+export const newMidiNoteId = (): string => `note-${++noteSeq}`;
+
+export interface MidiNoteView {
+  id: string;
+  pitch: number;
+  channel: number;
+  /** note_on tick (>= 0). */
+  startTick: number;
+  /** Paired note_off tick; an unpaired note_on runs to the clip end. */
+  endTick: number;
+  /** note_on velocity 1–127. */
+  velocity: number;
+  /** The actual events backing this view (identity, not copies). */
+  on: MidiEvent;
+  off: MidiEvent | null;
+}
+
+/** Pair a clip's events into editable note views (pure, allocation-light). */
+export const midiNotesOf = (clip: Pick<MidiClip, 'events'>): MidiNoteView[] => {
+  const clipEndTick = Math.max(0, ...clip.events.map((e) => e.tick), 1);
+  const openById = new Map<string, MidiNoteView>();
+  const openByFifo = new Map<number, MidiNoteView[]>();
+  const notes: MidiNoteView[] = [];
+  for (const e of clip.events) {
+    if (e.kind === 'note_on') {
+      const view: MidiNoteView = {
+        id: e.id ?? `on:${notes.length}`,
+        pitch: e.byte1,
+        channel: e.channel,
+        startTick: Math.max(0, e.tick),
+        endTick: clipEndTick,
+        velocity: Math.min(127, Math.max(1, e.byte2 || 1)),
+        on: e,
+        off: null,
+      };
+      notes.push(view);
+      if (e.id !== undefined) openById.set(e.id, view);
+      const key = e.channel * 128 + e.byte1;
+      const fifo = openByFifo.get(key);
+      if (fifo) fifo.push(view);
+      else openByFifo.set(key, [view]);
+    } else if (e.kind === 'note_off') {
+      let open: MidiNoteView | undefined;
+      if (e.id !== undefined) open = openById.get(e.id);
+      const key = e.channel * 128 + e.byte1;
+      const fifo = openByFifo.get(key);
+      if (!open && fifo && fifo.length > 0) open = fifo[0];
+      if (open) {
+        open.endTick = Math.max(open.startTick + 1, e.tick);
+        open.off = e;
+        openById.delete(open.on.id ?? '');
+        if (fifo) {
+          const i = fifo.indexOf(open);
+          if (i >= 0) fifo.splice(i, 1);
+        }
+      }
+    }
+  }
+  return notes;
+};
+
+/** Stable tick sort — equal-tick events keep insertion order (SMF writer law). */
+const sortMidiEvents = (events: MidiEvent[]): MidiEvent[] => [...events].sort((a, b) => a.tick - b.tick);
+
+const clampByte = (v: number, max: number): number =>
+  Number.isFinite(v) ? Math.min(max, Math.max(0, Math.round(v))) : 0;
+
+/** Assign runtime ids to every note event lacking one (idempotent). */
+export const midiClipEnsureIds = (clip: MidiClip): MidiClip => {
+  if (clip.events.every((e) => (e.kind !== 'note_on' && e.kind !== 'note_off') || e.id !== undefined)) {
+    return clip;
+  }
+  const idByRef = new Map<MidiEvent, string>();
+  for (const n of midiNotesOf(clip)) {
+    idByRef.set(n.on, n.id);
+    if (n.off) idByRef.set(n.off, n.id);
+  }
+  let changed = false;
+  const events = clip.events.map((e) => {
+    const id = idByRef.get(e);
+    if (id !== undefined && e.id !== id) {
+      changed = true;
+      return { ...e, id };
+    }
+    return e;
+  });
+  return changed ? { ...clip, events } : clip;
+};
+
+export interface MidiNoteDraft {
+  pitch: number;
+  startTick: number;
+  durTicks: number;
+  velocity: number;
+  channel?: number;
+  /** Pre-allocated id (the caller wants to select the note after adding). */
+  id?: string;
+}
+
+/** Insert one note (note_on + paired note_off), sorted by tick. Pure. */
+export const midiClipAddNote = (clip: MidiClip, draft: MidiNoteDraft): MidiClip | null => {
+  if (clip.events.length + 2 > PR_MAX_MIDI_EVENTS) return null;
+  const c = midiClipEnsureIds(clip);
+  const id = draft.id ?? newMidiNoteId();
+  const channel = clampByte(draft.channel ?? 0, 15);
+  const pitch = clampByte(draft.pitch, 127);
+  const velocity = Math.min(127, Math.max(1, Math.round(draft.velocity || 100)));
+  const startTick = Math.max(0, Math.round(Number.isFinite(draft.startTick) ? draft.startTick : 0));
+  const durTicks = Math.max(1, Math.round(Number.isFinite(draft.durTicks) ? draft.durTicks : 480));
+  const on: MidiEvent = { tick: startTick, kind: 'note_on', channel, byte1: pitch, byte2: velocity, id };
+  const off: MidiEvent = { tick: startTick + durTicks, kind: 'note_off', channel, byte1: pitch, byte2: 0, id };
+  return { ...c, events: sortMidiEvents([...c.events, on, off]) };
+};
+
+export interface MidiNoteEdit {
+  id: string;
+  pitch?: number;
+  startTick?: number;
+  /** Wanted end tick; clamps to startTick + 1 minimum. */
+  endTick?: number;
+  velocity?: number;
+}
+
+/**
+ * Apply id-addressed edits to the paired events (move = startTick+pitch,
+ * resize = endTick, velocity paint = velocity). Unknown ids and unpaired
+ * note_offs are skipped; unchanged events keep their references, so a
+ * no-op edit returns the SAME clip (cheap for React identity).
+ */
+export const midiClipEditNotes = (clip: MidiClip, edits: ReadonlyArray<MidiNoteEdit>): MidiClip => {
+  if (edits.length === 0) return clip;
+  const c = midiClipEnsureIds(clip);
+  const editById = new Map(edits.map((e) => [e.id, e]));
+  const viewById = new Map(midiNotesOf(c).map((n) => [n.id, n]));
+  let changed = false;
+  const events = c.events.map((e) => {
+    if (e.id === undefined) return e;
+    const edit = editById.get(e.id);
+    const view = viewById.get(e.id);
+    if (!edit || !view) return e;
+    const pitch = edit.pitch !== undefined ? clampByte(edit.pitch, 127) : view.pitch;
+    const velocity = edit.velocity !== undefined ? Math.min(127, Math.max(1, Math.round(edit.velocity || 1))) : view.velocity;
+    const startTick = edit.startTick !== undefined ? Math.max(0, Math.round(edit.startTick)) : view.startTick;
+    const endTick = edit.endTick !== undefined ? Math.round(edit.endTick) : view.endTick;
+    if (e.kind === 'note_on') {
+      if (e.tick === startTick && e.byte1 === pitch && e.byte2 === velocity) return e;
+      changed = true;
+      return { ...e, tick: startTick, byte1: pitch, byte2: velocity };
+    }
+    const offTick = Math.max(startTick + 1, endTick);
+    if (e.tick === offTick && e.byte1 === pitch) return e;
+    changed = true;
+    return { ...e, tick: offTick, byte1: pitch };
+  });
+  return changed ? { ...c, events: sortMidiEvents(events) } : c;
+};
+
+/** Delete the notes with these ids (both events of each pair). Pure. */
+export const midiClipDeleteNotes = (clip: MidiClip, ids: ReadonlyArray<string>): MidiClip => {
+  if (ids.length === 0) return clip;
+  const c = midiClipEnsureIds(clip);
+  const kill = new Set(ids);
+  const dead = new Set<MidiEvent>();
+  for (const n of midiNotesOf(c)) {
+    if (kill.has(n.id)) {
+      dead.add(n.on);
+      if (n.off) dead.add(n.off);
+    }
+  }
+  if (dead.size === 0) return c;
+  return { ...c, events: c.events.filter((e) => !dead.has(e)) };
+};
+
+/**
+ * Clone the notes with `ids`, shifted by `byTicks` (Ctrl+D duplicates one
+ * bar right = 1920). `newIds` pre-allocates the clone identities so the
+ * caller can select them after the mutation (StrictMode-safe: the updater
+ * runs twice on the same input and produces the identical result).
+ */
+export const midiClipDuplicateNotes = (
+  clip: MidiClip,
+  ids: ReadonlyArray<string>,
+  byTicks: number,
+  newIds?: ReadonlyArray<string>,
+): { clip: MidiClip; newIds: string[] } => {
+  const c = midiClipEnsureIds(clip);
+  const want = new Set(ids);
+  const views = midiNotesOf(c).filter((n) => want.has(n.id));
+  if (views.length === 0 || c.events.length + views.length * 2 > PR_MAX_MIDI_EVENTS) {
+    return { clip: c, newIds: [] };
+  }
+  const gen = views.map((_, i) => newIds?.[i] ?? newMidiNoteId());
+  const shift = Math.round(Number.isFinite(byTicks) ? byTicks : 0);
+  const clones: MidiEvent[] = [];
+  views.forEach((n, i) => {
+    const onTick = Math.max(0, n.startTick + shift);
+    clones.push({ ...n.on, id: gen[i], tick: onTick });
+    if (n.off) clones.push({ ...n.off, id: gen[i], tick: Math.max(onTick + 1, n.endTick + shift) });
+  });
+  return { clip: { ...c, events: sortMidiEvents([...c.events, ...clones]) }, newIds: gen };
+};
+// ----- end pianoroll -----
 
 /** Highest note pitch in a clip, or null when it has no notes (renderer lane math). */
 export const midiNoteRange = (events: ReadonlyArray<MidiEvent>): { min: number; max: number } | null => {
@@ -311,6 +543,7 @@ export const __resetSequencesForTests = (): void => {
   clipSeq = 0;
   trackSeq = 0;
   takeSeq = 0;
+  noteSeq = 0; // ----- pianoroll -----
 };
 
 export const makeTrack = (name: string, kind: TrackKind = 'audio'): Track => ({

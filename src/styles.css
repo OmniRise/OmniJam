@@ -4285,3 +4285,59 @@ footer.track-extra,
 }
 .oj-latmode-seg { flex: none; }
 .oj-latpanel-note { color: #9ca3af; font-size: 11px; line-height: 1.45; }
+
+/* ----- pianoroll ----- (v0.3-M2a) =========================================
+   Bottom-drawer piano roll editor. Tokens are scoped to the drawer (one
+   place per color, reused by every pianoroll rule); canvas paint colors
+   live in canvas/pianoroll.ts constants, same split as the timeline. */
+.oj-arrange-col { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.oj-pr-drawer {
+  --pr-panel: #1e1e1e;
+  --pr-chip: #262626;
+  --pr-border: #3a3a3a;
+  --pr-line: #2a2a2a;
+  --pr-accent: #14b8a6;
+  --pr-accent-ink: #06251f;
+  --pr-text: #e6e6e6;
+  --pr-text-soft: #9aa0a6;
+  --pr-title: #b9a8f2;
+  --pr-canvas-bg: #121212;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--pr-panel);
+  border-top: 1px solid var(--pr-border);
+}
+.oj-pr-split { height: 6px; flex: none; cursor: ns-resize; background: var(--pr-chip); }
+.oj-pr-split:hover { background: var(--pr-accent); }
+.oj-pr-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  flex: none;
+  background: var(--pr-chip);
+  border-bottom: 1px solid var(--pr-border);
+  font-size: 12px;
+}
+.oj-pr-title { color: var(--pr-title); font-size: 12px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oj-pr-field { display: flex; align-items: center; gap: 4px; color: var(--pr-text-soft); font-size: 11px; }
+.oj-pr-select { background: var(--pr-canvas-bg); color: var(--pr-text); border: 1px solid var(--pr-border); border-radius: 4px; font-size: 11px; padding: 2px 6px; }
+.oj-pr-snap { color: var(--pr-text-soft); font-size: 11px; margin-left: auto; }
+.oj-pr-toolbar .oj-x { margin-left: 2px; }
+.oj-pr-toolbar #oj-pr-drum.is-on { background: var(--pr-accent); color: var(--pr-accent-ink); }
+.oj-pr-body { flex: 1; min-height: 0; position: relative; overflow: hidden; background: var(--pr-canvas-bg); }
+.oj-pr-canvas { display: block; }
+.oj-pr-help {
+  flex: none;
+  padding: 3px 10px;
+  font-size: 11px;
+  color: var(--pr-text-soft);
+  background: var(--pr-panel);
+  border-top: 1px solid var(--pr-line);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* ----- end pianoroll ----- */
