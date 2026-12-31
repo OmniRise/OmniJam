@@ -1,18 +1,17 @@
 # OmniJam changelog
 
-## v0.3.0-desktop (DRAFT — W10 slice, uncommitted)
-- FX bus LIVE: the shared stereo room (cheap Schroeder/Moorer comb+allpass, preallocated, allocation-free render, bit-exact block invariance) is now wired through the ONE render path — a patch pick arms a per-patch default send (Piano 0.14, EP 0.30, Strings 0.42, Bass 0.05, Drums 0.10), the wet return sums into the master pre-limiter (`MixGraph::render_block_with_aux`, dry path bit-identical when disabled), and realtime + export share it automatically. Wasm/TS surface live (`set_track_fx_send`, optional StudioHost member). Master soft-limiter unchanged: linear under the knee, tanh above, ceiling never exceeded (re-pinned by new engine tests). Honest label: a space/width effect, not a hardware reverb. The explicit per-track send knob lands with the params popover (v0.4).
-- Project templates + "New from template": three starter .omnijam files (Empty / Drums beat — GM kick-snare-hat groove / Keys sketch — Am-F-C-G piano chords) in resources/templates/ with an embedded loader (src/io/templates.ts, byte-pinned by tests). The native Session menu now lists them under "New from template" and applies each track's patch id — a new user hears instruments in under 30 seconds (confirm-free, one undo step restores the previous project). Web UI exposes the files via Open for now.
-- MIDI input (W9b): midir 0.9 device picker with last-device memory, live monitor-through the armed track's synth, record-into-clip with count-in cut, velocity + CC64 capture, optional quantize (off by default).
-- Instruments alive (W9a): per-track instrument picker (5 starter voices), audible auditions on key click / note place / drag-pitch (even while the transport is parked), MIDI clips playing audibly through their track's synth, Drum Kit auto-flips the piano-roll drum view, migration-safe persistence in .omnijam + autosave.
-- Engine stress gate: 32-voice × 2-MIDI-track seek/loop storm renders 4 s with panic sweeps every few blocks — no NaN/∞, voice cap held, bounded render time.
+## v0.3.0-desktop (2026-12-31) — instruments milestone
+- **Instruments are audible**: MIDI clips play through their track's synth during transport; a per-track instrument picker offers Grand Piano, Electric Piano, Strings, Bass and a GM-mapped Drum Kit (persisted in the project; Drum Kit flips the piano roll into drum view automatically). Auditions are velocity-correct and work even while the transport is parked.
+- **MIDI hardware input (desktop)**: plug a keyboard in — the MIDI In picker remembers your device; played notes sound through the armed track's instrument under the same MON Off/Auto/In law as audio monitoring; recording captures velocity and sustain CC into a MIDI take with the count-in trimmed off, and an optional quantize (off by default, 1/1–1/32).
+- **FX bus LIVE**: shared stereo room (Schroeder/Moorer, preallocated, allocation-free render, bit-exact block invariance) wired through the one render path — a patch pick arms a per-patch default send (Piano 0.14, EP 0.30, Strings 0.42, Bass 0.05, Drums 0.10), wet return sums pre-limiter, realtime + export share it. Honest label: a space/width effect, not a hardware reverb.
+- **Project templates + "New from template"**: Empty / Drums beat (GM kick-snare-hat groove) / Keys sketch (Am-F-C-G piano chords) — the native Session menu lists them; a new user hears instruments in under 30 seconds (one undo restores the previous project). Web exposes the files via Open.
+- Engine stress gate: 32-voice × 2-MIDI-track seek/loop storm — no NaN/∞, voice cap held, bounded render time.
 
 ### Known limits (honest) — each a v0.4 candidate
-- Synth patches are modeled (subtractive/wavetable), not sampled: no FM bell-tine layer on the EP, no ensemble detune-width on Strings. Candidate: per-instrument 2-op FM layer.
-- One tempo per project (no tempo map). Candidate: tempo lane.
-- No MIDI-out — hardware gear cannot be driven. Candidate: midir MidiOutput.
-- No per-note automation (fixed velocity, no per-note fades/CC). Candidate: note-level automation lane.
-- FX send has engine + wasm surface but no UI knob; live MIDI monitored notes auto-release at ~0.35 s (no synth-internal live note-off); MIDI-in latency/jitter readout not built (audio loopback latency panel ships; capture compensates event age).
+- Synth patches are modeled (subtractive/wavetable), not sampled: no FM bell-tine layer on the EP, no ensemble detune-width on Strings.
+- One tempo per project (no tempo map). No MIDI-out — hardware gear cannot be driven. No per-note automation.
+- FX send has engine + wasm surface but no UI knob; live MIDI monitored notes auto-release at ~0.35 s; MIDI-in latency/jitter readout not built.
+- Foundations from earlier today: piano roll editor + MIDI file I/O + synth engine core (see v0.2.9/v0.2.10).
 
 ## v0.2.10-desktop (2026-12-30) — v0.3 synth engine (foundation release)
 - Real synth inside the engine: 64-voice polyphonic pool (musical oldest/released-first stealing), dual oscillators + wavetables, per-voice state-variable filter with resonance and keytrack, exponential ADSR, glide and pitch-bend — rendered through the same mix path as audio clips (web, native and export are bit-identical).
