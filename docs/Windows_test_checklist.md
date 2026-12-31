@@ -238,3 +238,42 @@ ever hangs, the 6 s watchdog still force-exits.
 10. Single-instance sanity: launch OmniJam twice. Expect: the second launch
     only focuses the first window. Then close with X. Expect: instant close
     as in step 1 (the single-instance plugin must not slow the exit).
+
+## v0.3 sweep (W10 — project templates + FX bus status)
+Templates ship as plain v1 files in `resources/templates/` (Empty /
+Drums beat / Keys sketch). The "New from template" menu is NOT wired yet —
+open them through File → Open for now. Template patch hints (Drum Kit /
+Grand Piano) live in the loader manifest and apply only after the menu
+lands; until then pick the instrument patch manually.
+
+1. File → Open → `resources/templates/empty.omnijam`. Expect: the
+   zero-track canvas boots clean, no error, status line clean.
+2. Open `drums-beat.omnijam`. Expect: one violet MIDI track "Drums" with a
+   2-bar clip at 120 BPM. Select the Drum Kit patch on the track, press
+   Play. Expect: a steady kick/snare/closed-hat groove with an open hat at
+   the end of bar 2 (notes are on the GM percussion map, channel 10).
+3. Open `keys-sketch.omnijam`. Expect: one MIDI track "Keys", a 4-chord
+   clip (Am F C G, 4 bars). Select Grand Piano, press Play. Expect: one
+   sustained chord per bar.
+4. Save-as from a template and reopen the saved copy. Expect: identical
+   project (templates are ordinary v1 files — save/load round-trips).
+5. Regression guard: a pre-v0.3 project still opens unchanged (templates
+   add no migration).
+
+FX bus note (W10): the reverb send + master soft-limiter are ENGINE-side
+only right now (`engine/src/synth/fx.rs`, covered by offline tests). There
+is no UI control yet and nothing new to hear from this slice — the audible
+reverb knob arrives with the render-path hookup merge.
+
+## MIDI hardware input (W9b)
+
+1. Plug a MIDI keyboard in, open the topbar MIDI In picker (native only),
+   pick it. Expect: status "MIDI In: <device>"; pick persists across restart.
+   With nothing plugged in the picker reads Off — plug in and reopen.
+2. Arm a MIDI track, set its Monitor to In (or Auto while recording), play.
+   Expect: notes sound through the track's instrument (each note decays
+   after ~0.35 s — live key-release is a known limit). Off = silent play.
+3. Record with count-in + quantize off: count-in is not recorded; notes land
+   in a "MIDI take N" clip on the armed track (velocity + CC64 included).
+   Unplug mid-take: the device error surfaces in the status line — restart
+   the app to re-enumerate (hot-plug re-scan is a known limit).

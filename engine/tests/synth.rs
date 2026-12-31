@@ -573,3 +573,212 @@ fn hard_max_voices_constant_is_the_preallocated_pool() {
     assert!(pool >= 32);
     assert_eq!(pool, 64);
 }
+
+// ----- fx -----
+// W10: FX bus (engine/src/synth/fx.rs) — per-track reverb send into ONE
+// stereo room + master soft-limiter. Deterministic OFFLINE checks: impulse
+// tail decays to silence, block partitioning is bit-exact, the limiter
+// ceiling holds under a hot send.
+
+use engine::synth::fx::{FxBus, SoftLimiter};
+
+/// One impulse sample sent at 1.0, rendered as a 3 s stereo wet tail.
+fn fx_impulse_tail(block: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut fx = FxBus::new(SR as f32, 1, block);
+    fx.set_track_fx_send(0, 1.0);
+    let total = (SR * 3.0) as usize;
+    let mut wl = vec![0.0f32; total];
+    let mut wr = vec![0.0f32; total];
+    let mut pos = 0usize;
+    let mut impulse = true;
+    while pos < total {
+        let n = block.min(total - pos);
+        if impulse {
+            let mut l = vec![0.0f32; n];
+            l[0] = 1.0;
+            let r = vec![0.0f32; n];
+            fx.accumulate_send(0, &l, &r, n);
+            impulse = false;
+        }
+        fx.render_wet_into(&mut wl[pos..pos + n], &mut wr[pos..pos + n], n);
+        pos += n;
+    }
+    (wl, wr)
+}
+
+#[test]
+fn fx_impulse_tail_decays_to_silence_and_stays_finite() {
+    let (wl, wr) = fx_impulse_tail(128);
+    assert!(
+        wl.iter().chain(&wr).all(|v| v.is_finite()),
+        "no NaN/inf anywhere in the wet tail"
+    );
+    let early = rms(window(&wl, 0.05, 1.5));
+    assert!(early > 1.0e-4, "the tail must be audible early (rms {early})");
+    assert!(wl != wr, "stereo decorrelation: the two channels differ");
+    let tail_l = window(&wl, 2.5, 3.0);
+    let peak_l = tail_l.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    assert!(peak_l < 1.0e-3, "L tail decays to silence (peak {peak_l})");
+    let tail_r = window(&wr, 2.5, 3.0);
+    let peak_r = tail_r.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    assert!(peak_r < 1.0e-3, "R tail decays to silence (peak {peak_r})");
+}
+
+#[test]
+fn fx_render_is_block_partition_invariant_bit_exact() {
+    let (a_l, a_r) = fx_impulse_tail(128);
+    let (b_l, b_r) = fx_impulse_tail(1024);
+    let (c_l, c_r) = fx_impulse_tail(333);
+    assert_eq!(a_l, b_l, "128 vs 1024 L");
+    assert_eq!(a_l, c_l, "128 vs 333 L");
+    assert_eq!(a_r, b_r, "128 vs 1024 R");
+    assert_eq!(a_r, c_r, "128 vs 333 R");
+}
+
+#[test]
+fn fx_zero_send_adds_nothing_and_send_amounts_clamp() {
+    let mut fx = FxBus::new(SR as f32, 1, 128);
+    fx.set_track_fx_send(0, 2.5);
+    assert_eq!(fx.send_amount(0), 1.0, "over-unity send clamps to 1.0");
+    fx.set_track_fx_send(0, -3.0);
+    assert_eq!(fx.send_amount(0), 0.0);
+    fx.set_track_fx_send(0, 0.0);
+    let l = vec![1.0f32; 128];
+    let r = vec![1.0f32; 128];
+    fx.accumulate_send(0, &l, &r, 128);
+    let mut wl = vec![0.0f32; 128];
+    let mut wr = vec![0.0f32; 128];
+    fx.render_wet_into(&mut wl, &mut wr, 128);
+    assert!(wl.iter().all(|v| *v == 0.0) && wr.iter().all(|v| *v == 0.0));
+}
+
+#[test]
+fn fx_hot_wet_signal_is_finite_and_limiter_holds_the_ceiling() {
+    let mut fx = FxBus::new(SR as f32, 2, 1024);
+    fx.set_track_fx_send(0, 1.0);
+    fx.set_track_fx_send(1, 0.35);
+    let total = (SR * 2.0) as usize;
+    let mut wl = vec![0.0f32; total];
+    let mut wr = vec![0.0f32; total];
+    let dt = 1.0 / SR;
+    let mut pos = 0usize;
+    let mut t = 0.0f64;
+    while pos < total {
+        let n = 1024.min(total - pos);
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        for (i, s) in l.iter_mut().enumerate() {
+            let tt = t + i as f64 * dt;
+            // A clipped three-partial stack at full scale: the comb bank
+            // rings far past unity, which is exactly what the limiter is for.
+            *s = ((0.9 * (std::f64::consts::TAU * 220.0 * tt).sin())
+                + (0.5 * (std::f64::consts::TAU * 331.0 * tt + 1.3).sin())
+                + (0.3 * (std::f64::consts::TAU * 587.0 * tt + 0.7).sin())) as f32;
+            r[i] = -*s;
+        }
+        fx.accumulate_send(0, &l, &r, n);
+        fx.accumulate_send(1, &l, &r, n);
+        fx.render_wet_into(&mut wl[pos..pos + n], &mut wr[pos..pos + n], n);
+        pos += n;
+        t += n as f64 * dt;
+    }
+    assert!(wl.iter().chain(&wr).all(|v| v.is_finite()), "wet path stays finite");
+    let pre_max = wl.iter().chain(&wr).fold(0.0f32, |a, v| a.max(v.abs()));
+    assert!(pre_max > 1.0, "the comb bank rings hot on this send (peak {pre_max})");
+    let lim = SoftLimiter::new();
+    lim.process(&mut wl, &mut wr);
+    for v in wl.iter().chain(&wr) {
+        assert!(v.is_finite(), "limiter output stays finite");
+        assert!(v.abs() <= lim.ceiling() + 1.0e-6, "ceiling never exceeded: {v}");
+    }
+}
+
+// ----- stress -----
+// W10: 32-voice × 2-MIDI-track seek/loop storm. Dense overlapping sustains
+// on BOTH tracks pin the pool at the 32-voice cap while a pseudo-random
+// seek + loop-wrap storm forces panic sweeps every few blocks. Gate: no
+// NaN/inf, the cap holds, nothing hangs, bounded render time.
+
+#[test]
+fn stress_32_voices_two_tracks_seek_loop_storm_survives() {
+    let mut bus = SynthBus::new(SR as f32, 2, 128);
+    bus.set_instrument(0, instruments::PIANO);
+    bus.set_instrument(1, instruments::DRUM_KIT);
+    bus.set_synth_max_voices(32);
+
+    // 8 bars of material (2 s per bar @120 BPM): 4-note piano chords on
+    // every 8th with 960-tick sustains (4 chords overlap = 16 voices on
+    // the piano track alone) + drums on every 16th (channel 9, GM map).
+    let bars = 8u32;
+    let total_ticks = bars * 1920 + 960;
+    let mut ticks: Vec<u32> = Vec::new();
+    let mut kinds: Vec<u8> = Vec::new();
+    let mut chans: Vec<u8> = Vec::new();
+    let mut b1: Vec<u8> = Vec::new();
+    let mut b2: Vec<u8> = Vec::new();
+    let mut push = |t: u32, on: bool, ch: u8, p: u32, v: u32| {
+        ticks.push(t);
+        kinds.push(if on { 0 } else { 1 });
+        chans.push(ch);
+        b1.push(p as u8);
+        b2.push(if on { v as u8 } else { 0 });
+    };
+    let mut bar = 0;
+    while bar < bars {
+        let base = bar * 1920;
+        for step in 0..8u32 {
+            let t = base + step * 240;
+            for p in [55u32, 59, 62, 67] {
+                push(t, true, 0, p, 100);
+                push(t + 960, false, 0, p, 0);
+            }
+        }
+        for step in 0..16u32 {
+            let t = base + step * 120;
+            let p = match step % 4 {
+                0 => 36u32,
+                2 => 38,
+                _ => 42,
+            };
+            push(t, true, 9, p, 100);
+            push(t + 120, false, 9, p, 0);
+        }
+        bar += 1;
+    }
+    let events = events_of(&(ticks, kinds, chans, b1, b2));
+    bus.add_track_midi_clip(0, 0, total_ticks, 120.0, &events);
+    bus.add_track_midi_clip(1, 0, total_ticks, 120.0, &events);
+
+    // Storm: 4 s of render, an LCG seek jump every 7 blocks, a 2 s loop
+    // region (host contract: pass the loop-wrapped position per block).
+    let blocks = (SR as usize) * 4 / 128;
+    let region_end = (SR as u64) * 2;
+    let mut pos: u64 = 0;
+    let mut seed: u32 = 0x1234_5678;
+    let mut hot_samples = 0usize;
+    let started = std::time::Instant::now();
+    for step in 0..blocks {
+        if step % 7 == 3 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            pos = (seed as u64) % region_end;
+        }
+        bus.render_into(true, pos, 128, Some((0, region_end)));
+        {
+            let (l0, r0, l1, r1) = (bus.bus_l(0), bus.bus_r(0), bus.bus_l(1), bus.bus_r(1));
+            for i in 0..128 {
+                assert!(
+                    l0[i].is_finite() && r0[i].is_finite() && l1[i].is_finite() && r1[i].is_finite(),
+                    "NaN/inf at block {step} sample {i}"
+                );
+                if l0[i] != 0.0 || r0[i] != 0.0 || l1[i] != 0.0 || r1[i] != 0.0 {
+                    hot_samples += 1;
+                }
+            }
+        }
+        assert!(bus.active_voices() <= 32, "the 32-voice cap holds under the storm");
+        pos = if pos + 128 >= region_end { 0 } else { pos + 128 };
+    }
+    let elapsed = started.elapsed();
+    assert!(hot_samples > 0, "the storm must render actual sound");
+    assert!(elapsed.as_secs_f64() < 15.0, "bounded render time: took {elapsed:?}");
+}

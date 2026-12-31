@@ -1,5 +1,10 @@
 # OmniJam changelog
 
+## v0.3.0-desktop (DRAFT — W10 slice, uncommitted)
+- FX bus foundations: per-track reverb send into one shared stereo room (cheap Schroeder/Moorer comb+allpass, preallocated, allocation-free render, bit-exact block invariance) + a master soft-limiter (linear under the knee, tanh above, ceiling never exceeded). Engine-side only for now (engine/src/synth/fx.rs) — the one-line render hookup and the UI send knob land with the next merge. Honest label: a space/width effect, not a hardware reverb.
+- Project templates: three starter .omnijam files (Empty / Drums beat with a GM kick-snare-hat groove / Keys sketch with Am-F-C-G piano chords) in resources/templates/ plus a loader (src/io/templates.ts) that parses through the same open-project path. The "New from template" menu is deferred — until it lands, open the files via File → Open and pick instrument patches manually.
+- Engine stress gate: 32-voice × 2-MIDI-track seek/loop storm renders 4 s with panic sweeps every few blocks — no NaN/∞, voice cap held, bounded render time.
+
 ## v0.2.10-desktop (2026-12-30) — v0.3 synth engine (foundation release)
 - Real synth inside the engine: 64-voice polyphonic pool (musical oldest/released-first stealing), dual oscillators + wavetables, per-voice state-variable filter with resonance and keytrack, exponential ADSR, glide and pitch-bend — rendered through the same mix path as audio clips (web, native and export are bit-identical).
 - Five starter instruments wired to the MIDI graph: Grand Piano, Electric Piano, Strings, Bass (documented subtractive patches — honestly not sampled-piano quality yet) and a General-Mapped drum kit whose rows match the piano-roll drum view.

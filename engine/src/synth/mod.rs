@@ -60,6 +60,7 @@
 //! block-boundary invariance test in `tests/synth.rs`).
 
 pub mod bus;
+pub mod fx;
 pub mod instruments;
 pub mod scheduler;
 pub mod voice;

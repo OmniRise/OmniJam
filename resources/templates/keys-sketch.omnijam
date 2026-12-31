@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "meta": { "app": "OmniJam", "savedAt": "2026-12-31T00:00:00.000Z" },
+  "project": {
+    "tempo": 120,
+    "snap": "beat",
+    "click": false,
+    "countIn": false,
+    "countInBars": 0,
+    "hearChoice": "click",
+    "masterGain": 1,
+    "loop": { "enabled": false, "start": 0, "end": 0 },
+    "tracks": [
+      {
+        "id": "t-keys",
+        "name": "Keys",
+        "gain": 1,
+        "pan": 0,
+        "mute": false,
+        "solo": false,
+        "armed": false,
+        "kind": "midi",
+        "fx": {},
+        "clips": [],
+        "takes": [],
+        "midiClips": [
+          {
+            "id": "mc-chords",
+            "name": "Chords",
+            "start": 0,
+            "events": [
+              {"tick": 0, "kind": "note_on", "channel": 0, "byte1": 57, "byte2": 90},
+              {"tick": 0, "kind": "note_on", "channel": 0, "byte1": 60, "byte2": 90},
+              {"tick": 0, "kind": "note_on", "channel": 0, "byte1": 64, "byte2": 90},
+              {"tick": 1800, "kind": "note_off", "channel": 0, "byte1": 57, "byte2": 0},
+              {"tick": 1800, "kind": "note_off", "channel": 0, "byte1": 60, "byte2": 0},
+              {"tick": 1800, "kind": "note_off", "channel": 0, "byte1": 64, "byte2": 0},
+              {"tick": 1920, "kind": "note_on", "channel": 0, "byte1": 53, "byte2": 90},
+              {"tick": 1920, "kind": "note_on", "channel": 0, "byte1": 57, "byte2": 90},
+              {"tick": 1920, "kind": "note_on", "channel": 0, "byte1": 60, "byte2": 90},
+              {"tick": 3720, "kind": "note_off", "channel": 0, "byte1": 53, "byte2": 0},
+              {"tick": 3720, "kind": "note_off", "channel": 0, "byte1": 57, "byte2": 0},
+              {"tick": 3720, "kind": "note_off", "channel": 0, "byte1": 60, "byte2": 0},
+              {"tick": 3840, "kind": "note_on", "channel": 0, "byte1": 55, "byte2": 90},
+              {"tick": 3840, "kind": "note_on", "channel": 0, "byte1": 60, "byte2": 90},
+              {"tick": 3840, "kind": "note_on", "channel": 0, "byte1": 64, "byte2": 90},
+              {"tick": 5640, "kind": "note_off", "channel": 0, "byte1": 55, "byte2": 0},
+              {"tick": 5640, "kind": "note_off", "channel": 0, "byte1": 60, "byte2": 0},
+              {"tick": 5640, "kind": "note_off", "channel": 0, "byte1": 64, "byte2": 0},
+              {"tick": 5760, "kind": "note_on", "channel": 0, "byte1": 55, "byte2": 90},
+              {"tick": 5760, "kind": "note_on", "channel": 0, "byte1": 59, "byte2": 90},
+              {"tick": 5760, "kind": "note_on", "channel": 0, "byte1": 62, "byte2": 90},
+              {"tick": 7560, "kind": "note_off", "channel": 0, "byte1": 55, "byte2": 0},
+              {"tick": 7560, "kind": "note_off", "channel": 0, "byte1": 59, "byte2": 0},
+              {"tick": 7560, "kind": "note_off", "channel": 0, "byte1": 62, "byte2": 0}
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "audio": []
+}

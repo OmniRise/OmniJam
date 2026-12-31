@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "meta": { "app": "OmniJam", "savedAt": "2026-12-31T00:00:00.000Z" },
+  "project": {
+    "tempo": 120,
+    "snap": "beat",
+    "click": false,
+    "countIn": false,
+    "countInBars": 0,
+    "hearChoice": "click",
+    "masterGain": 1,
+    "loop": { "enabled": false, "start": 0, "end": 0 },
+    "tracks": []
+  },
+  "audio": []
+}
