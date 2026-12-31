@@ -28,6 +28,12 @@ wasm-bindgen = "0.2"
 # so wasm-pack builds never fetch or compile cpal.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = { version = "0.15.3", default-features = false }
+# ----- midi in ----- (W9b): MIDI hardware input enumeration + capture.
+# WinMM/ALSA/CoreMIDI are unconditional per-target backends inside the crate
+# (same shape as cpal — no feature matrix); safe callback hands us our queue
+# value directly. rtmidi/rtmidi-sys rejected: unsafe C++ bindings + a C++
+# toolchain build dependency. Target-gated, so wasm-pack never fetches it.
+midir = "0.9"
 
 [profile.release]
 opt-level = 3

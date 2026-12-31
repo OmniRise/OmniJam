@@ -260,10 +260,12 @@ lands; until then pick the instrument patch manually.
 5. Regression guard: a pre-v0.3 project still opens unchanged (templates
    add no migration).
 
-FX bus note (W10): the reverb send + master soft-limiter are ENGINE-side
-only right now (`engine/src/synth/fx.rs`, covered by offline tests). There
-is no UI control yet and nothing new to hear from this slice — the audible
-reverb knob arrives with the render-path hookup merge.
+FX bus note (W10, updated after the hookup merge): the shared reverb room is
+LIVE through the render path — every instrument patch carries a default send
+(Piano 0.14, EP 0.30, Strings 0.42, Bass 0.05, Drums 0.10), so dry projects
+gain subtle space with no UI at all. The explicit per-track send knob lands
+with the params popover (v0.4). The room is a space/width effect, honestly
+not a hardware reverb.
 
 ## MIDI hardware input (W9b)
 
@@ -277,3 +279,26 @@ reverb knob arrives with the render-path hookup merge.
    in a "MIDI take N" clip on the armed track (velocity + CC64 included).
    Unplug mid-take: the device error surfaces in the status line — restart
    the app to re-enumerate (hot-plug re-scan is a known limit).
+
+## v0.3 final listening sweep (W10)
+
+1. Per-instrument listening test: new MIDI track, pick each of the 5
+   patches in the track-head picker and audition the on-screen keys plus a
+   short 2-bar clip. Expect: distinct Piano / Electric Piano / Strings /
+   Bass character, Drum Kit rows mapped to the piano-roll drum view. Note
+   the room: Strings audibly wetter than Piano (default sends), a subtle
+   shared space — not a hardware reverb.
+2. "New from template" end-to-end: Session ▾ → New from template → Drums
+   beat → Play. Expect drums within seconds, correct Drum Kit patch, and
+   Ctrl+Z restoring the previous project. Repeat with Keys sketch.
+3. Keyboard recording end-to-end: plug a MIDI keyboard, arm the MIDI track,
+   record with count-in, stop, play back through the synth, export WAV
+   (24-bit) and listen. Expect the take to land where played, count-in
+   excluded.
+4. Hot-unplug: unplug the keyboard while monitoring — honest status line,
+   no crash. Unplug the OUTPUT device mid-playback — the app keeps or
+   switches devices honestly (never silently substitutes).
+5. Sustained-pedal panic sweep: hold CC64 + several keys, then Stop, seek,
+   and toggle loop. Expect every note to release within the ~8 ms sweep —
+   no hangs, no stuck notes. Then close the app with notes still held:
+   clean close (v0.2 close law holds).

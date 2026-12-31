@@ -17,9 +17,11 @@
 
 import { EngineHost } from './playback.js';
 import type { FxParams } from '../engine-bridge/types.js';
+import type { MidiInJson } from './native-host.js';
 import type { OutputDevice, SinkContext } from './sink.js';
 import type { InputDevice } from './input.js';
 import { isNative } from '../native/tauri.js';
+import type { MidiClipPush } from '../state/project.js';
 
 /** localStorage kill switch: 'omnijam-native-audio' = 'off' forces WebAudio. */
 export const NATIVE_AUDIO_KEY = 'omnijam-native-audio';
@@ -105,6 +107,31 @@ export interface StudioHost {
     index: number,
     clips: ReadonlyArray<{ start: number; gain: number; pcm: Float32Array }>,
   ): void;
+
+  // ----- instruments ----- (v0.3-M3a) synth wiring — OPTIONAL members:
+  // hosts and test fakes without the synth surface simply omit them; Studio
+  // calls through `?.` so the native host (no synth transport until the
+  // src-tauri push commands land) and minimal hosts stay safe no-ops.
+  /** Select a track's synth patch (index into INSTRUMENT_NAMES). */
+  setTrackInstrument?(index: number, patchId: number): void;
+  /**
+   * Replace a track's scheduled MIDI timeline in the engine: clear +
+   * one push per clip (the PCM law). `tempoBpm` converts ticks → samples
+   * engine-side; re-pushed on every tempo change by the Studio effect.
+   */
+  setTrackMidi?(index: number, clips: ReadonlyArray<MidiClipPush>, tempoBpm: number): void;
+  /**
+   * Audition one note through the track's instrument (engine note_audition:
+   * auto-releases after durSamples — never hangs). Returns TRUE when the
+   * host actually rendered sound (audible-path probe assertion); false on
+   * silent mode / missing engine / refused audition.
+   */
+  auditionNote?(index: number, midiNote: number, velocity: number, durSamples: number): boolean;
+  /** ----- fx ----- (v0.3 W10) shared reverb-room send for the track's
+   * synth, 0.0..1.0. EngineHost implements it; the native host has no
+   * synth members by design (native transport carries no MIDI yet) —
+   * Studio calls through `?.`. */
+  setTrackFxSend?(index: number, amount: number): void;
   setProjectLen(len: number): void;
   captureInfo(): CaptureInfo;
   startRecording(inputId?: string): Promise<{ fellBack: boolean }>;
@@ -147,6 +174,22 @@ export interface StudioHost {
   nativeDevice?(): { name: string; rate: number; bufferFrames: number | null } | null;
   /** Approximate input level in dBFS from the capture envelope (native meter). */
   inputLevelDb?(): number | null;
+
+  // ----- midi in ----- (W9b) native MIDI hardware input — OPTIONAL members:
+  // the web host never implements them (the picker/flow are isNative-gated).
+  /** System MIDI input names (exact; empty list = none plugged in). */
+  midiInputs?(): Promise<string[]>;
+  /** Open the ONE global MIDI In (exact-name law); reply carries the REAL device. */
+  midiInOpen?(name: string): Promise<MidiInJson>;
+  midiInClose?(): Promise<void>;
+  /** Drain captured raw messages + the device state (poll surface). */
+  midiDrain?(): Promise<MidiInJson>;
+  /**
+   * One live note THROUGH the armed MIDI track's instrument (engine
+   * note_audition; auto-releases after durSamples). False = refused (no
+   * output open / bad track / full queue) — the UI reports it honestly.
+   */
+  midiLiveNote?(track: number, note: number, vel: number, durSamples: number): Promise<boolean>;
 }
 
 /** True when the Tauri shell is present AND the native audio flag is on. */

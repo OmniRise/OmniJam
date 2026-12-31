@@ -24,6 +24,7 @@ import {
   snapModeFrom,
   countInBarsFrom,
   hearChoiceFrom,
+  instrumentFrom,
   isMidiTrack,
   trackKindFrom,
   monitorFrom,
@@ -95,6 +96,13 @@ export interface SerializedTrack {
   kind?: string;
   /** ----- midi ----- (v0.3-M1) MIDI clips. Additive; absent reads as none. */
   midiClips?: SerializedMidiClip[];
+  /**
+   * ----- instruments ----- (v0.3-M3a) Synth patch name. Additive; absent or
+   * garbage reads as none → the track default ('Grand Piano'). Validated
+   * against INSTRUMENT_NAMES on load — unknown future names never poison a
+   * track (instrumentFrom is the migration point).
+   */
+  instrument?: string;
 }
 
 /** ----- midi ----- (v0.3-M1) Persisted MIDI event (mirror of the model). */
@@ -264,6 +272,8 @@ export function serializeProject(project: Project): OmnijamFile {
     // ----- midi ----- (v0.3-M1): midi clips ride as plain JSON (no PCM
     // table entry — they have no audio). Audio tracks write nothing here.
     ...(isMidiTrack(t) ? { midiClips: (t.midiClips ?? []).map(serializeMidiClip) } : {}),
+    // ----- instruments ----- (v0.3-M3a) additive: written when set only.
+    ...(t.instrument !== undefined ? { instrument: t.instrument } : {}),
   }));
   return {
     version: OMNIJAM_FORMAT_VERSION,
@@ -648,6 +658,9 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       midiClips = parsedMidi.clips;
     }
     const midiTrack = midiClips.length > 0 || kind === 'midi';
+    // ----- instruments ----- (v0.3-M3a): additive; absent/garbage reads as
+    // none → the track default. Unknown future names never fail the file.
+    const instrument = instrumentFrom(t.instrument);
     tracks.push({
       id: t.id,
       name: t.name,
@@ -663,6 +676,7 @@ export function parseProjectFileText(text: string, fileName?: string): ProjectRe
       clips: parsedClips.clips,
       takes,
       ...(midiTrack ? { kind: 'midi' as const, midiClips } : {}),
+      ...(instrument !== undefined ? { instrument } : {}),
     });
   }
 

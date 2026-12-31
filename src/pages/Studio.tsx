@@ -13,6 +13,15 @@ import {
   deleteTake,
   duplicateClipAt,
   engineClipsOf,
+  // ----- instruments ----- (v0.3-M3a) per-track synth voice + engine push.
+  AUDITION_DUR_SAMPLES,
+  DEFAULT_INSTRUMENT,
+  INSTRUMENT_NAMES,
+  instrumentFrom,
+  midiClipPushArrays,
+  trackInstrument,
+  trackPatchId,
+  type InstrumentName,
   evictTakeByClipId,
   formatCountIn,
   formatElapsed,
@@ -24,12 +33,16 @@ import {
   landRecording,
   makeTrack,
   makeInitialProject,
+  getMidiLastInput,
   isMidiTrack,
+  midiClipFromCapture,
   midiClipAddNote,
   midiClipDeleteNotes,
   midiClipDuplicateNotes,
   midiClipEditNotes,
   midiClipEnd,
+  midiQuantizeFrom,
+  type MidiCaptureEvent,
   newMidiNoteId,
   MAX_TRACKS,
   nextTakeName,
@@ -38,6 +51,7 @@ import {
   reconcileTakes,
   SAMPLE_RATE,
   sameClipList,
+  setMidiLastInput,
   snapToGrid,
   splitClipAt,
   takeLaneLabel,
@@ -58,7 +72,7 @@ import {
 import { TimelineView, TRACK_HEIGHT, RULER_H, dropLaneAt, resolveDropLane } from '../canvas/timeline.js';
 // ----- pianoroll ----- (v0.3-M2a) the bottom-drawer MIDI editor canvas +
 // its scale tables (the one place scale math lives).
-import { PianoRollView, PR_ROOT_NAMES, PR_SCALES, type PrScale } from '../canvas/pianoroll.js';
+import { PianoRollView, PR_ROOT_NAMES, PR_SCALES, pitchName, type PrScale } from '../canvas/pianoroll.js';
 import { Segmented } from '../ui/Segmented.js';
 import { createStudioHost, type StudioHost } from '../audio/host-factory.js';
 import {
@@ -109,6 +123,7 @@ import {
   type SlotInfo,
 } from '../io/storage.js';
 import { parseProjectFileText, readProjectFile, serializeProject, writeProjectFile } from '../io/project-file.js';
+import { TEMPLATES, loadTemplate } from '../io/templates.js';
 import { SlotMenu, slotDisplayName, type MenuMode } from './SlotMenu.js';
 import { ClipInspector } from './ClipInspector.js';
 import type { ChangeEvent } from 'react';
@@ -287,6 +302,9 @@ export default function Studio() {
   });
 
   const hostRef = useRef<StudioHost | null>(null);
+  // ----- instruments ----- probe counters (audible-path proof: pushed midi
+  // clips, audition fires, auditions the host actually rendered).
+  const instrProbeRef = useRef({ pushed: 0, auditions: 0, auditionRendered: 0 });
   /** Native audio round-trip estimate (ms) — feeds the latency 'auto' label. */
   const [nativeEstMs, setNativeEstMs] = useState<number | null>(null);
   // ----- rec depth ----- (wave 5) latency panel (native): open state +
@@ -356,6 +374,76 @@ export default function Studio() {
   sinkStateRef.current = sinkState;
   inputValueRef.current = inputValue;
   inputStateRef.current = inputState;
+
+  // ----- midi in ----- (W9b) native-only MIDI In: the ONE global input
+  // feeds the single armed MIDI track (the stated limit). Web: everything
+  // here is inert — the picker is not rendered and the flows never branch.
+  const [midiInputs, setMidiInputs] = useState<string[]>([]);
+  const [midiOpen, setMidiOpen] = useState<string | null>(null);
+  const midiOpenRef = useRef<string | null>(null);
+  const midiDroppedRef = useRef(0);
+  const midiCapRef = useRef<{ idx: number; clipStart: number; events: MidiCaptureEvent[] } | null>(null);
+  midiOpenRef.current = midiOpen;
+
+  const changeMidiIn = async (name: string): Promise<void> => {
+    const h = hostRef.current;
+    if (!h?.midiInOpen) return;
+    try {
+      if (name === '') {
+        await h.midiInClose?.();
+        setMidiOpen(null);
+        setMidiLastInput('');
+        setStatus('MIDI In: off');
+        return;
+      }
+      const res = await h.midiInOpen(name);
+      // Exact-name law: the reply's device is the truth, never the request.
+      if (res?.open && res.device) {
+        setMidiOpen(res.device);
+        setMidiLastInput(res.device);
+        setStatus(`MIDI In: ${res.device}`);
+      } else {
+        setStatus(`MIDI input ${name} could not open — keeping ${midiOpenRef.current ?? 'off'}`);
+      }
+    } catch (e) {
+      setStatus(`MIDI input ${name} could not open (${String(e)}) — keeping ${midiOpenRef.current ?? 'off'}`);
+    }
+  };
+
+  // ----- midi in ----- device discovery + last-device reconnect. Runs once;
+  // hot-plug re-scan is a deferred edge case (the board lists it).
+  useEffect(() => {
+    const h = hostRef.current;
+    const midiList = h?.midiInputs;
+    if (!h?.isNative || !midiList) return;
+    let dead = false;
+    void (async () => {
+      try {
+        const list = await midiList();
+        if (dead) return;
+        const real = list.filter((n) => !n.startsWith('<'));
+        setMidiInputs(real);
+        const want = getMidiLastInput();
+        if (want && real.includes(want)) {
+          const res = await h.midiInOpen?.(want);
+          if (!dead && res?.open && res.device) {
+            setMidiOpen(res.device);
+            setStatus(`MIDI In: ${res.device}`);
+          }
+        } else if (want && !real.includes(want)) {
+          setStatus(`Saved MIDI input refused (${want} not present) — MIDI In off`);
+        } else if (real.length === 0) {
+          setStatus('No MIDI inputs found — plug in a keyboard and pick MIDI In');
+        }
+      } catch (e) {
+        if (!dead) setStatus(`MIDI In unavailable: ${String(e)}`);
+      }
+    })();
+    return () => {
+      dead = true;
+      void hostRef.current?.midiInClose?.();
+    };
+  }, []);
 
   // Boot the audio host once: createStudioHost picks the backend behind
   // `isNative && nativeAudio` — the Rust cpal host inside Tauri, the
@@ -659,6 +747,44 @@ export default function Studio() {
           timelineRef.current?.setLiveTake(null);
         }
       }
+      // ----- midi in ----- (W9b) one drain per frame, riding this sampler
+      // (no second loop). Each event is back-dated by its MIDI-thread age;
+      // audible notes go THROUGH the armed MIDI track's instrument, gated by
+      // the SAME monitor law as audio (off = silent play, auto = hear while
+      // recording, in = always while armed). Capture stamps every drained
+      // message while a MIDI take is armed — the count-in cut happens at
+      // landing (rel < 0 dropped by midiClipFromCapture), never by silence.
+      if (hostRef.current?.isNative) {
+        void (async () => {
+          try {
+            const mh = hostRef.current;
+            const res = await mh?.midiDrain?.();
+            if (!res || res.events.length === 0) return;
+            const nowPos = Math.max(0, Math.floor(posRef.current));
+            const p = projectRef.current;
+            const armed = p.tracks.findIndex((t) => t.armed && isMidiTrack(t));
+            const mode = armed >= 0 ? p.tracks[armed].monitor : 'off';
+            const audible = armed >= 0 && (mode === 'in' || (mode === 'auto' && recRef.current));
+            const cap = midiCapRef.current;
+            for (const ev of res.events) {
+              const sampleAt = Math.max(0, Math.round(nowPos - ((res.nowUs - ev.us) / 1e6) * SAMPLE_RATE));
+              const b = ev.bytes;
+              if (audible && (b[0] ?? 0) >> 4 === 9 && (b[2] ?? 0) > 0) {
+                void mh?.midiLiveNote?.(armed, b[1] ?? 0, b[2] ?? 0, AUDITION_DUR_SAMPLES);
+              }
+              if (cap && cap.idx === armed) {
+                cap.events.push({ sampleAt, bytes: [b[0] ?? 0, b[1] ?? 0, b[2] ?? 0] });
+              }
+            }
+            if (res.dropped > midiDroppedRef.current) {
+              midiDroppedRef.current = res.dropped;
+              setStatus(`MIDI In dropped ${res.dropped} message(s) — the input is overloaded`);
+            }
+          } catch {
+            /* this frame's drain failed — the next frame retries */
+          }
+        })();
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -683,7 +809,7 @@ export default function Studio() {
    * (sameClipList identity), so a hit is bit-identical to recomposing.
    * Reset whenever the engine host is (re)created so boot pushes fully.
    */
-  const pushMemoRef = useRef<{ host: unknown; entries: Map<string, { clips: Clip[]; len: number }> } | null>(null);
+  const pushMemoRef = useRef<{ host: unknown; entries: Map<string, { clips: Clip[]; len: number; midi: MidiClip[] | undefined; patch: InstrumentName | undefined; tempo: number }> } | null>(null);
   useEffect(() => {
     const host = hostRef.current;
     if (!host?.ready) return;
@@ -705,7 +831,16 @@ export default function Studio() {
       host.setTrackParams(i, t.gain, t.pan, t.mute, t.solo);
       host.setTrackFx(i, t.fx);
       const entry = entries.get(t.id);
-      if (entry && entry.len === len && sameClipList(entry.clips, t.clips)) {
+      // ----- instruments ----- the memo also covers the synth surface:
+      // instrument patch + midi clips + tempo (ticks → samples engine-side).
+      if (
+        entry &&
+        entry.len === len &&
+        entry.tempo === project.tempo &&
+        entry.patch === t.instrument &&
+        entry.midi === t.midiClips &&
+        sameClipList(entry.clips, t.clips)
+      ) {
         skipped += 1;
         return;
       }
@@ -715,7 +850,14 @@ export default function Studio() {
       // A trim/fade/gain edit replaces the clip object, so sameClipList
       // breaks and the track re-pushes (identity memo stays sound).
       host.setTrackClips(i, engineClipsOf(t));
-      entries.set(t.id, { clips: t.clips, len });
+      // ----- instruments ----- push the synth surface: patch select +
+      // whole MIDI timeline (clear + one add per clip — the PCM law).
+      host.setTrackInstrument?.(i, trackPatchId(t));
+      if (isMidiTrack(t)) {
+        host.setTrackMidi?.(i, (t.midiClips ?? []).map(midiClipPushArrays), project.tempo);
+        instrProbeRef.current.pushed += (t.midiClips ?? []).length;
+      }
+      entries.set(t.id, { clips: t.clips, len, midi: t.midiClips, patch: t.instrument, tempo: project.tempo });
       recomposed += 1;
     });
     // Prune entries of removed tracks (bounded by the live track set).
@@ -920,6 +1062,18 @@ export default function Studio() {
       // ----- pianoroll ----- read-only editor snapshot (view state, note
       // rects in canvas px, selection) for the W8a headless probe.
       pianoroll: () => prViewRef.current?.info() ?? null,
+      // ----- instruments ----- read-only synth wiring snapshot (patch state
+      // + push/audition counters) for the W9a probe audible-path assertions.
+      instruments: () => ({
+        names: INSTRUMENT_NAMES,
+        tracks: projectRef.current.tracks.map((t) => ({
+          instrument: trackInstrument(t),
+          patchId: trackPatchId(t),
+          midiClips: (t.midiClips ?? []).length,
+          events: (t.midiClips ?? []).reduce((a, c) => a + c.events.length, 0),
+        })),
+        ...instrProbeRef.current,
+      }),
       inject: (p: Project) => {
         applyRestoredProject(p, 'probe');
       },
@@ -1088,8 +1242,51 @@ export default function Studio() {
     return null;
   }
 
+  // ----- instruments ----- (v0.3-M3a) editor audition: keys, note place and
+  // drag-pitch all sound through the TRACK'S instrument. The host renders
+  // parked auditions immediately (bounded blocks); `ok` separates "fired"
+  // from "actually heard" for the probe's audible-path assertion.
+  const prAudition = (pitch: number, velocity: number): void => {
+    const cur = prRef.current;
+    if (cur === null) return;
+    instrProbeRef.current.auditions += 1;
+    const ok = hostRef.current?.auditionNote?.(cur.trackIdx, pitch, velocity, AUDITION_DUR_SAMPLES) ?? false;
+    if (ok) instrProbeRef.current.auditionRendered += 1;
+    const t = projectRef.current.tracks[cur.trackIdx];
+    if (t !== undefined) setStatus(`${pitchName(pitch)} — ${trackInstrument(t)} (vel ${velocity})`);
+  };
+
+  // ----- instruments ----- per-track voice picker: the five W8b patches,
+  // persisted migration-safe (optional field, absent = 'Grand Piano').
+  // Undoable ('instrument' actionKey). Drum Kit auto-flips the OPEN editor
+  // on this track into drum view (a manual per-clip toggle still wins for
+  // later opens — the map is checked first).
+  const setTrackInstrument = (idx: number, name: string): void => {
+    const next = instrumentFrom(name) ?? DEFAULT_INSTRUMENT;
+    mutateProject((p) => {
+      let hit = false;
+      const tracks = p.tracks.map((t, j) => {
+        if (j !== idx || t.instrument === next) return t;
+        hit = true;
+        return { ...t, instrument: next };
+      });
+      return hit ? { ...p, tracks } : p;
+    }, 'instrument');
+    const cur = prRef.current;
+    if (next === 'Drum Kit' && cur !== null && cur.trackIdx === idx && !prDrumOn) {
+      prDrumMapRef.current.set(cur.clipId, true);
+      setPrDrumOn(true);
+      prViewRef.current?.toggleDrum();
+    }
+  };
+
   const openPianoRoll = (trackIdx: number, clipId: string): void => {
-    setPrDrumOn(prDrumMapRef.current.get(clipId) ?? false);
+    // ----- instruments ----- Drum Kit tracks open straight into drum view
+    // (a per-clip manual toggle still wins — it is checked first). Reads
+    // projectRef — the []-deps dblclick listener holds the MOUNT closure,
+    // so the render `project` here would be stale (probe-caught, W9a).
+    const drumAuto = projectRef.current.tracks[trackIdx]?.instrument === 'Drum Kit';
+    setPrDrumOn(prDrumMapRef.current.get(clipId) ?? drumAuto);
     setPr({ trackIdx, clipId });
   };
   const closePianoRoll = (): void => setPr(null);
@@ -1125,7 +1322,7 @@ export default function Studio() {
       onEditNotes: (_clipId, edits, actionKey) => prEditNotes(edits, actionKey),
       onDeleteNotes: (_clipId, ids) => prDeleteNotes(ids),
       onDuplicateNotes: (_clipId, ids, byTicks, newIds) => prDuplicateNotes(ids, byTicks, newIds),
-      onKeyAudition: (_pitch, name) => setStatus(`Key ${name} — silent preview (instruments land in v0.3-M3)`),
+      onKeyAudition: (pitch, _name, velocity = 100) => prAudition(pitch, velocity),
     });
     prViewRef.current = view;
     return () => {
@@ -1499,6 +1696,47 @@ export default function Studio() {
     setNativeProjectName('Untitled');
     setNativeProjectPath('');
     setStatus('New session — empty project (Ctrl+Z restores the previous one)');
+  };
+
+  // ----- templates ----- (v0.3 W10) 'New from template': a new user hears
+  // instruments in seconds. Same honest law as newSession — confirm-free,
+  // one undo step restores the previous project. Template files carry no
+  // instrument fields (the migration default is Grand Piano), so this
+  // hookup applies patches[i] (engine patch order) per track, and the
+  // engine's per-patch default reverb send comes alive with it.
+  const applyTemplate = (id: string): void => {
+    const t = loadTemplate(id);
+    if (t === null) {
+      setStatus('Template failed — unknown template id');
+      setMenu(null);
+      return;
+    }
+    if (!t.ok) {
+      setStatus(`Template failed — ${t.error.message}`);
+      setMenu(null);
+      return;
+    }
+    const def = TEMPLATES.find((x) => x.id === id);
+    const label = def?.label ?? id;
+    const patches = def?.patches ?? [];
+    hostRef.current?.stop();
+    pushHistory(projectRef.current);
+    setProject({
+      ...t.project,
+      tracks: t.project.tracks.map((tr, i) => ({
+        ...tr,
+        instrument: INSTRUMENT_NAMES[patches[i] ?? -1] ?? trackInstrument(tr),
+      })),
+    });
+    setDirty(false);
+    setSelectedClipId(null);
+    timelineRef.current?.selectClip(null);
+    setAutosaveFound(false);
+    setMenu(null);
+    seekTo(0);
+    setNativeProjectName(label);
+    setNativeProjectPath('');
+    setStatus(`New from template — ${label}. Press Play to hear it (undo restores the previous project).`);
   };
 
   const onSaveSlot = (slot: string): void => {
@@ -2264,6 +2502,46 @@ export default function Studio() {
       mutateTrack(idx, (t) => ({ ...t, armed: true }), 'track-arm');
     }
     const startPos = Math.max(0, Math.floor(posRef.current));
+    // ----- midi in ----- (W9b) MIDI takes take the MIDI flow: no mic, no
+    // audio capture machinery; the count-in composes (the same click law,
+    // re-applied in this marked block — the hear-choice block below stays
+    // the AUDIO flow). Web never branches here: the arm guard refuses MIDI
+    // tracks off-native, so this is unreachable on web (byte-identical).
+    if (host.isNative && isMidiTrack(projectRef.current.tracks[idx])) {
+      const mTrim = countInTrim(projectRef.current.countInBars, projectRef.current.tempo);
+      const mChoice = projectRef.current.hearChoice;
+      const mCountInNote =
+        mTrim > 0
+          ? ` (count-in: ${projectRef.current.countInBars} bar${projectRef.current.countInBars > 1 ? 's' : ''}${
+              hearWantsClick(mChoice) ? ' of click' : ', silent'
+            })`
+          : '';
+      midiCapRef.current = {
+        idx,
+        clipStart: takeStartSample(startPos, mTrim, 0), // no output-latency compensation: that offset is a mic/speaker round trip
+        events: [],
+      };
+      recInfoRef.current = null; // no AUDIO live region for a MIDI take
+      setRecording(true);
+      recRef.current = true;
+      setStatus(`Recording MIDI${mCountInNote}…`);
+      host.setSuppressAutoStop(true);
+      const clickGain = 0.7;
+      if (!hearWantsClick(mChoice)) {
+        host.setClick(false, clickGain);
+        hearFlowRef.current = { clickEnabled: false, clickWindowed: false };
+      } else if (projectRef.current.click) {
+        host.setClick(true, clickGain);
+        host.setClickWindow?.(null);
+        hearFlowRef.current = { clickEnabled: true, clickWindowed: false };
+      } else {
+        host.setClick(true, clickGain);
+        host.setClickWindow?.(startPos + mTrim);
+        hearFlowRef.current = { clickEnabled: true, clickWindowed: true };
+      }
+      host.play(startPos);
+      return;
+    }
     // ----- record ux 2 -----: trim generalizes to the configured bar count
     // (countInTrim — the ONE trim source; was hardcoded to one bar).
     const trim = countInTrim(projectRef.current.countInBars, projectRef.current.tempo);
@@ -2365,6 +2643,37 @@ export default function Studio() {
 
   const stopRec = async (): Promise<void> => {
     const host = hostRef.current;
+    // ----- midi in ----- (W9b) land the captured MIDI take as a MidiClip:
+    // ticks are project ticks from the clip start, quantize off by default
+    // (project.midiQuantize when set), count-in already excluded (rel < 0).
+    const midiCap = midiCapRef.current;
+    if (midiCap) {
+      midiCapRef.current = null;
+      host?.stop();
+      host?.setClick(projectRef.current.click);
+      host?.setClickWindow?.(null);
+      host?.setSuppressAutoStop(false);
+      const tempo = projectRef.current.tempo;
+      const quantize = midiQuantizeFrom(projectRef.current.midiQuantize);
+      const track = projectRef.current.tracks[midiCap.idx];
+      const clip = midiClipFromCapture(
+        `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        `MIDI take ${(track?.midiClips?.length ?? 0) + 1}`,
+        midiCap.clipStart,
+        tempo,
+        midiCap.events,
+        quantize,
+      );
+      mutateTrack(midiCap.idx, (t) => ({ ...t, midiClips: [...(t.midiClips ?? []), clip] }), 'midi-record');
+      recInfoRef.current = null;
+      setRecording(false);
+      const notes = clip.events.filter((e) => e.kind === 'note_on').length;
+      setStatus(
+        `MIDI take on ${track?.name ?? 'track'}: ${notes} notes` +
+          (quantize !== 'off' ? ` (quantized to ${quantize})` : ''),
+      );
+      return;
+    }
     const info = recInfoRef.current;
     if (!host || !info) return;
     host.stop();
@@ -2666,6 +2975,8 @@ export default function Studio() {
                 <SessionMenu
                   recents={recents}
                   onNew={newSession}
+                  templates={TEMPLATES.map((tpl) => ({ id: tpl.id, label: tpl.label, description: tpl.description }))}
+                  onTemplate={applyTemplate}
                   onOpen={() => void openNativeProject()}
                   onOpenRecent={(p) => void openNativeProject(p)}
                   onSaveAs={onSaveProjectFile}
@@ -2825,6 +3136,21 @@ export default function Studio() {
                   ×
                 </button>
               </div>
+              {/* ----- instruments ----- (v0.3-M3a) per-track synth voice for
+                  MIDI tracks — the five W8b patches, persisted migration-safe. */}
+              {isMidiTrack(t) && (
+                <select
+                  className="oj-instrument-select"
+                  aria-label={`Instrument — ${t.name}`}
+                  value={trackInstrument(t)}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={(e) => setTrackInstrument(i, e.target.value)}
+                >
+                  {INSTRUMENT_NAMES.map((n) => (
+                    <option key={n} value={n}>{n}</option>
+                  ))}
+                </select>
+              )}
               <label className="oj-slider">
                 <span>gain</span>
                 <input
@@ -2875,9 +3201,14 @@ export default function Studio() {
                     e.stopPropagation();
                     // ----- midi ----- (v0.3-M1) a MIDI track cannot capture
                     // audio — refuse honestly instead of arming a dead lane.
+                    // ----- midi in ----- (W9b) on NATIVE a MIDI track arms
+                    // for MIDI-In recording (its Monitor modes gate live
+                    // play); the web keeps the M1 refusal byte-identical.
                     if (isMidiTrack(t)) {
-                      setStatus("MIDI tracks don't record audio — arm an audio track");
-                      return;
+                      if (!hostRef.current?.isNative) {
+                        setStatus("MIDI tracks don't record audio — arm an audio track");
+                        return;
+                      }
                     }
                     const additive = e.ctrlKey || e.metaKey;
                     const next = !t.armed;
@@ -3584,6 +3915,34 @@ export default function Studio() {
           </select>
           {recording && <InputMeter hostRef={hostRef} />}
         </label>
+        {/* ----- midi in ----- (W9b) native-only MIDI In picker. ONE global
+            input feeds the single armed MIDI track — the honest stated limit.
+            Web builds never render it (isNative gate, byte-identical). */}
+        {hostRef.current?.isNative && (
+          <label
+            className="oj-slider oj-midi-in"
+            htmlFor="oj-midi-in-device"
+            title="One global MIDI In — it feeds the armed MIDI track"
+          >
+            <span>MIDI In</span>
+            <select
+              id="oj-midi-in-device"
+              name="oj-midi-in-device"
+              value={midiOpen ?? ''}
+              onChange={(e) => void changeMidiIn(e.target.value)}
+            >
+              <option value="">Off</option>
+              {midiInputs.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            {midiOpen !== null && (
+              <span className="oj-midi-in-state">{midiInputs.length === 0 ? 'no devices — plug in a keyboard, then reopen' : ''}</span>
+            )}
+          </label>
+        )}
         <label
           className="oj-slider oj-out"
           htmlFor="oj-output-device"

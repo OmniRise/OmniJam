@@ -106,6 +106,21 @@ export interface LoopbackJson {
   note: string;
 }
 
+/** ----- midi in ----- One captured MIDI message (raw bytes from the ring). */
+export interface MidiEventJson {
+  us: number;
+  bytes: number[];
+}
+
+/** ----- midi in ----- State + drain reply of the global MIDI input. */
+export interface MidiInJson {
+  open: boolean;
+  device: string | null;
+  dropped: number;
+  nowUs: number;
+  events: MidiEventJson[];
+}
+
 /** The transport surface native-host needs from the Rust audio bridge. */
 export interface NativeRpc {
   enumerate(): Promise<EnumerateJson>;
@@ -146,6 +161,14 @@ export interface NativeRpc {
   /** ----- rec depth ----- (wave 5) In-app loopback latency test. */
   loopbackTest?(durationMs: number): Promise<LoopbackJson>;
   roundTrip(): Promise<{ estimateMs: number }>;
+  // ----- midi in ----- (W9b) native MIDI hardware input (poll surface).
+  // Optional like the other native-only extras — test fakes without them
+  // keep type-checking; the host methods guard with an honest error.
+  midiInputs?(): Promise<string[]>;
+  midiInOpen?(name: string): Promise<MidiInJson>;
+  midiInClose?(): Promise<void>;
+  midiDrain?(): Promise<MidiInJson>;
+  midiLiveNote?(track: number, note: number, vel: number, durSamples: number): Promise<boolean>;
   /**
    * Subscribe to the Rust-pushed position/capture events (the perf bridge).
    * Returns an unlisten fn, or null when events are unavailable — the host
@@ -194,6 +217,13 @@ export function defaultRpc(): NativeRpc {
       call<MonitorJson>('audio_set_monitor', { on, always: always ?? false }),
     loopbackTest: (durationMs) => call<LoopbackJson>('audio_loopback_test', { durationMs }),
     roundTrip: () => call<{ estimateMs: number }>('audio_round_trip'),
+    // ----- midi in -----
+    midiInputs: () => call<string[]>('audio_midi_inputs'),
+    midiInOpen: (name) => call<MidiInJson>('audio_midi_in_open', { name }),
+    midiInClose: () => call<void>('audio_midi_in_close'),
+    midiDrain: () => call<MidiInJson>('audio_midi_in_events'),
+    midiLiveNote: (track, note, vel, durSamples) =>
+      call<boolean>('audio_midi_live_note', { track, note, vel, dur: durSamples }),
     subscribe: async (handlers) => {
       try {
         const { listen } = await import('@tauri-apps/api/event');
@@ -757,6 +787,34 @@ export class NativeAudioHost implements StudioHost {
       throw new Error('loopback test unavailable in this build');
     }
     return this.rpc.loopbackTest(1_500);
+  }
+
+  // ----- midi in ----- (W9b) poll-surface passthroughs (the UI owns
+  // timing, gating and clip assembly — this class adds no policy). A build
+  // without the commands throws an honest error, never a silent no-op.
+  async midiInputs(): Promise<string[]> {
+    if (!this.rpc.midiInputs) throw new Error('MIDI input commands unavailable in this build');
+    return this.rpc.midiInputs();
+  }
+
+  async midiInOpen(name: string): Promise<MidiInJson> {
+    if (!this.rpc.midiInOpen) throw new Error('MIDI input commands unavailable in this build');
+    return this.rpc.midiInOpen(name);
+  }
+
+  async midiInClose(): Promise<void> {
+    if (!this.rpc.midiInClose) throw new Error('MIDI input commands unavailable in this build');
+    return this.rpc.midiInClose();
+  }
+
+  async midiDrain(): Promise<MidiInJson> {
+    if (!this.rpc.midiDrain) throw new Error('MIDI input commands unavailable in this build');
+    return this.rpc.midiDrain();
+  }
+
+  async midiLiveNote(track: number, note: number, vel: number, durSamples: number): Promise<boolean> {
+    if (!this.rpc.midiLiveNote) throw new Error('MIDI input commands unavailable in this build');
+    return this.rpc.midiLiveNote(track, note, vel, durSamples);
   }
 
   /** Last known gate state + note (diagnostics). */

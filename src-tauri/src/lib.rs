@@ -358,6 +358,12 @@ pub fn run() {
             audio::audio_probe_log,
             audio::audio_perf_report,
             audio::audio_probe_exit,
+            // ----- midi in ----- (W9b) native MIDI hardware input
+            audio::audio_midi_inputs,
+            audio::audio_midi_in_open,
+            audio::audio_midi_in_close,
+            audio::audio_midi_in_events,
+            audio::audio_midi_live_note,
         ])
         .setup(|app| {
             // AudioState needs the AppHandle for the push-emitter thread —

@@ -26,6 +26,7 @@ const RT60_S: f32 = 1.6;
 const WET_GAIN: f32 = 1.0;
 
 /// One Schroeder feedback comb: `y = x[n-D] + g*y[n-D]`.
+#[derive(Clone)]
 struct Comb {
     buf: Vec<f32>,
     idx: usize,
@@ -53,6 +54,7 @@ impl Comb {
 }
 
 /// One Schroeder allpass: `v = x + g*y[n-D]; y = y[n-D] - g*v`.
+#[derive(Clone)]
 struct Allpass {
     buf: Vec<f32>,
     idx: usize,
@@ -79,6 +81,7 @@ impl Allpass {
 }
 
 /// One stereo reverb channel (4 combs -> 2 allpasses).
+#[derive(Clone)]
 struct Network {
     combs: [Comb; 4],
     allpasses: [Allpass; 2],
@@ -171,6 +174,7 @@ impl Default for SoftLimiter {
 
 /// The FX bus: per-track send table + one shared stereo reverb network.
 /// Block-sized scratch is preallocated; the render pass never allocates.
+#[derive(Clone)]
 pub struct FxBus {
     sample_rate: f32,
     /// Per-track send amounts, 0.0..1.0 (index = track order).
@@ -219,6 +223,14 @@ impl FxBus {
 
     pub fn send_amount(&self, track: usize) -> f32 {
         self.sends.get(track).copied().unwrap_or(0.0)
+    }
+
+    /// True when at least one track sends (the render loop can skip the
+    /// wet pass entirely on dry-only projects — but the Engine keeps the
+    /// networks running when enabled so a mid-tail send change drains
+    /// honestly instead of freezing).
+    pub fn any_send(&self) -> bool {
+        self.sends.iter().any(|&s| s > 0.0)
     }
 
     /// Accumulate track `track`'s stereo signal into the wet input, scaled

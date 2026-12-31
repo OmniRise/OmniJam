@@ -46,3 +46,8 @@ pub mod wasm_api;
 // and only with the `native` feature (default on; wasm builds never see it).
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub mod native;
+
+// ----- midi in ----- (W9b): MIDI hardware input — same native gating as
+// `native` (wasm builds never see midir).
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+pub mod midi_in;

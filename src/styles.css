@@ -4324,6 +4324,9 @@ footer.track-extra,
 .oj-pr-title { color: var(--pr-title); font-size: 12px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oj-pr-field { display: flex; align-items: center; gap: 4px; color: var(--pr-text-soft); font-size: 11px; }
 .oj-pr-select { background: var(--pr-canvas-bg); color: var(--pr-text); border: 1px solid var(--pr-border); border-radius: 4px; font-size: 11px; padding: 2px 6px; }
+/* ----- instruments ----- (v0.3-M3a) per-track voice picker in the track head. */
+.oj-instrument-select { background: #262626; color: #e5e5e5; border: 1px solid #3a3a3a; border-radius: 4px; font-size: 11px; padding: 1px 4px; margin: 2px 6px; max-width: 86px; }
+.oj-instrument-select:hover { border-color: #14b8a6; }
 .oj-pr-snap { color: var(--pr-text-soft); font-size: 11px; margin-left: auto; }
 .oj-pr-toolbar .oj-x { margin-left: 2px; }
 .oj-pr-toolbar #oj-pr-drum.is-on { background: var(--pr-accent); color: var(--pr-accent-ink); }

@@ -27,6 +27,7 @@
 
 use std::collections::VecDeque;
 
+use super::fx::FxBus;
 use super::instruments::Patch;
 use super::scheduler::{MidiTimeline, RawClip, SchedEv};
 use super::voice::{pick_voice, Voice, VoiceState};
@@ -148,7 +149,21 @@ pub struct SynthBus {
     counter: u64,
     /// Deterministic noise-seed counter for drum voices.
     noise_counter: u32,
+    /// ----- fx ----- Shared reverb return: per-track send amounts (in the
+    /// FxBus) + the block-sized wet scratch the Engine sums into the master
+    /// PRE-limiter via `MixGraph::render_block_with_aux`. ONE room for all
+    /// tracks — coherent space, not per-track hardware reverbs.
+    fx: FxBus,
+    wet_l: Vec<f32>,
+    wet_r: Vec<f32>,
 }
+
+/// ----- fx ----- Per-patch DEFAULT reverb send (0..1), indexed by patch id.
+/// Starting points, honestly chosen: keys sit in a small room, strings get
+/// width, bass/drums stay near-dry. An explicit `set_track_fx_send` (the
+/// params-popover knob, v0.4 candidate) always wins after a pick.
+const PATCH_DEFAULT_SEND: [f32; super::instruments::PATCH_COUNT] =
+    [0.14, 0.30, 0.42, 0.05, 0.10];
 
 impl SynthBus {
     pub fn new(sample_rate: f32, num_tracks: usize, block: usize) -> Self {
@@ -174,6 +189,9 @@ impl SynthBus {
             was_playing: false,
             counter: 0,
             noise_counter: 0x1D0F_E1CE,
+            fx: FxBus::new(sr, tracks, block),
+            wet_l: vec![0.0; block],
+            wet_r: vec![0.0; block],
         }
     }
 
@@ -206,7 +224,31 @@ impl SynthBus {
     pub fn set_instrument(&mut self, track: usize, patch_id: u32) {
         if let (Some(ch), Some(patch)) = (self.channels.get_mut(track), Patch::preset(patch_id)) {
             ch.patch = patch;
+            // ----- fx ----- A patch pick also arms its DEFAULT send (the
+            // explicit per-track knob overrides afterwards). This is what
+            // makes the shared room audible with no UI at all.
+            let send = PATCH_DEFAULT_SEND
+                .get(patch_id as usize)
+                .copied()
+                .unwrap_or(0.0);
+            self.fx.set_track_fx_send(track, send);
         }
+    }
+
+    /// ----- fx ----- Explicit per-track reverb send 0.0..1.0 (UI knob
+    /// surface; clamped inside the FxBus). Overrides the patch default.
+    pub fn set_track_fx_send(&mut self, track: usize, amt: f32) {
+        self.fx.set_track_fx_send(track, amt);
+    }
+
+    /// ----- fx ----- Wet return scratch for the current/last block (zeros
+    /// while disabled). The Engine reads these exactly like `bus_l`/`bus_r`.
+    pub fn wet_l(&self) -> &[f32] {
+        &self.wet_l
+    }
+
+    pub fn wet_r(&self) -> &[f32] {
+        &self.wet_r
     }
 
     pub fn set_instrument_filter(&mut self, track: usize, cutoff_hz: f32, resonance: f32) {
@@ -357,6 +399,11 @@ impl SynthBus {
         self.counter = 0;
         self.auditions.clear();
         self.aud_offs.clear();
+        // ----- fx ----- Fresh room + zeroed wet scratch: an export clone
+        // must start dry, exactly like the realtime path after Engine::reset.
+        self.fx.reset();
+        self.wet_l.fill(0.0);
+        self.wet_r.fill(0.0);
     }
 
     /// Panic sweep: fast (~8 ms) release on every voice, pedals up, pending
@@ -550,6 +597,22 @@ impl SynthBus {
         // Voices triggered this block render from any offset next block.
         for v in &mut self.voices {
             v.block_offset = 0;
+        }
+        // ----- fx ----- Wet return: accumulate every track's send into the
+        // shared room, then render the wet ADDITIVELY into the wet scratch
+        // (the Engine sums it pre-limiter via render_block_with_aux).
+        // Accumulate skips zero-send tracks; the networks always run while
+        // enabled so a mid-tail send change drains honestly instead of
+        // freezing. Disabled → wet stays zeros (the kill switch is honest).
+        self.wet_l[..n].fill(0.0);
+        self.wet_r[..n].fill(0.0);
+        if self.enabled {
+            for t in 0..self.bus_l.len() {
+                self.fx
+                    .accumulate_send(t, &self.bus_l[t][..n], &self.bus_r[t][..n], n);
+            }
+            self.fx
+                .render_wet_into(&mut self.wet_l[..n], &mut self.wet_r[..n], n);
         }
         // Activity mask for the Engine's view wiring: clips OR anything
         // rendered this block (pending auditions included, sounding voice

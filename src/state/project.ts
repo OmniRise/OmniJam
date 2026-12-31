@@ -151,6 +151,15 @@ export interface Track {
    * the data model mirrors engine/src/graph/midi.rs.
    */
   midiClips?: MidiClip[];
+  /**
+   * ----- instruments ----- (v0.3-M3a) The track's synth voice (one of the
+   * five W8b patches, named verbatim after PATCH_NAMES in
+   * engine/src/synth/instruments.rs). OPTIONAL for migration safety:
+   * absent/garbage reads as 'Grand Piano' (patch 0) — pre-instrument files
+   * and slots load unchanged. Persisted in both .omnijam and IndexedDB;
+   * `instrumentFrom` is the ONE migration point.
+   */
+  instrument?: InstrumentName;
 }
 
 /** ----- rec depth ----- (wave 5) Self-monitor modes, see {@link Track.monitor}. */
@@ -220,6 +229,71 @@ export const trackKindFrom = (v: unknown): TrackKind => (v === 'midi' ? 'midi' :
 /** Effective kind of a track (the field is optional for migration safety). */
 export const trackKind = (t: Pick<Track, 'kind'>): TrackKind => (t.kind === 'midi' ? 'midi' : 'audio');
 export const isMidiTrack = (t: Pick<Track, 'kind'>): boolean => trackKind(t) === 'midi';
+
+// ----- instruments ----- (v0.3-M3a) per-track synth voice ================
+// The five W8b starter patches, named VERBATIM after PATCH_NAMES in
+// engine/src/synth/instruments.rs — the array index IS the engine patch id
+// (set_instrument). UI labels render these strings; never re-order.
+export type InstrumentName = 'Grand Piano' | 'Electric Piano' | 'Strings' | 'Bass' | 'Drum Kit';
+export const INSTRUMENT_NAMES: ReadonlyArray<InstrumentName> = [
+  'Grand Piano',
+  'Electric Piano',
+  'Strings',
+  'Bass',
+  'Drum Kit',
+];
+export const DEFAULT_INSTRUMENT: InstrumentName = 'Grand Piano';
+/** The ONE migration point: absent/garbage/future values → undefined. */
+export const instrumentFrom = (v: unknown): InstrumentName | undefined =>
+  typeof v === 'string' && (INSTRUMENT_NAMES as ReadonlyArray<string>).includes(v)
+    ? (v as InstrumentName)
+    : undefined;
+/** Effective instrument of a track (the field is optional; absent = default). */
+export const trackInstrument = (t: Pick<Track, 'instrument'>): InstrumentName =>
+  t.instrument ?? DEFAULT_INSTRUMENT;
+/** Engine patch id (wasm set_instrument) for a track's instrument. */
+export const trackPatchId = (t: Pick<Track, 'instrument'>): number =>
+  INSTRUMENT_NAMES.indexOf(trackInstrument(t));
+
+/** Audition length (samples): short, natural — the engine auto-releases. */
+export const AUDITION_DUR_SAMPLES = Math.floor(SAMPLE_RATE * 0.35);
+
+/** Flat parallel-array push shape for engine add_track_midi_clip. */
+export interface MidiClipPush {
+  /** Timeline start in samples (BigInt-converted at the host boundary). */
+  start: number;
+  /** Clip length in ticks: the max event tick (min 1 — never zero-length). */
+  lenTicks: number;
+  ticks: Uint32Array;
+  /** Engine kind codes: 0=NoteOn 1=NoteOff 2=Cc 3=Program. */
+  kinds: Uint8Array;
+  channels: Uint8Array;
+  byte1: Uint8Array;
+  byte2: Uint8Array;
+}
+
+const MIDI_PUSH_KINDS: ReadonlyArray<string> = ['note_on', 'note_off', 'cc', 'program'];
+
+/** Pack a MidiClip for the engine (pure; clamps every field to engine range). */
+export const midiClipPushArrays = (clip: MidiClip): MidiClipPush => {
+  const n = clip.events.length;
+  const ticks = new Uint32Array(n);
+  const kinds = new Uint8Array(n);
+  const channels = new Uint8Array(n);
+  const byte1 = new Uint8Array(n);
+  const byte2 = new Uint8Array(n);
+  let lenTicks = 1;
+  for (let i = 0; i < n; i++) {
+    const e = clip.events[i];
+    ticks[i] = Math.max(0, Math.min(0xffffffff, Math.floor(e.tick)));
+    if (ticks[i] + 1 > lenTicks) lenTicks = ticks[i] + 1;
+    kinds[i] = Math.max(0, MIDI_PUSH_KINDS.indexOf(e.kind));
+    channels[i] = Math.max(0, Math.min(15, Math.floor(e.channel)));
+    byte1[i] = Math.max(0, Math.min(127, Math.floor(e.byte1)));
+    byte2[i] = Math.max(0, Math.min(127, Math.floor(e.byte2)));
+  }
+  return { start: Math.max(0, Math.floor(clip.start)), lenTicks, ticks, kinds, channels, byte1, byte2 };
+};
 
 /** Ticks → seconds at the project tempo (single fixed tempo — M1 law). */
 export const tickToSeconds = (tick: number, tempo: number): number =>
@@ -523,6 +597,13 @@ export interface Project {
    * metronome gives something).
    */
   hearChoice: HearChoice;
+  /**
+   * ----- midi in ----- (v0.3-M4 W9b) Optional quantize-to-grid for MIDI-In
+   * recording. 'off' is the DEFAULT and the recorded truth — a non-'off'
+   * setting snaps captured ticks at landing time (see midiQuantizeTick).
+   * Absent/garbage → 'off' (midiQuantizeFrom).
+   */
+  midiQuantize?: MidiQuantizeSetting;
   loop: LoopRegion;
   masterGain: number;
   tracks: Track[];
@@ -1166,4 +1247,110 @@ export const formatPosition = (samples: number, tempo: number): string => {
   const mm = Math.floor(secs / 60);
   const ss = Math.floor(secs % 60);
   return `${bar}.${beatInBar}.${String(ticks).padStart(3, '0')}  ${mm}:${String(ss).padStart(2, '0')}`;
+};
+
+// ----- midi in ----- (v0.3-M4 W9b) ===========================================
+/**
+ * MIDI hardware input support: the quantize-to-grid setting (the record core
+ * is UNQUANTIZED — 'off' is the default and the recorded truth), the last
+ * MIDI In device (localStorage, sticky across restarts) and the pure
+ * capture→clip assembly used by the MIDI record flow (deterministic
+ * fake-input-testable without hardware).
+ */
+
+/** Quantize grid for MIDI-In recording; 'off' records raw ticks. */
+export type MidiQuantizeSetting = 'off' | '1/1' | '1/2' | '1/4' | '1/8' | '1/16' | '1/32';
+
+const MIDI_QUANTIZE_VALUES: readonly MidiQuantizeSetting[] = [
+  'off',
+  '1/1',
+  '1/2',
+  '1/4',
+  '1/8',
+  '1/16',
+  '1/32',
+];
+
+/** The ONE quantize migration point: absent/garbage → 'off'. */
+export const midiQuantizeFrom = (v: unknown): MidiQuantizeSetting =>
+  (MIDI_QUANTIZE_VALUES as readonly unknown[]).includes(v) ? (v as MidiQuantizeSetting) : 'off';
+
+const MIDI_QUANTIZE_TICKS: Record<Exclude<MidiQuantizeSetting, 'off'>, number> = {
+  '1/1': 4 * MIDI_PPQ,
+  '1/2': 2 * MIDI_PPQ,
+  '1/4': MIDI_PPQ,
+  '1/8': MIDI_PPQ / 2,
+  '1/16': MIDI_PPQ / 4,
+  '1/32': MIDI_PPQ / 8,
+};
+
+/** Snap a captured tick to the grid ('off' keeps the raw tick). */
+export const midiQuantizeTick = (tick: number, setting: MidiQuantizeSetting): number => {
+  const t = Math.max(0, tick);
+  return setting === 'off' ? t : Math.round(t / MIDI_QUANTIZE_TICKS[setting]) * MIDI_QUANTIZE_TICKS[setting];
+};
+
+const MIDI_LAST_INPUT_KEY = 'omnijam-midi-last-input';
+
+/** Last chosen MIDI In device (empty = none chosen). */
+export const getMidiLastInput = (): string => {
+  try {
+    return localStorage.getItem(MIDI_LAST_INPUT_KEY) ?? '';
+  } catch {
+    return '';
+  }
+};
+
+/** Remember a MIDI In choice; '' clears it. Storage failures stay silent. */
+export const setMidiLastInput = (v: string): void => {
+  try {
+    if (v === '') localStorage.removeItem(MIDI_LAST_INPUT_KEY);
+    else localStorage.setItem(MIDI_LAST_INPUT_KEY, v);
+  } catch {
+    /* storage unavailable — the pick just does not persist */
+  }
+};
+
+/** One raw captured message: absolute timeline sample + raw MIDI bytes. */
+export interface MidiCaptureEvent {
+  sampleAt: number;
+  bytes: readonly number[];
+}
+
+/**
+ * Assemble a MidiClip from captured raw messages. Timestamps arrive as
+ * absolute timeline samples (drain time minus MIDI-thread age); events
+ * before the clip start are the count-in — they compose, never record.
+ * note-on-vel-0 lands as note_off (the SMF law); channel voice messages
+ * only (note_on/note_off/cc — program/pressure/sysex are honest limits).
+ * Fields are exactly the serializeMidiClip whitelist, so the clip
+ * round-trips .omnijam persistence unchanged.
+ */
+export const midiClipFromCapture = (
+  id: string,
+  name: string,
+  clipStartSample: number,
+  tempo: number,
+  events: readonly MidiCaptureEvent[],
+  quantize: MidiQuantizeSetting = 'off',
+): MidiClip => {
+  const out: MidiEvent[] = [];
+  for (const ev of events) {
+    const rel = ev.sampleAt - clipStartSample;
+    if (rel < 0) continue; // count-in: composes, never recorded
+    const status = ev.bytes[0] ?? 0;
+    const nib = (status >> 4) & 7;
+    const d1 = ev.bytes[1] ?? 0;
+    const d2 = ev.bytes[2] ?? 0;
+    const tick = midiQuantizeTick(samplesToTick(rel, tempo), quantize);
+    if (nib === 1 && d2 > 0) {
+      out.push({ tick, kind: 'note_on', channel: status & 15, byte1: d1, byte2: d2 });
+    } else if (nib === 1 || nib === 0) {
+      out.push({ tick, kind: 'note_off', channel: status & 15, byte1: d1, byte2: nib === 0 ? d2 : 0 });
+    } else if (nib === 3) {
+      out.push({ tick, kind: 'cc', channel: status & 15, byte1: d1, byte2: d2 });
+    }
+  }
+  out.sort((a, b) => a.tick - b.tick || (a.kind === 'note_off' ? -1 : 1));
+  return { id, name, start: clipStartSample, events: out };
 };

@@ -393,8 +393,18 @@ impl Engine {
                 }
             })
             .collect();
+        // ----- fx ----- Sum the synth's shared reverb return into the
+        // master PRE-limiter (unity gain). `None` while the bus is disabled
+        // keeps the legacy dry path bit-identical. This is the ONE render
+        // path, so realtime AND the offline export mixdown both get the
+        // room with zero extra wiring.
+        let aux = if self.synth.synth_enabled() {
+            Some((self.synth.wet_l(), self.synth.wet_r()))
+        } else {
+            None
+        };
         self.graph
-            .render_block(out, &TrackInputs { tracks: &views });
+            .render_block_with_aux(out, &TrackInputs { tracks: &views }, aux);
 
         if playing {
             let mut clicks = vec![0.0f32; n];
@@ -541,6 +551,14 @@ impl Engine {
     /// Patch output level (0..1).
     pub fn set_instrument_volume(&mut self, track: usize, volume: f32) {
         self.synth.set_instrument_volume(track, volume);
+    }
+
+    /// ----- fx ----- Per-track reverb send into the ONE shared room
+    /// (0.0 dry .. 1.0 fully sent; clamped engine-side). A patch pick arms
+    /// a per-patch default; this is the explicit override (params-popover
+    /// knob surface, v0.4 candidate).
+    pub fn set_track_fx_send(&mut self, track: usize, amt: f32) {
+        self.synth.set_track_fx_send(track, amt);
     }
 
     /// Live pitch bend in [-1, 1] for the track (hardware/live input; M1

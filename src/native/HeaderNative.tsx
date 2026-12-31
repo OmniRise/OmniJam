@@ -117,6 +117,10 @@ export interface SessionMenuProps {
   /** Recent .omnijam paths, newest first (already capped at 8 by the store). */
   recents: RecentProject[];
   onNew: () => void;
+  /** ----- templates ----- (v0.3 W10) starter projects. Optional so every
+   * existing caller keeps compiling; rendered after "New session" when set. */
+  templates?: ReadonlyArray<{ id: string; label: string; description: string }>;
+  onTemplate?: (id: string) => void;
   onOpen: () => void;
   onOpenRecent: (path: string) => void;
   onSaveAs: () => void;
@@ -143,6 +147,18 @@ export function SessionMenu(props: SessionMenuProps): ReactElement {
       <button className="oj-menu-row" role="menuitem" onClick={() => { props.onClose(); props.onNew(); }}>
         New session
       </button>
+      {props.templates !== undefined && props.templates.length > 0 && props.onTemplate !== undefined && (
+        <>
+          <div className="oj-menu-title">New from template</div>
+          {props.templates.map((tpl) => (
+            <button key={tpl.id} className="oj-menu-row oj-menu-row-file" role="menuitem"
+              title={tpl.description}
+              onClick={() => { props.onClose(); props.onTemplate?.(tpl.id); }}>
+              {tpl.label}
+            </button>
+          ))}
+        </>
+      )}
       <button className="oj-menu-row" role="menuitem" onClick={() => { props.onClose(); props.onOpen(); }}>
         Open .omnijam file…
       </button>

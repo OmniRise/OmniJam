@@ -193,8 +193,11 @@ export interface PianoRollCallbacks {
   onDeleteNotes(clipId: string, ids: string[]): void;
   /** Alt+drag copy / Ctrl+D: clones carry pre-allocated ids. */
   onDuplicateNotes(clipId: string, ids: string[], byTicks: number, newIds: string[]): void;
-  /** Piano-key click — audition STUB (real sound lands with the synth). */
-  onKeyAudition(pitch: number, name: string): void;
+  /** ----- instruments ----- (v0.3-M3a) Audition: piano-key click, note
+   * place and drag-pitch all fire this — Studio routes it to the track's
+   * instrument through the engine note_audition path (velocity-correct:
+   * placed/dragged notes pass their velocity; key clicks use 100). */
+  onKeyAudition(pitch: number, name: string, velocity?: number): void;
 }
 
 interface PrDrag {
@@ -547,7 +550,7 @@ export class PianoRollView {
       if (grabPitch !== null) {
         this.auditionPitch = grabPitch;
         this.auditionAt = performance.now();
-        this.cb.onKeyAudition(grabPitch, pitchName(grabPitch));
+        this.cb.onKeyAudition(grabPitch, pitchName(grabPitch), 100);
       }
       return;
     }
@@ -691,6 +694,11 @@ export class PianoRollView {
         pitch: nearestScalePitch(Math.min(127, Math.max(0, n.pitch + dpitch)), this.args.scale),
       }));
       this.cb.onEditNotes(this.clipId, edits, 'midi-note-move');
+      // ----- instruments ----- audible drag: the anchor's new pitch sounds
+      // with its own velocity, once per pitch change (not per pointermove).
+      if (dpitch !== 0) {
+        this.cb.onKeyAudition(edits[0].pitch, pitchName(edits[0].pitch), d.notes[0].velocity);
+      }
       return;
     }
     if (d.mode === 'resize') {
@@ -743,6 +751,8 @@ export class PianoRollView {
     const startTick = this.snapTick(this.cursorTickAt(x));
     const id = `new-${Math.random().toString(36).slice(2, 10)}`;
     this.cb.onAddNote(pitch, startTick, MIDI_PPQ, 100, id);
+    // ----- instruments ----- audible place: the new note sounds at once.
+    this.cb.onKeyAudition(pitch, pitchName(pitch), 100);
     this.sel = new Set([id]);
   };
 

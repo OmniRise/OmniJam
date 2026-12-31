@@ -10,7 +10,7 @@
  */
 
 import type { FxParams } from '../engine-bridge/types.js';
-import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, hearChoiceFrom, isMidiTrack, trackKindFrom, monitorFrom, type Clip, type LoopRegion, type MidiClip, type Project, type SnapMode } from '../state/project.js';
+import { CLIP_GAIN_MAX, CLIP_GAIN_MIN, sanitizeClipTiming, snapModeFrom, countInBarsFrom, hearChoiceFrom, instrumentFrom, isMidiTrack, trackKindFrom, monitorFrom, type Clip, type InstrumentName, type LoopRegion, type MidiClip, type Project, type SnapMode } from '../state/project.js';
 
 export const DB_NAME = 'omnijam';
 export const STORE_NAME = 'projects';
@@ -67,6 +67,8 @@ export interface SerializedTrack {
    */
   kind?: string;
   midiClips?: MidiClip[];
+  /** ----- instruments ----- (v0.3-M3a) additive; absent reads as default. */
+  instrument?: InstrumentName;
 }
 
 /** The persisted project record (before the internal `slot` key is added). */
@@ -216,6 +218,9 @@ export function serializeProject(p: Project, name = 'Untitled'): SerializedProje
       clips: t.clips.map(serializeClip),
       takes: t.takes.map(serializeClip),
       ...(isMidiTrack(t) ? { midiClips: (t.midiClips ?? []).map((m) => ({ ...m, events: m.events.map((e) => ({ ...e })) })) } : {}),
+      // ----- instruments ----- (v0.3-M3a): additive; structured clone
+      // carries the plain string. Written when set only.
+      ...(t.instrument !== undefined ? { instrument: t.instrument } : {}),
     })),
     createdAt: now,
     updatedAt: now,
@@ -368,6 +373,11 @@ export async function restoreProject(slot: string): Promise<Project | null> {
           // are dropped, valid ones pass with a clamped start. Shape wins over
           // a junk kind field (same law as .omnijam files).
           ...midiRestore(t),
+          // ----- instruments ----- (v0.3-M3a): additive; absent/garbage
+          // reads as none → the track default. Unknown names never fail.
+          ...(instrumentFrom(t.instrument) !== undefined
+            ? { instrument: instrumentFrom(t.instrument) }
+            : {}),
         };
       }),
   };

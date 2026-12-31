@@ -31,6 +31,7 @@
 //! reference it one push later).
 
 use base64::Engine as _;
+use engine::midi_in::MidiInCore;
 use engine::native::{
     list_input_devices, list_output_devices, open_input_stream, open_output_stream,
     round_trip_estimate_ms, InputCore, LoopbackProbe, MonitorBus, NativeInputStream,
@@ -308,6 +309,10 @@ struct AudioInner {
     /// here, cloned into both cores at every stream (re)open, armed only
     /// for the duration of a measurement command.
     loopback: LoopbackProbe,
+    /// ----- midi in ----- (W9b) One global MIDI input: enumeration, the
+    /// live capture connection and the SPSC ring. Lives on the CONTROL
+    /// thread (drained by IPC jobs) — never on the render thread.
+    midi: MidiInCore,
     /// Cores mirrored for the push-emitter thread (Bug 3: Rust pushes the
     /// position/meter picture at ~60 Hz so the UI stops polling). The
     /// control thread writes; the emitter reads; one short-lock mutex, never
@@ -360,6 +365,7 @@ impl AudioInner {
             monitor_wanted: false,
             monitor_always: false,
             loopback: LoopbackProbe::new(48_000),
+            midi: MidiInCore::new(),
             live,
         }
     }
@@ -1812,6 +1818,108 @@ pub fn audio_probe_exit() -> Result<(), String> {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
     std::process::exit(0);
+}
+
+// ----- midi in ----------------------------------------------------------------
+// Native MIDI hardware input (W9b). Poll surface, NO events (the poll-based
+// native law): the UI drains `audio_midi_in_events` on its existing rAF tick.
+// ONE global MIDI In feeds the single armed MIDI track — the documented W9b
+// limit. Live notes go THROUGH the synth: `audio_midi_live_note` rides the
+// same `with_engine` path as every other engine mutation; `false` means the
+// synth refused it (no output stream open, bad track, full audition queue) —
+// the UI reports that honestly, never silently.
+
+/// One captured message: microsecond stamp (module epoch) + raw bytes.
+#[derive(Serialize, Clone)]
+pub struct MidiEventJson {
+    pub us: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiInJson {
+    pub open: bool,
+    pub device: Option<String>,
+    pub dropped: u64,
+    pub now_us: u64,
+    pub events: Vec<MidiEventJson>,
+}
+
+fn midi_state_json(m: &MidiInCore, events: Vec<MidiEventJson>) -> MidiInJson {
+    MidiInJson {
+        open: m.is_open(),
+        device: m.device_name().map(str::to_string),
+        dropped: m.dropped_total(),
+        now_us: engine::midi_in::now_us(),
+        events,
+    }
+}
+
+#[tauri::command]
+pub fn audio_midi_inputs() -> Vec<String> {
+    engine::midi_in::MidiInCore::list_names()
+}
+
+#[tauri::command]
+pub fn audio_midi_in_open(
+    state: tauri::State<'_, AudioState>,
+    name: String,
+) -> Result<MidiInJson, String> {
+    run(&state, move |g| {
+        let _opened = g.midi.open(&name)?;
+        let events = g
+            .midi
+            .drain()
+            .into_iter()
+            .map(|m| MidiEventJson {
+                us: m.us,
+                bytes: m.bytes[..m.len as usize].to_vec(),
+            })
+            .collect();
+        Ok(midi_state_json(&g.midi, events))
+    })
+}
+
+#[tauri::command]
+pub fn audio_midi_in_close(state: tauri::State<'_, AudioState>) -> Result<MidiInJson, String> {
+    run(&state, move |g| {
+        g.midi.close();
+        Ok(midi_state_json(&g.midi, Vec::new()))
+    })
+}
+
+#[tauri::command]
+pub fn audio_midi_in_events(state: tauri::State<'_, AudioState>) -> Result<MidiInJson, String> {
+    run(&state, move |g| {
+        let events = g
+            .midi
+            .drain()
+            .into_iter()
+            .map(|m| MidiEventJson {
+                us: m.us,
+                bytes: m.bytes[..m.len as usize].to_vec(),
+            })
+            .collect();
+        Ok(midi_state_json(&g.midi, events))
+    })
+}
+
+#[tauri::command]
+pub fn audio_midi_live_note(
+    state: tauri::State<'_, AudioState>,
+    track: usize,
+    note: u8,
+    vel: u8,
+    dur: u64,
+) -> Result<bool, String> {
+    run(&state, move |g| {
+        let mut ok = false;
+        g.with_engine(|e| {
+            ok = e.note_audition(track, note as u32, u32::from(vel.min(127)), dur);
+        });
+        Ok(ok)
+    })
 }
 
 // ---------------------------------------------------------------------------

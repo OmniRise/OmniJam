@@ -19,7 +19,7 @@ import type { EngineAudio } from './context.js';
 import { sendChunk, startMicInput } from './context.js';
 import type { SinkContext } from './sink.js';
 import { pacedTargetSamples } from './pacing.js';
-import { setSampleRate, BLOCK_SIZE, MAX_TRACKS, SAMPLE_RATE } from '../state/project.js';
+import { setSampleRate, BLOCK_SIZE, MAX_TRACKS, SAMPLE_RATE, type MidiClipPush } from '../state/project.js';
 import type { FxParams } from '../engine-bridge/types.js';
 import type { StudioHost } from './host-factory.js';
 
@@ -318,6 +318,89 @@ export class EngineHost implements StudioHost {
 
   setMasterGain(gain: number): void {
     this.engine?.set_master_gain(gain);
+  }
+
+  // ----- instruments ----- (v0.3-M3a) synth surface. The parked-audition
+  // law: render_play_block drives the synth bus for BOTH playing and parked
+  // transports (bus render_into advances NO cursors while parked), so an
+  // audition while stopped is heard immediately and the playhead never
+  // moves. Blocks are bounded by the audition length + release tail.
+  setTrackInstrument(index: number, patchId: number): void {
+    this.engine?.set_instrument(index, patchId);
+  }
+
+  // ----- fx ----- (v0.3 W10) shared reverb-room send (0..1). The wasm
+  // method clamps engine-side; a patch pick already armed a default send.
+  setTrackFxSend(index: number, amount: number): void {
+    this.engine?.set_track_fx_send(index, amount);
+  }
+
+  setTrackMidi(index: number, clips: ReadonlyArray<MidiClipPush>, tempoBpm: number): void {
+    const engine = this.engine;
+    if (!engine) return;
+    engine.clear_track_midi(index);
+    for (const c of clips) {
+      engine.add_track_midi_clip(
+        index,
+        BigInt(c.start),
+        c.lenTicks,
+        tempoBpm,
+        c.ticks,
+        c.kinds,
+        c.channels,
+        c.byte1,
+        c.byte2,
+      );
+    }
+  }
+
+  auditionNote(index: number, midiNote: number, velocity: number, durSamples: number): boolean {
+    const engine = this.engine;
+    if (!engine) return false;
+    const vel = Math.max(1, Math.min(127, Math.round(velocity)));
+    const dur = BigInt(Math.max(1, Math.floor(durSamples)));
+    if (!engine.note_audition(index, midiNote, vel, dur)) return false;
+    if (!engine.is_playing()) {
+      // Parked: pump the audition + release tail now (~0.6× the note length
+      // covers the engine's release stage), bounded — never hangs, never
+      // advances the transport clock.
+      const blocks = Math.min(600, Math.ceil((durSamples * 1.6) / BLOCK_SIZE) + 1);
+      this.renderParkedAudition(blocks);
+    }
+    return true;
+  }
+
+  /** Render `blocks` while parked into whichever sink exists (or discard). */
+  private renderParkedAudition(blocks: number): void {
+    const engine = this.engine;
+    const audio = this.audio;
+    if (!engine) return;
+    for (let b = 0; b < blocks; b++) {
+      engine.render_play_block(this.outBlock);
+      if (!audio) continue; // silent mode: render to drain, discard
+      if (audio.writer) {
+        const frames = BLOCK_SIZE;
+        const l = new Float32Array(frames);
+        const r = new Float32Array(frames);
+        for (let k = 0; k < frames; k++) {
+          l[k] = this.outBlock[2 * k];
+          r[k] = this.outBlock[2 * k + 1];
+        }
+        if (audio.writer.write([l, r], frames) < frames) break; // ring full
+      } else {
+        for (let k = 0; k < BLOCK_SIZE; k++) {
+          this.pendingLeft[this.pendingFill + k] = this.outBlock[2 * k];
+          this.pendingRight[this.pendingFill + k] = this.outBlock[2 * k + 1];
+        }
+        this.pendingFill += BLOCK_SIZE;
+        if (this.pendingFill >= this.pendingLeft.length) {
+          const l = this.pendingLeft.slice();
+          const r = this.pendingRight.slice();
+          this.pendingFill = 0;
+          sendChunk(audio, l, r);
+        }
+      }
+    }
   }
 
   /** Replace one track's timeline PCM in the engine. */

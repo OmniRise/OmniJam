@@ -395,6 +395,74 @@ impl MixGraph {
         self.position_samples += n as u64;
     }
 
+    /// ----- fx ----- (v0.3 W10) `render_block` plus an optional stereo
+    /// FX-return summed into the master bus PRE master-gain and PRE-limiter
+    /// at unity gain. `None` delegates to `render_block` — the legacy dry
+    /// path stays bit-identical. ONE shared room for every send; the
+    /// limiter remains the LAST stage, so the ceiling law is unchanged.
+    pub fn render_block_with_aux(
+        &mut self,
+        out: &mut [f32],
+        inputs: &TrackInputs,
+        aux: Option<(&[f32], &[f32])>,
+    ) {
+        let Some((aux_l, aux_r)) = aux else {
+            self.render_block(out, inputs);
+            return;
+        };
+        let n = self.block_size;
+        assert_eq!(
+            out.len(),
+            n * 2,
+            "out must hold block_size * 2 interleaved samples"
+        );
+        assert_eq!(
+            inputs.tracks.len(),
+            self.chains.len(),
+            "one TrackInput per graph track"
+        );
+        for v in self.master_l.iter_mut() {
+            *v = 0.0;
+        }
+        for v in self.master_r.iter_mut() {
+            *v = 0.0;
+        }
+        let any_solo = inputs.tracks.iter().any(|t| t.solo);
+        let pos_s = self.position_samples as f64 / self.sample_rate as f64;
+        for i in 0..self.chains.len() {
+            let ti = &inputs.tracks[i];
+            let audible = !(ti.mute || (any_solo && !ti.solo));
+            if !audible {
+                continue;
+            }
+            let auto_gain = self.automation[i].value_at(pos_s);
+            self.chains[i].render(
+                n,
+                ti,
+                self.sample_rate,
+                pos_s,
+                auto_gain,
+                &mut self.master_l,
+                &mut self.master_r,
+            );
+        }
+        for k in 0..n {
+            self.master_l[k] += aux_l.get(k).copied().unwrap_or(0.0);
+            self.master_r[k] += aux_r.get(k).copied().unwrap_or(0.0);
+        }
+        for k in 0..n {
+            self.master_l[k] *= self.master_gain;
+            self.master_r[k] *= self.master_gain;
+        }
+        self.limiter
+            .process_block(&mut self.master_l[..n], &mut self.master_r[..n]);
+        for k in 0..n {
+            out[2 * k] = self.master_l[k];
+            out[2 * k + 1] = self.master_r[k];
+        }
+        self.position_samples += n as u64;
+    }
+
     /// Deterministic offline render of `num_blocks` blocks from owned inputs
     /// (audio is constant across blocks). Returns interleaved stereo samples.
     pub fn render_offline(&mut self, inputs: &TrackInputsOwned, num_blocks: usize) -> Vec<f32> {

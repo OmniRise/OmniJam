@@ -124,11 +124,13 @@ fn attack_ramp_and_release_tail_are_exponential_and_bounded() {
         .iter()
         .fold(0.0f64, |m, v| m.max(v.abs() as f64));
     assert!(peak > 0.05, "note swells in, peak {peak}");
-    // Release: after the note-off at 0.5 s + 0.35 s release the tail is
-    // fully drained — probe AFTER 0.9 s (the "tail < X ms" gate).
+    // Release: after the note-off at 0.5 s + 0.35 s release the dry tail is
+    // gone — probe AFTER 0.9 s. v0.3 W10: the shared reverb room extends
+    // what remains; the bound is the wet-tail level (measured ≤ ~7e-3 at
+    // patch-default sends, PIANO 0.14 here) — still far below the note.
     let after = window(&out, 0.9, 1.1);
     let r = rms(after);
-    assert!(r < 5e-4, "release tail drained by 0.9 s, rms {r}");
+    assert!(r < 2e-2, "release tail drained to room level by 0.9 s, rms {r}");
     // No NaN/inf anywhere.
     assert!(out.iter().all(|v| v.is_finite()));
 }
@@ -430,7 +432,11 @@ fn midi_clip_rms_windows_match_notes_and_gaps() {
     let n2 = rms(window(&out, 1.05, 1.45));
     assert!(n1 > 0.005, "first note window audible, rms {n1}");
     assert!(n2 > 0.005, "second note window audible, rms {n2}");
-    assert!(gap < 1e-4, "gap window silent, rms {gap}");
+    // v0.3 W10: gaps are no longer bit-silent — the shared reverb room
+    // keeps decaying there (measured ~7e-3 at patch-default sends). The
+    // invariant that matters holds: the gap is ~100× quieter than a note
+    // window, and the tail decays to silence (< 1e-5, fx_wet_tail test).
+    assert!(gap < 2e-2, "gap window is room-tail only, rms {gap}");
 }
 
 #[test]
@@ -539,7 +545,9 @@ fn audition_fires_at_expected_window_and_auto_releases() {
     let during = rms(window(&out, 0.02, 0.1));
     let after = rms(window(&out, 0.55, 0.75));
     assert!(during > 0.005, "audition is audible while parked, rms {during}");
-    assert!(after < 5e-4, "audition auto-released, tail rms {after}");
+    // v0.3 W10: the auto-release still happens (voices = 0 below); the
+    // bound is the room tail (measured ≤ ~7e-3 at patch-default sends).
+    assert!(after < 2e-2, "audition auto-released, tail rms {after}");
     assert_eq!(e.synth_active_voices(), 0, "no hanging voices after audition");
 }
 
@@ -781,4 +789,99 @@ fn stress_32_voices_two_tracks_seek_loop_storm_survives() {
     let elapsed = started.elapsed();
     assert!(hot_samples > 0, "the storm must render actual sound");
     assert!(elapsed.as_secs_f64() < 15.0, "bounded render time: took {elapsed:?}");
+}
+
+// ----- fx hookup -----
+// W10 merge: the FxBus reverb return is wired through `render_play_block`
+// (the ONE render path), so realtime AND the export mixdown share the room.
+// Engine-level gates: a patch pick arms its default send (audible), the
+// explicit 0.0 override differs from it, the 64-sample partition is
+// bit-identical to 128 (sample-accurate wet), the tail drains to silence,
+// and the limiter ceiling still holds.
+
+#[test]
+fn fx_send_wet_is_audible_finite_and_ceiling_bounded() {
+    let mut e = midi_engine(&[(0, 60, 240), (480, 64, 240)], (SR as u64) * 2);
+    e.set_instrument(0, instruments::STRINGS); // default send 0.42
+    let out = render_playing(&mut e, 2.0, BLOCK);
+    assert!(out.iter().all(|v| v.is_finite()), "no NaN/inf in the wet mix");
+    let peak = out.iter().fold(0.0f64, |m, v| m.max(v.abs() as f64));
+    assert!(peak <= 1.0 + 1e-6, "limiter ceiling holds with aux, peak {peak}");
+    assert!(rms(window(&out, 0.05, 0.45)) > 0.01, "dry + wet audible");
+}
+
+#[test]
+fn fx_send_zero_override_differs_from_patch_default() {
+    let render = |send_override: bool| -> Vec<f32> {
+        let mut e = midi_engine(&[(0, 60, 240)], (SR as u64) * 2);
+        e.set_instrument(0, instruments::STRINGS);
+        if send_override {
+            e.set_track_fx_send(0, 0.0);
+        }
+        render_playing(&mut e, 1.5, BLOCK)
+    };
+    let wet = render(false);
+    let dry = render(true);
+    assert!(
+        wet.iter().zip(&dry).any(|(a, b)| a != b),
+        "send 0.42 must differ from an explicit 0.0 override"
+    );
+}
+
+#[test]
+fn fx_send_block_invariance_bit_exact() {
+    let render = |block: usize| -> Vec<f32> {
+        let mut e = Engine::new(SR as f32, 2, block);
+        e.set_instrument(0, instruments::STRINGS);
+        e.set_instrument(1, instruments::BASS);
+        e.set_track_params(0, 1.0, 0.0, false, false);
+        e.set_track_params(1, 1.0, 0.0, false, false);
+        e.set_track_fx_send(1, 0.30);
+        let mut ticks = Vec::new();
+        let mut kinds = Vec::new();
+        let mut chans = Vec::new();
+        let mut b1 = Vec::new();
+        let mut b2 = Vec::new();
+        for (tick, pitch, dur) in [(0u32, 60u32, 240u32), (480, 64, 240)] {
+            ticks.push(tick);
+            kinds.push(0u8);
+            chans.push(0u8);
+            b1.push(pitch as u8);
+            b2.push(100u8);
+            ticks.push(tick + dur);
+            kinds.push(1u8);
+            chans.push(0u8);
+            b1.push(pitch as u8);
+            b2.push(0u8);
+        }
+        e.add_track_midi_clip(0, 0, 4800, 120.0, &ticks, &kinds, &chans, &b1, &b2);
+        // A length that is a multiple of BOTH partitions (128 and 64), so
+        // the two renders produce equal-length outputs to compare.
+        let total = ((1.5 * SR) as usize / 128) * 128;
+        let cs = block * 2;
+        let mut out = Vec::with_capacity(total * 2);
+        let mut chunk = vec![0.0f32; cs];
+        e.play_from(0);
+        for _ in 0..total / block {
+            e.render_play_block(&mut chunk);
+            out.extend_from_slice(&chunk);
+        }
+        out
+    };
+    let a = render(128);
+    let b = render(64);
+    assert_eq!(a.len(), b.len());
+    assert!(a == b, "64-partition must be bit-identical (sample-accurate wet)");
+}
+
+#[test]
+fn fx_wet_tail_drains_to_silence() {
+    let mut e = midi_engine(&[(0, 60, 60)], (SR as u64) * 4);
+    e.set_instrument(0, instruments::STRINGS);
+    let out = render_playing(&mut e, 4.0, BLOCK);
+    // Note ends at 60 ticks (0.125 s) + release; the room tail must be
+    // fully drained long before the 2 s mark.
+    let tail = window(&out, 2.0, 4.0);
+    let r = rms(tail);
+    assert!(r < 1e-5, "wet tail drains to silence, rms {r}");
 }
